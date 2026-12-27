@@ -10,15 +10,12 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
+from bluesky_blocker.did import DID_PATTERN, DOMAIN_NAME
+
 _FORMAT = "bluesky-block-candidates"
 _VERSION = 1
 
-_LABEL_REST = r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-_DOMAIN_NAME = rf"(?:[A-Za-z0-9]{_LABEL_REST}\.)+[A-Za-z]{_LABEL_REST}"
-_HANDLE_PATTERN = re.compile(_DOMAIN_NAME)
-# A real did:plc identifier has 24 characters. The length is not checked, so that short
-# synthetic DIDs such as did:plc:alice are valid.
-_DID_PATTERN = re.compile(rf"did:plc:[a-z2-7]+|did:web:{_DOMAIN_NAME}")
+_HANDLE_PATTERN = re.compile(DOMAIN_NAME)
 _POST_URL_PATTERN = re.compile(
     r"https://bsky\.app/profile/(?P<author>[^/]+)/post/[A-Za-z0-9._:~-]{1,512}"
 )
@@ -122,7 +119,7 @@ def parse_account_list(text: str) -> tuple[str, ...]:
 
 def _normalize_account(entry: str) -> str | None:
     """Return a DID unchanged, a handle in lower case without its @, or None if neither."""
-    if _DID_PATTERN.fullmatch(entry):
+    if DID_PATTERN.fullmatch(entry):
         return entry
     handle = entry.removeprefix("@")
     return handle.lower() if _HANDLE_PATTERN.fullmatch(handle) else None
@@ -192,7 +189,7 @@ def _parse_accounts(accounts: _Node, post_urls: set[str]) -> tuple[Account, ...]
     parsed = []
     for account in accounts.read_items():
         did = account.get_member("did")
-        if not _DID_PATTERN.fullmatch(did.read_text()):
+        if not DID_PATTERN.fullmatch(did.read_text()):
             raise did.make_error(f"{did.value!r} is not a valid did:plc or did:web DID")
         _check_first_use(did, locations)
         handle = account.get_member("handle")
@@ -236,7 +233,7 @@ def _match_post_url(url: _Node) -> re.Match[str]:
     match = _POST_URL_PATTERN.fullmatch(url.read_text())
     if match is None:
         raise url.make_error(f"{url.value!r} is not a bsky.app post URL")
-    if not _DID_PATTERN.fullmatch(match["author"]):
+    if not DID_PATTERN.fullmatch(match["author"]):
         raise url.make_error(f"{match['author']!r} must be a did:plc or did:web DID, not a handle")
     return match
 
