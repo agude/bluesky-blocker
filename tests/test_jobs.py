@@ -1,33 +1,44 @@
 """Tests for preview jobs."""
 
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
+from typing import Any
 
 import pytest
 
 from bluesky_blocker.candidates import Candidates, parse_candidates
+from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.jobs import (
     AccountLists,
+    JobError,
+    JobStateError,
     NamedAccount,
-    NotAPreviewError,
+    UnexpectedCountError,
     UnknownAccountError,
     UnknownJobError,
+    cancel_job,
     classify_items,
+    finish_cancellation,
     list_items,
     preview_accounts,
     preview_candidates,
+    resume_job,
     set_choice,
+    start_job,
     summarize_job,
 )
 from bluesky_blocker.ledger import bind_owner, open_ledger, transaction
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "candidates-v1.json"
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
+LATER = NOW + timedelta(hours=1)
 
 OWNER = "did:plc:owner"
 ALICE = "did:plc:alice"
@@ -77,11 +88,42 @@ def read_outcomes(connection: sqlite3.Connection, job_id: int) -> dict[str | Non
 def set_item_status(
     connection: sqlite3.Connection, job_id: int, status: str, key: str | None = None
 ) -> None:
-    """Put every item of a job in a state that only the worker sets."""
-    connection.execute(
-        "UPDATE items SET status = ?, rkey = ?, exclusion = NULL WHERE job_id = ?",
-        (status, key, job_id),
+    """Put every item of a job in a state that only the worker sets, as one batch."""
+    batch = connection.execute(
+        "INSERT INTO batches (job_id, sent_at, points) VALUES (?, 0, 3)", (job_id,)
     )
+    connection.execute(
+        "UPDATE items SET status = ?, rkey = ?, exclusion = NULL, batch_id = ? WHERE job_id = ?",
+        (status, key, batch.lastrowid, job_id),
+    )
+
+
+def set_job_status(connection: sqlite3.Connection, job_id: int, status: str) -> None:
+    """Put a job in a state without the transitions that lead to it."""
+    connection.execute(
+        "UPDATE jobs SET status = ?, started_at = ? WHERE id = ?",
+        (status, None if status == "preview" else 0, job_id),
+    )
+
+
+def read_job(connection: sqlite3.Connection, job_id: int) -> dict[str, Any]:
+    cursor = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
+    return dict(zip((name for name, *_ in cursor.description), cursor.fetchone(), strict=True))
+
+
+def start(
+    connection: sqlite3.Connection,
+    job_id: int,
+    *,
+    expected_count: int = 1,
+    lists: AccountLists | None = None,
+    now: datetime = NOW,
+) -> None:
+    start_job(connection, job_id, lists or make_lists(), now, expected_count=expected_count)
+
+
+def cancel(connection: sqlite3.Connection, job_id: int) -> None:
+    cancel_job(connection, job_id, LATER)
 
 
 @pytest.fixture
@@ -140,7 +182,7 @@ def test_choice_is_refused_after_start(
     job_id = preview_dids(ledger, ALICE)
     ledger.execute("UPDATE jobs SET status = ?, started_at = ?", (status, started_at))
 
-    with pytest.raises(NotAPreviewError, match=status):
+    with pytest.raises(JobStateError, match=status):
         set_choice(ledger, job_id, ALICE, Choice.DESELECTED)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
@@ -224,8 +266,6 @@ def test_listed_record_of_a_reverted_item_does_not_count_as_blocked(
 @pytest.mark.parametrize("status", ["in_flight", "applied", "failed", "reverted"])
 def test_classifying_leaves_sent_items_unchanged(ledger: sqlite3.Connection, status: str) -> None:
     job_id = preview_dids(ledger, ALICE)
-    ledger.execute("INSERT INTO batches (job_id, sent_at, points) VALUES (?, 0, 3)", (job_id,))
-    ledger.execute("UPDATE items SET batch_id = last_insert_rowid()")
     set_item_status(ledger, job_id, status, FIRST_KEY)
 
     classify_again(ledger, job_id, make_lists(followed={ALICE}, blocks={SECOND_KEY: ALICE}))
@@ -310,3 +350,216 @@ def test_preview_without_a_known_owner_leaves_no_job(tmp_path: Path) -> None:
             preview_candidates(connection, read_fixture(), make_lists(), NOW)
 
         assert connection.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+
+def test_start_refuses_an_unexpected_count(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL)
+    saved_job = read_job(ledger, job_id)
+
+    with pytest.raises(UnexpectedCountError, match=r"\b2\b.*\b3\b"):
+        start(ledger, job_id, expected_count=3, lists=make_lists(followed={BOB}))
+
+    assert read_job(ledger, job_id) == saved_job
+    assert read_outcomes(ledger, job_id) == {
+        ALICE: "pending",
+        BOB: "following",
+        CAROL: "pending",
+    }
+
+
+def test_jobs_started_at_the_same_time_get_different_created_at_values(
+    ledger: sqlite3.Connection,
+) -> None:
+    jobs = [preview_dids(ledger, ALICE) for _ in range(3)]
+
+    for job_id in jobs:
+        start(ledger, job_id)
+
+    assert [read_job(ledger, job_id)["record_created_at"] for job_id in jobs] == [
+        "2026-01-02T03:04:05.678Z",
+        "2026-01-02T03:04:05.679Z",
+        "2026-01-02T03:04:05.680Z",
+    ]
+
+
+def test_start_returns_stale_already_blocked_items_to_pending(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, lists=make_lists(blocks={FIRST_KEY: ALICE}))
+    assert read_outcomes(ledger, job_id) == {ALICE: "already_blocked"}
+
+    start(ledger, job_id, expected_count=1)
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
+
+
+def test_job_with_nothing_to_block_can_start(ledger: sqlite3.Connection) -> None:
+    followed = make_lists(followed={ALICE})
+    job_id = preview_dids(ledger, ALICE, lists=followed)
+
+    start(ledger, job_id, expected_count=0, lists=followed, now=LATER)
+
+    job = read_job(ledger, job_id)
+    assert job["status"] == "queued"
+    assert job["started_at"] == to_microseconds(LATER)
+
+
+def test_job_started_twice_at_once_starts_only_once(
+    ledger: sqlite3.Connection, tmp_path: Path
+) -> None:
+    start_times = [NOW, LATER]
+    barrier = Barrier(len(start_times))
+
+    def start_together(job_id: int, now: datetime) -> datetime | None:
+        """Return the start time, or None if the job had already started."""
+        with closing(open_ledger(tmp_path / "state.db", NOW)) as connection:
+            barrier.wait()
+            try:
+                start(connection, job_id, now=now)
+            except JobStateError:
+                return None
+            return now
+
+    with ThreadPoolExecutor(len(start_times)) as executor:
+        for _ in range(20):
+            job_id = preview_dids(ledger, ALICE)
+            results = executor.map(start_together, [job_id] * len(start_times), start_times)
+            successful_starts = [now for now in results if now is not None]
+            assert len(successful_starts) == 1
+            assert read_job(ledger, job_id)["started_at"] == to_microseconds(successful_starts[0])
+
+
+def test_cancelled_preview_has_no_start_time(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE)
+
+    assert cancel_job(ledger, job_id, LATER) == "cancelled"
+
+    job = read_job(ledger, job_id)
+    assert job["status"] == "cancelled"
+    assert job["started_at"] is None
+    assert job["finished_at"] == to_microseconds(LATER)
+
+
+def test_cancel_waits_for_in_flight_batch_before_marking_cancelled(
+    ledger: sqlite3.Connection,
+) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    set_job_status(ledger, job_id, "running")
+    set_item_status(ledger, job_id, "in_flight", FIRST_KEY)
+
+    assert cancel_job(ledger, job_id, NOW) == "cancelling"
+    # A batch can settle in parts, so the job may still have items in flight.
+    finish_cancellation(ledger, job_id, NOW)
+    job = read_job(ledger, job_id)
+    assert (job["status"], job["finished_at"]) == ("cancelling", None)
+
+    set_item_status(ledger, job_id, "applied", FIRST_KEY)
+    finish_cancellation(ledger, job_id, LATER)
+    job = read_job(ledger, job_id)
+    assert (job["status"], job["finished_at"]) == ("cancelled", to_microseconds(LATER))
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_started_job_without_items_in_flight_is_cancelled_at_once(
+    ledger: sqlite3.Connection, status: str
+) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    set_job_status(ledger, job_id, status)
+    other_job = preview_dids(ledger, BOB)
+    set_item_status(ledger, other_job, "in_flight", FIRST_KEY)
+
+    assert cancel_job(ledger, job_id, LATER) == "cancelled"
+
+    assert read_job(ledger, job_id)["finished_at"] == to_microseconds(LATER)
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
+
+
+def test_finishing_a_cancellation_changes_no_other_job(ledger: sqlite3.Connection) -> None:
+    running_job = preview_dids(ledger, ALICE)
+    set_job_status(ledger, running_job, "running")
+    cancelling_job = preview_dids(ledger, ALICE)
+    set_job_status(ledger, cancelling_job, "cancelling")
+    saved_jobs = [read_job(ledger, job_id) for job_id in (running_job, cancelling_job)]
+
+    finish_cancellation(ledger, running_job, LATER)
+
+    assert [read_job(ledger, job_id) for job_id in (running_job, cancelling_job)] == saved_jobs
+
+
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+def test_resumed_job_is_queued_with_its_original_times(
+    ledger: sqlite3.Connection, status: str
+) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    start(ledger, job_id)
+    started_job = read_job(ledger, job_id)
+    ledger.execute("UPDATE jobs SET status = ?, finished_at = 1, error = 'rejected'", (status,))
+
+    resume_job(ledger, job_id)
+
+    assert started_job["status"] == "queued"
+    assert read_job(ledger, job_id) == started_job
+
+
+def test_resume_refuses_a_job_that_never_started(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    cancel(ledger, job_id)
+    cancelled_job = read_job(ledger, job_id)
+
+    with pytest.raises(JobStateError, match="cancelled before it started"):
+        resume_job(ledger, job_id)
+
+    assert read_job(ledger, job_id) == cancelled_job
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [
+        *((start, status) for status in ("queued", "running", "cancelling")),
+        *((start, status) for status in ("cancelled", "completed", "failed")),
+        *((cancel, status) for status in ("cancelling", "cancelled", "completed", "failed")),
+        *((resume_job, status) for status in ("preview", "queued", "running")),
+        *((resume_job, status) for status in ("cancelling", "completed")),
+    ],
+)
+def test_command_in_the_wrong_state_changes_nothing(
+    ledger: sqlite3.Connection, command: Callable[[sqlite3.Connection, int], None], status: str
+) -> None:
+    # Classifying again would return this account to pending.
+    job_id = preview_dids(ledger, ALICE, lists=make_lists(followed={ALICE}))
+    set_job_status(ledger, job_id, status)
+    saved_job = read_job(ledger, job_id)
+
+    with pytest.raises(JobStateError, match=f"is {status}"):
+        command(ledger, job_id)
+
+    assert read_job(ledger, job_id) == saved_job
+    assert read_outcomes(ledger, job_id) == {ALICE: "following"}
+
+
+@pytest.mark.parametrize("command", [start, cancel, resume_job])
+def test_command_on_an_unknown_job_is_refused(
+    ledger: sqlite3.Connection, command: Callable[[sqlite3.Connection, int], None]
+) -> None:
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        command(ledger, UNKNOWN_JOB)
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [pytest.param(start, "preview", id="start"), pytest.param(resume_job, "failed", id="resume")],
+)
+def test_revert_job_is_refused(
+    ledger: sqlite3.Connection, command: Callable[[sqlite3.Connection, int], None], status: str
+) -> None:
+    revert_job = preview_dids(ledger, ALICE)
+    target_job = preview_dids(ledger, ALICE)
+    ledger.execute(
+        "UPDATE jobs SET action = 'revert', reverts_job_id = ? WHERE id = ?",
+        (target_job, revert_job),
+    )
+    set_job_status(ledger, revert_job, status)
+    saved_job = read_job(ledger, revert_job)
+
+    with pytest.raises(JobError, match="revert"):
+        command(ledger, revert_job)
+
+    assert read_job(ledger, revert_job) == saved_job

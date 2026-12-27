@@ -1,6 +1,8 @@
-"""Block jobs: save a preview, classify its accounts, and record the user's choices.
+"""Block jobs: preview them, choose their accounts, and start, cancel, or resume them.
 
 This module makes no requests. Its callers pass in the account's follows and blocks.
+
+A job has a finish time only while it is cancelled, completed, or failed.
 """
 
 import sqlite3
@@ -8,7 +10,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from bluesky_blocker.candidates import Account, Candidates
 from bluesky_blocker.clock import to_microseconds
@@ -16,6 +18,7 @@ from bluesky_blocker.exclusions import Choice, Exclusion, KnownAccounts, find_ex
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, Operation, transaction
 
 _NOBODY: frozenset[str] = frozenset()
+_MILLISECOND = timedelta(milliseconds=1)
 
 
 class JobError(Exception):
@@ -30,8 +33,12 @@ class UnknownAccountError(JobError):
     """The job has no account with this DID."""
 
 
-class NotAPreviewError(JobError):
-    """The job has started or was cancelled, so its accounts can no longer be chosen."""
+class JobStateError(JobError):
+    """The job's state does not allow the request. The message names the state."""
+
+
+class UnexpectedCountError(JobError):
+    """A job would block a different number of accounts than the user confirmed."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -187,12 +194,10 @@ def set_choice(connection: sqlite3.Connection, job_id: int, did: str, choice: Ch
     An item stores only the first reason to leave it out. If the choice removes that reason,
     an existing block that it hid is not found until `classify_items` runs again.
 
-    Raises UnknownJobError, NotAPreviewError, or UnknownAccountError.
+    Raises UnknownJobError, JobStateError, or UnknownAccountError.
     """
     with transaction(connection):
-        status = _read_job_status(connection, job_id)
-        if status != JobStatus.PREVIEW:
-            raise NotAPreviewError(f"job {job_id} is {status}, not a preview")
+        _require_status(connection, job_id, JobStatus.PREVIEW)
         item = connection.execute(
             """
             SELECT id, exclusion FROM items
@@ -215,6 +220,102 @@ def set_choice(connection: sqlite3.Connection, job_id: int, did: str, choice: Ch
         connection.execute(
             "UPDATE items SET choice = ?, status = ?, exclusion = ? WHERE id = ?",
             (choice, _choose_status(exclusion), exclusion, item_id),
+        )
+
+
+def start_job(
+    connection: sqlite3.Connection,
+    job_id: int,
+    lists: AccountLists,
+    now: datetime,
+    *,
+    expected_count: int,
+) -> None:
+    """Classify a preview again and queue it, if it would block exactly the expected number.
+
+    Raises UnexpectedCountError if the number differs. The job is then still a preview, but
+    keeps its new classification. Raises UnknownJobError or JobStateError.
+    """
+    with transaction(connection):
+        _require_status(connection, job_id, JobStatus.PREVIEW)
+        _refuse_revert(connection, job_id)
+        classify_items(connection, job_id, lists)
+        count = summarize_job(connection, job_id, lists.followed_dids).accounts_to_block
+        if count == expected_count:
+            connection.execute(
+                "UPDATE jobs SET status = ?, record_created_at = ?, started_at = ? WHERE id = ?",
+                (
+                    JobStatus.QUEUED,
+                    _choose_record_created_at(connection, now),
+                    to_microseconds(now),
+                    job_id,
+                ),
+            )
+    # After the transaction, because an error inside it would discard the classification.
+    if count != expected_count:
+        raise UnexpectedCountError(
+            f"job {job_id} would block {count} accounts, not the expected {expected_count}"
+        )
+
+
+def cancel_job(connection: sqlite3.Connection, job_id: int, now: datetime) -> JobStatus:
+    """Cancel a job, and return its new status.
+
+    A job with items in flight is only cancelling until `finish_cancellation` runs.
+
+    Raises UnknownJobError, or JobStateError if the job is already cancelled or finished.
+    """
+    with transaction(connection):
+        _require_status(connection, job_id, JobStatus.PREVIEW, JobStatus.QUEUED, JobStatus.RUNNING)
+        has_items_in_flight = connection.execute(
+            "SELECT 1 FROM items WHERE job_id = ? AND status = 'in_flight' LIMIT 1", (job_id,)
+        ).fetchone()
+        if has_items_in_flight:
+            status, finished_at = JobStatus.CANCELLING, None
+        else:
+            status, finished_at = JobStatus.CANCELLED, to_microseconds(now)
+        connection.execute(
+            "UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?",
+            (status, finished_at, job_id),
+        )
+    return status
+
+
+def finish_cancellation(connection: sqlite3.Connection, job_id: int, now: datetime) -> None:
+    """Mark a cancelling job cancelled if none of its items are still in flight.
+
+    Call this in every transaction that settles a batch, after the items change. It does
+    nothing if the job is not cancelling.
+    """
+    connection.execute(
+        """
+        UPDATE jobs SET status = 'cancelled', finished_at = ?
+        WHERE id = ? AND status = 'cancelling' AND NOT EXISTS (
+            SELECT 1 FROM items WHERE job_id = jobs.id AND status = 'in_flight'
+        )
+        """,
+        (to_microseconds(now), job_id),
+    )
+
+
+def resume_job(connection: sqlite3.Connection, job_id: int) -> None:
+    """Queue a cancelled or failed job again, to continue with its pending items.
+
+    The job keeps its start time and the `createdAt` of its records.
+
+    Raises UnknownJobError, or JobStateError if the job is in another state or never started.
+    """
+    with transaction(connection):
+        status = _require_status(connection, job_id, JobStatus.CANCELLED, JobStatus.FAILED)
+        _refuse_revert(connection, job_id)
+        (started_at,) = connection.execute(
+            "SELECT started_at FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if started_at is None:
+            raise JobStateError(f"job {job_id} was {status} before it started")
+        connection.execute(
+            "UPDATE jobs SET status = ?, finished_at = NULL, error = NULL WHERE id = ?",
+            (JobStatus.QUEUED, job_id),
         )
 
 
@@ -316,3 +417,33 @@ def _read_job_status(connection: sqlite3.Connection, job_id: int) -> JobStatus:
     if row is None:
         raise UnknownJobError(f"there is no job {job_id}")
     return JobStatus(row[0])
+
+
+def _require_status(connection: sqlite3.Connection, job_id: int, *allowed: JobStatus) -> JobStatus:
+    """Return a job's status, or raise JobStateError if it is not one of those allowed."""
+    status = _read_job_status(connection, job_id)
+    if status not in allowed:
+        raise JobStateError(f"job {job_id} is {status}, but must be {' or '.join(allowed)}")
+    return status
+
+
+def _refuse_revert(connection: sqlite3.Connection, job_id: int) -> None:
+    (action,) = connection.execute("SELECT action FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if action != JobAction.BLOCK:
+        raise JobError(f"job {job_id} is a {action} job, not a block job")
+
+
+def _choose_record_created_at(connection: sqlite3.Connection, now: datetime) -> str:
+    """Return the first millisecond, from the current one on, that no other job uses.
+
+    A lost job can be found again by this time, because all of its records share it.
+    """
+    moment = now.astimezone(UTC).replace(tzinfo=None)
+    while True:
+        text = f"{moment.isoformat(timespec='milliseconds')}Z"
+        is_used = connection.execute(
+            "SELECT 1 FROM jobs WHERE record_created_at = ?", (text,)
+        ).fetchone()
+        if not is_used:
+            return text
+        moment += _MILLISECOND
