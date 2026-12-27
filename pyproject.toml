@@ -29,6 +29,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "actionlint-py>=1.7.12",
+    "hypothesis>=6.177.1",
     "mypy>=2.4",
     "pre-commit>=4.6",
     "pytest>=9.1",
