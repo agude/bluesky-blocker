@@ -17,7 +17,9 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Typing :: Typed",
 ]
-dependencies = []
+dependencies = [
+    "httpx>=0.29.0",
+]
 
 [project.scripts]
 bluesky-blocker = "bluesky_blocker.cli:main"
