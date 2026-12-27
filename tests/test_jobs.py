@@ -1,0 +1,312 @@
+"""Tests for preview jobs."""
+
+import sqlite3
+from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from bluesky_blocker.candidates import Candidates, parse_candidates
+from bluesky_blocker.exclusions import Choice, Exclusion
+from bluesky_blocker.jobs import (
+    AccountLists,
+    NamedAccount,
+    NotAPreviewError,
+    UnknownAccountError,
+    UnknownJobError,
+    classify_items,
+    list_items,
+    preview_accounts,
+    preview_candidates,
+    set_choice,
+    summarize_job,
+)
+from bluesky_blocker.ledger import bind_owner, open_ledger, transaction
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "candidates-v1.json"
+NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
+
+OWNER = "did:plc:owner"
+ALICE = "did:plc:alice"
+BOB = "did:plc:bob"
+CAROL = "did:plc:carol"
+DAVE = "did:web:dave.example"
+TARGET = "did:plc:target"
+
+ALICE_POST = "https://bsky.app/profile/did:plc:alice/post/3alicereply"
+BOB_POST = "https://bsky.app/profile/did:plc:bob/post/3bobquote"
+
+FIRST_KEY = "3aaaaaaaaaaaa"
+SECOND_KEY = "3bbbbbbbbbbbb"
+
+NOBODY: frozenset[str] = frozenset()
+UNKNOWN_JOB = 99
+
+
+def make_lists(
+    *, followed: AbstractSet[str] = NOBODY, blocks: Mapping[str, str] | None = None
+) -> AccountLists:
+    return AccountLists(followed_dids=followed, block_records=blocks or {})
+
+
+def read_fixture() -> Candidates:
+    return parse_candidates(FIXTURE.read_text(encoding="utf-8"))
+
+
+def preview_dids(
+    connection: sqlite3.Connection, *dids: str, lists: AccountLists | None = None
+) -> int:
+    """Preview a plain list of DIDs, and return the job ID."""
+    accounts = [NamedAccount(did=did) for did in dids]
+    return preview_accounts(connection, accounts, lists or make_lists(), NOW).job_id
+
+
+def classify_again(connection: sqlite3.Connection, job_id: int, lists: AccountLists) -> None:
+    with transaction(connection):
+        classify_items(connection, job_id, lists)
+
+
+def read_outcomes(connection: sqlite3.Connection, job_id: int) -> dict[str | None, str]:
+    """Return the exclusion of each skipped account, and the status of each other account."""
+    return {item.did: item.exclusion or item.status for item in list_items(connection, job_id)}
+
+
+def set_item_status(
+    connection: sqlite3.Connection, job_id: int, status: str, key: str | None = None
+) -> None:
+    """Put every item of a job in a state that only the worker sets."""
+    connection.execute(
+        "UPDATE items SET status = ?, rkey = ?, exclusion = NULL WHERE job_id = ?",
+        (status, key, job_id),
+    )
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(open_ledger(tmp_path / "state.db", NOW)) as connection:
+        bind_owner(connection, OWNER)
+        yield connection
+
+
+def test_preview_records_every_source(ledger: sqlite3.Connection) -> None:
+    # A second job with the same posts and accounts must not share or change the first one's.
+    jobs = [preview_candidates(ledger, read_fixture(), make_lists(), NOW).job_id for _ in range(2)]
+
+    for job_id in jobs:
+        sources = ledger.execute(
+            """
+            SELECT items.subject_did, item_sources.kind, posts.url, posts.reason
+            FROM item_sources
+            JOIN items ON items.id = item_sources.item_id
+            JOIN posts ON posts.id = item_sources.post_id
+            WHERE items.job_id = ? AND posts.job_id = items.job_id
+            """,
+            (job_id,),
+        ).fetchall()
+        assert sorted(sources) == [
+            (ALICE, "reply", ALICE_POST, "A synthetic reply to the target post."),
+            (BOB, "like", ALICE_POST, "A synthetic reply to the target post."),
+            (BOB, "quote", BOB_POST, "A synthetic quote of the target post."),
+            (CAROL, "repost", BOB_POST, "A synthetic quote of the target post."),
+            (DAVE, "like", ALICE_POST, "A synthetic reply to the target post."),
+        ]
+
+
+def test_choice_survives_reclassification(ledger: sqlite3.Connection) -> None:
+    lists = make_lists(followed={ALICE})
+    job_id = preview_dids(ledger, ALICE, BOB, lists=lists)
+    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
+
+    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
+    set_choice(ledger, job_id, BOB, Choice.DESELECTED)
+    chosen = {ALICE: "pending", BOB: "deselected"}
+    assert read_outcomes(ledger, job_id) == chosen
+
+    for reloaded_lists in (lists, make_lists(), make_lists(followed={ALICE, BOB})):
+        classify_again(ledger, job_id, reloaded_lists)
+        assert read_outcomes(ledger, job_id) == chosen
+
+
+@pytest.mark.parametrize(
+    ("status", "started_at"),
+    [pytest.param("queued", 1, id="started"), pytest.param("cancelled", None, id="cancelled")],
+)
+def test_choice_is_refused_after_start(
+    ledger: sqlite3.Connection, status: str, started_at: int | None
+) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    ledger.execute("UPDATE jobs SET status = ?, started_at = ?", (status, started_at))
+
+    with pytest.raises(NotAPreviewError, match=status):
+        set_choice(ledger, job_id, ALICE, Choice.DESELECTED)
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
+
+
+def test_choice_reports_an_unknown_job_or_account(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    preview_dids(ledger, BOB)
+
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        set_choice(ledger, UNKNOWN_JOB, ALICE, Choice.SELECTED)
+    with pytest.raises(UnknownAccountError, match=BOB):
+        set_choice(ledger, job_id, BOB, Choice.SELECTED)
+
+
+def test_selecting_does_not_override_self_or_already_blocked(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, OWNER, ALICE, lists=make_lists(blocks={FIRST_KEY: ALICE}))
+
+    for did in (OWNER, ALICE):
+        set_choice(ledger, job_id, did, Choice.SELECTED)
+
+    assert read_outcomes(ledger, job_id) == {OWNER: "self", ALICE: "already_blocked"}
+
+
+def test_accounts_are_classified_again_in_both_directions(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, lists=make_lists(blocks={FIRST_KEY: ALICE}))
+    assert read_outcomes(ledger, job_id) == {ALICE: "already_blocked", BOB: "pending"}
+
+    classify_again(ledger, job_id, make_lists(followed={BOB}))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending", BOB: "following"}
+
+
+def test_target_author_stays_excluded_after_an_unfollow(ledger: sqlite3.Connection) -> None:
+    fixture = read_fixture()
+    candidates = Candidates(
+        rule=fixture.rule,
+        target_author_dids=frozenset({ALICE}),
+        posts=fixture.posts,
+        accounts=fixture.accounts,
+    )
+    job_id = preview_candidates(ledger, candidates, make_lists(followed={ALICE}), NOW).job_id
+    assert read_outcomes(ledger, job_id)[ALICE] == "following"
+
+    classify_again(ledger, job_id, make_lists())
+
+    assert read_outcomes(ledger, job_id)[ALICE] == "target_author"
+
+
+def test_applied_item_counts_as_blocked_when_the_listing_misses_it(
+    ledger: sqlite3.Connection,
+) -> None:
+    earlier_job = preview_dids(ledger, ALICE)
+    set_item_status(ledger, earlier_job, "applied", FIRST_KEY)
+
+    job_id = preview_dids(ledger, ALICE, BOB)
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "already_blocked", BOB: "pending"}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        pytest.param({FIRST_KEY: ALICE}, "pending", id="only-the-reverted-record"),
+        pytest.param(
+            {FIRST_KEY: ALICE, SECOND_KEY: ALICE}, "already_blocked", id="another-record-too"
+        ),
+    ],
+)
+def test_listed_record_of_a_reverted_item_does_not_count_as_blocked(
+    ledger: sqlite3.Connection, blocks: dict[str, str], expected: str
+) -> None:
+    earlier_job = preview_dids(ledger, ALICE)
+    set_item_status(ledger, earlier_job, "reverted", FIRST_KEY)
+
+    job_id = preview_dids(ledger, ALICE, lists=make_lists(blocks=blocks))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: expected}
+
+
+@pytest.mark.parametrize("status", ["in_flight", "applied", "failed", "reverted"])
+def test_classifying_leaves_sent_items_unchanged(ledger: sqlite3.Connection, status: str) -> None:
+    job_id = preview_dids(ledger, ALICE)
+    ledger.execute("INSERT INTO batches (job_id, sent_at, points) VALUES (?, 0, 3)", (job_id,))
+    ledger.execute("UPDATE items SET batch_id = last_insert_rowid()")
+    set_item_status(ledger, job_id, status, FIRST_KEY)
+
+    classify_again(ledger, job_id, make_lists(followed={ALICE}, blocks={SECOND_KEY: ALICE}))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: status}
+
+
+def test_classifying_one_job_leaves_others_unchanged(ledger: sqlite3.Connection) -> None:
+    other_job = preview_dids(ledger, ALICE)
+    job_id = preview_dids(ledger, ALICE)
+
+    classify_again(ledger, job_id, make_lists(followed={ALICE}))
+
+    assert read_outcomes(ledger, other_job) == {ALICE: "pending"}
+
+
+def test_unresolved_handle_is_listed_as_not_found(ledger: sqlite3.Connection) -> None:
+    accounts = [
+        NamedAccount(did=ALICE, handle="alice.example"),
+        NamedAccount(handle="gone.example"),
+        NamedAccount(handle="missing.test"),
+    ]
+    job_id = preview_accounts(ledger, accounts, make_lists(), NOW).job_id
+
+    missing = list_items(ledger, job_id, Exclusion.NOT_FOUND)
+
+    assert [(item.did, item.handle) for item in missing] == [
+        (None, "gone.example"),
+        (None, "missing.test"),
+    ]
+    assert len(list_items(ledger, job_id)) == len(accounts)
+
+
+def test_summary_counts_accounts_by_outcome(ledger: sqlite3.Connection) -> None:
+    lists = make_lists(followed={ALICE, BOB}, blocks={FIRST_KEY: CAROL})
+    dids = [OWNER, ALICE, BOB, CAROL, DAVE, TARGET]
+    accounts = [*(NamedAccount(did=did) for did in dids), NamedAccount(handle="gone.example")]
+
+    summary = preview_accounts(ledger, accounts, lists, NOW)
+
+    assert summary.accounts_to_block == 2
+    assert summary.excluded == {
+        "deselected": 0,
+        "self": 1,
+        "not_found": 1,
+        "following": 2,
+        "target_author": 0,
+        "already_blocked": 1,
+    }
+
+
+def test_summary_lists_followed_accounts_that_were_selected(ledger: sqlite3.Connection) -> None:
+    followed = {ALICE, BOB, TARGET}
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL, lists=make_lists(followed=followed))
+    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
+
+    summary = summarize_job(ledger, job_id, followed)
+
+    assert [(item.did, item.status) for item in summary.followed] == [
+        (ALICE, "pending"),
+        (BOB, "skipped"),
+    ]
+    assert summary.accounts_to_block == 2
+
+
+def test_listing_an_unknown_job_is_an_error(ledger: sqlite3.Connection) -> None:
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        list_items(ledger, UNKNOWN_JOB)
+
+
+def test_list_with_a_repeated_account_leaves_no_job(ledger: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        preview_dids(ledger, ALICE, BOB, ALICE)
+
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+
+def test_preview_without_a_known_owner_leaves_no_job(tmp_path: Path) -> None:
+    # Without the owner's DID, a file that names the owner would not be caught.
+    with closing(open_ledger(tmp_path / "unowned.db", NOW)) as connection:
+        with pytest.raises(RuntimeError, match="bind_owner"):
+            preview_candidates(connection, read_fixture(), make_lists(), NOW)
+
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
