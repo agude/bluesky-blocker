@@ -1,8 +1,14 @@
-"""The current time and sleep, in one place so that tests can replace them."""
+"""The current time, sleep, and the conversion of times to whole microseconds.
+
+The time and sleep are in one place so that tests can replace them.
+"""
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
 
 
 class Clock(Protocol):
@@ -28,3 +34,13 @@ class SystemClock:
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
+
+
+def to_microseconds(moment: datetime) -> int:
+    """Return the whole microseconds from 1970 in UTC to an aware datetime."""
+    return (moment - _EPOCH) // _MICROSECOND
+
+
+def from_microseconds(microseconds: int) -> datetime:
+    """Return the aware datetime in UTC that is this many microseconds after 1970."""
+    return _EPOCH + microseconds * _MICROSECOND

@@ -6,7 +6,9 @@ order, so keys sort as text in the order of their times.
 """
 
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
+
+from bluesky_blocker.clock import to_microseconds
 
 _ALPHABET = "234567abcdefghijklmnopqrstuvwxyz"
 _KEY_LENGTH = 13
@@ -16,9 +18,6 @@ _CLOCK_IDENTIFIER_BITS = 10
 
 # The first character is limited because the top bit of the integer is always 0.
 _TID_PATTERN = re.compile(r"[2-7a-j][2-7a-z]{12}")
-
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_MICROSECOND = timedelta(microseconds=1)
 
 
 def next_record_key(now: datetime, last_key: str | None) -> str:
@@ -30,7 +29,7 @@ def next_record_key(now: datetime, last_key: str | None) -> str:
 
     Raises ValueError if the last key is not a TID or no later TID exists.
     """
-    timestamp = (now - _EPOCH) // _MICROSECOND
+    timestamp = to_microseconds(now)
     if last_key is not None:
         timestamp = max(timestamp, _decode_timestamp(last_key) + 1)
     return _encode_timestamp(timestamp)

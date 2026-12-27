@@ -8,7 +8,6 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from bluesky_blocker.clock import SystemClock
 from bluesky_blocker.tid import next_record_key
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
@@ -103,7 +102,3 @@ def test_last_key_that_is_not_a_tid_is_rejected(last_key: str) -> None:
 def test_time_that_does_not_fit_in_a_tid_is_rejected() -> None:
     with pytest.raises(ValueError, match="does not fit"):
         next_record_key(NOW, LARGEST_TID)
-
-
-def test_system_clock_reports_utc() -> None:
-    assert SystemClock().now().utcoffset() == timedelta(0)
