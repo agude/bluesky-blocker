@@ -1,0 +1,276 @@
+"""The SQLite ledger of one Bluesky account: its jobs, their items, and every write request.
+
+The worker and the commands use the ledger at the same time, so any committed row can change
+between two transactions. If a write depends on a read, do both in one `transaction()`.
+
+Times are stored as whole microseconds since 1970 in UTC. Convert them with
+`to_microseconds` and `from_microseconds`. The exception is `jobs.record_created_at`, which
+is the exact text of `createdAt` in the job's records on Bluesky.
+"""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+
+from bluesky_blocker.candidates import SourceKind
+from bluesky_blocker.clock import to_microseconds
+from bluesky_blocker.exclusions import Choice, Exclusion
+
+_SCHEMA_VERSION = 1
+_BUSY_TIMEOUT_SECONDS = 30
+
+
+class LedgerError(Exception):
+    """The ledger has an unknown schema version or belongs to another account."""
+
+
+class JobAction(StrEnum):
+    """What a job does. The values are stored in the ledger."""
+
+    BLOCK = "block"
+    REVERT = "revert"
+
+
+class JobStatus(StrEnum):
+    """How far a job has progressed. The values are stored in the ledger.
+
+    A cancelling job waits for the result of its last batch.
+    """
+
+    PREVIEW = "preview"
+    QUEUED = "queued"
+    RUNNING = "running"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class Operation(StrEnum):
+    """What an item does to a block record. The values are stored in the ledger."""
+
+    CREATE = "create"
+    DELETE = "delete"
+
+
+class ItemStatus(StrEnum):
+    """What happened to an item. The values are stored in the ledger.
+
+    An applied create owns a live record, and a reverted create no longer does. An applied
+    delete means that the record is gone. Items are in flight while the result of their
+    batch is unknown.
+    """
+
+    PENDING = "pending"
+    IN_FLIGHT = "in_flight"
+    APPLIED = "applied"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+    REVERTED = "reverted"
+
+
+def _list_values(values: type[StrEnum]) -> str:
+    """Write the values of an enum as a list for the SQL operator IN."""
+    return ", ".join(f"'{value}'" for value in values)
+
+
+_SCHEMA = (
+    """
+    CREATE TABLE ledger_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        owner_did TEXT,
+        created_at INTEGER NOT NULL,
+        listed_at INTEGER,
+        worker_error TEXT,
+        worker_error_at INTEGER
+    ) STRICT
+    """,
+    f"""
+    CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY,
+        action TEXT NOT NULL CHECK (action IN ({_list_values(JobAction)})),
+        note TEXT,
+        rule TEXT,
+        record_created_at TEXT UNIQUE,
+        reverts_job_id INTEGER REFERENCES jobs (id),
+        reverts_post_id INTEGER REFERENCES posts (id),
+        include_overlapping INTEGER NOT NULL DEFAULT 0 CHECK (include_overlapping IN (0, 1)),
+        status TEXT NOT NULL CHECK (status IN ({_list_values(JobStatus)})),
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        CHECK ((action = 'revert') = (reverts_job_id IS NOT NULL)),
+        -- A job can be cancelled before or after it starts.
+        CHECK (status = 'cancelled' OR (status = 'preview') = (started_at IS NULL))
+    ) STRICT
+    """,
+    """
+    CREATE TABLE posts (
+        id INTEGER PRIMARY KEY,
+        job_id INTEGER NOT NULL REFERENCES jobs (id),
+        url TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        UNIQUE (job_id, url)
+    ) STRICT
+    """,
+    f"""
+    CREATE TABLE items (
+        id INTEGER PRIMARY KEY,
+        job_id INTEGER NOT NULL REFERENCES jobs (id),
+        operation TEXT NOT NULL CHECK (operation IN ({_list_values(Operation)})),
+        source_item_id INTEGER REFERENCES items (id),
+        subject_did TEXT,
+        handle TEXT,
+        -- Set once, when a candidates file is saved. The exclusion cannot replace it, because
+        -- it holds only the first reason that applies.
+        is_target_author INTEGER NOT NULL DEFAULT 0 CHECK (is_target_author IN (0, 1)),
+        choice TEXT CHECK (choice IN ({_list_values(Choice)})),
+        exclusion TEXT CHECK (exclusion IN ({_list_values(Exclusion)})),
+        rkey TEXT,
+        batch_id INTEGER REFERENCES batches (id),
+        status TEXT NOT NULL CHECK (status IN ({_list_values(ItemStatus)})),
+        note TEXT,
+        error TEXT,
+        -- A delete names the record to remove and the create item that owned it.
+        CHECK ((operation = 'delete') = (source_item_id IS NOT NULL)),
+        CHECK (operation = 'create' OR rkey IS NOT NULL),
+        CHECK (operation = 'create' OR status <> 'reverted'),
+        CHECK (operation = 'create' OR is_target_author = 0),
+        -- Only a handle that did not resolve has no DID.
+        CHECK (subject_did IS NOT NULL OR (status = 'skipped' AND handle IS NOT NULL)),
+        CHECK ((operation = 'create' AND status = 'skipped') = (exclusion IS NOT NULL)),
+        CHECK (status NOT IN ('in_flight', 'applied') OR rkey IS NOT NULL),
+        CHECK (status <> 'in_flight' OR batch_id IS NOT NULL)
+    ) STRICT
+    """,
+    f"""
+    CREATE TABLE item_sources (
+        item_id INTEGER NOT NULL REFERENCES items (id),
+        post_id INTEGER NOT NULL REFERENCES posts (id),
+        kind TEXT NOT NULL CHECK (kind IN ({_list_values(SourceKind)})),
+        PRIMARY KEY (item_id, post_id, kind)
+    ) STRICT, WITHOUT ROWID
+    """,
+    # A batch without an outcome was sent, or was about to be, and its result is unknown.
+    # Resends can leave several of these, so only items in flight show an unsettled batch.
+    """
+    CREATE TABLE batches (
+        id INTEGER PRIMARY KEY,
+        job_id INTEGER NOT NULL REFERENCES jobs (id),
+        resend_of INTEGER REFERENCES batches (id),
+        sent_at INTEGER NOT NULL,
+        points INTEGER NOT NULL CHECK (points > 0),
+        outcome TEXT,
+        limit_remaining INTEGER,
+        limit_reset_at INTEGER,
+        CHECK ((limit_remaining IS NULL) = (limit_reset_at IS NULL))
+    ) STRICT
+    """,
+    # The DID comes first so that this index also finds every create item for an account.
+    # SQLite uses it only for a query that has the condition operation = 'create'.
+    """
+    CREATE UNIQUE INDEX creates_by_account ON items (subject_did, job_id)
+    WHERE operation = 'create'
+    """,
+    """
+    CREATE UNIQUE INDEX deletes_by_job_and_record ON items (job_id, rkey)
+    WHERE operation = 'delete'
+    """,
+    # The job comes first. If the status did, SQLite would use this index instead of
+    # creates_by_account to find the applied item of one account, and read all applied items.
+    "CREATE INDEX items_by_job_and_status ON items (job_id, status)",
+    "CREATE INDEX items_by_record_key ON items (rkey)",
+    "CREATE INDEX batches_by_time ON batches (sent_at)",
+)
+
+
+def open_ledger(path: Path, now: datetime) -> sqlite3.Connection:
+    """Open the ledger, and create it if the file is missing or empty.
+
+    The connection commits each statement by itself. Use `transaction()` to group them.
+
+    Raises LedgerError, and leaves the file unchanged, if it has another schema version.
+    """
+    connection = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA synchronous = FULL")
+        _create_or_check_schema(connection, now)
+        _enable_wal(connection)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+@contextmanager
+def transaction(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commit every change made in the block, or none of them if it raises.
+
+    The block has the ledger's only write lock from its start, so what it reads stays
+    current until it ends. Do not wait or send requests in the block. Transactions cannot
+    be nested.
+    """
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.execute("COMMIT")
+    except BaseException:
+        # SQLite has already rolled back after some errors, such as a full disk.
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
+def bind_owner(connection: sqlite3.Connection, owner_did: str) -> None:
+    """Record the ledger's account on first use, and check it on every later use.
+
+    Raises LedgerError if the ledger belongs to another account.
+    """
+    with transaction(connection):
+        connection.execute(
+            "UPDATE ledger_meta SET owner_did = ? WHERE owner_did IS NULL", (owner_did,)
+        )
+        (recorded_did,) = connection.execute("SELECT owner_did FROM ledger_meta").fetchone()
+    if recorded_did != owner_did:
+        raise LedgerError(f"the ledger belongs to {recorded_did}, not to {owner_did}")
+
+
+def _create_or_check_schema(connection: sqlite3.Connection, now: datetime) -> None:
+    # One transaction, so that only one of two processes creates the tables.
+    with transaction(connection):
+        (version,) = connection.execute("PRAGMA user_version").fetchone()
+        (table_count,) = connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        if version == 0 and table_count == 0:
+            _create_schema(connection, now)
+        elif version != _SCHEMA_VERSION:
+            raise LedgerError(
+                f"schema version {version} is not supported, only version {_SCHEMA_VERSION}"
+            )
+
+
+def _create_schema(connection: sqlite3.Connection, now: datetime) -> None:
+    # Not executescript(), which commits the open transaction first.
+    for statement in _SCHEMA:
+        connection.execute(statement)
+    connection.execute("INSERT INTO ledger_meta (created_at) VALUES (?)", (to_microseconds(now),))
+    connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+
+def _enable_wal(connection: sqlite3.Connection) -> None:
+    """Switch the file to WAL mode, which it then keeps."""
+    while True:
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+        # The switch can fail at once, without the busy timeout, if another process is
+        # writing. An exclusive lock does wait, and raises when the timeout ends.
+        connection.execute("BEGIN EXCLUSIVE")
+        connection.execute("COMMIT")
