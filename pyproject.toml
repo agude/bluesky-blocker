@@ -37,6 +37,9 @@ dev = [
     "ruff>=0.17.0",
     "zizmor>=1.30",
 ]
+mutation = [
+    "mutmut==3.8.1",
+]
 
 [tool.uv]
 # Ignore releases younger than a week, so a compromised upload has time to be
@@ -83,3 +86,9 @@ addopts = ["--cov=bluesky_blocker", "--cov-report=term-missing", "--cov-fail-und
 
 [tool.coverage.run]
 branch = true
+
+[tool.mutmut]
+source_paths = ["src/bluesky_blocker"]
+only_mutate = ["src/bluesky_blocker/exclusions.py", "src/bluesky_blocker/limits.py"]
+pytest_add_cli_args = ["-o", "addopts=", "--hypothesis-profile=ci"]
+pytest_add_cli_args_test_selection = ["tests/test_exclusions.py", "tests/test_limits.py"]

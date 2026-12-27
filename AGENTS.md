@@ -19,6 +19,7 @@ CI pass.
 | `just format` | Applies ruff format and the safe ruff fixes. |
 | `just type-check` | Runs mypy in strict mode. |
 | `just test` | Runs pytest with a 90% branch-coverage floor. |
+| `just mutate` | Runs mutation tests on the modules that `tool.mutmut` lists in `pyproject.toml`. Fails unless the tests kill every mutant. |
 | `just check` | Runs lint, type-check, and test. Run it before every commit. |
 | `just build package-check` | Builds the package, installs the wheel in a clean environment, and smoke-tests it. |
 | `just lock` | Updates `uv.lock` after a dependency change. |
@@ -53,5 +54,8 @@ CI pass.
 - A Python version in the test matrix is a support claim. Keep the matrix,
   the classifiers, `requires-python`, ruff's `target-version`, and mypy's
   `python_version` consistent.
+- Run `just mutate` after you change a module that `tool.mutmut` lists, or its
+  tests. `just check` does not run it, but CI does. If a mutant survives, add a
+  test or simplify the code. Do not suppress it.
 - The pre-commit hook runs `just lint` and changes nothing. If it fails, run
   `just format`, then commit again.

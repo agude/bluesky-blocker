@@ -34,7 +34,38 @@ type-check:
 test *args:
     uv run --locked pytest {{ args }}
 
-# Run every check that CI runs on the source tree.
+# Run the mutation tests, and fail on any mutant that the tests did not kill.
+mutate jobs="2":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # mutmut keeps results between runs, even after the test that killed a
+    # mutant is deleted.
+    rm -rf mutants
+    uv run --locked --group mutation mutmut run --max-children {{ quote(jobs) }}
+    results="$(uv run --locked --group mutation mutmut results --all true)"
+    # mutmut passes over a configured file that is missing or has no mutants.
+    files="$(uv run --locked python -c \
+        'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["tool"]["mutmut"]["only_mutate"], sep="\n")')"
+    while IFS= read -r file; do
+        module="${file#src/}"
+        module="${module%.py}"
+        module="${module//\//.}"
+        if ! grep -qF " $module." <<< "$results"; then
+            echo "mutate: no mutants in '$file', which pyproject.toml lists" >&2
+            exit 1
+        fi
+    done <<< "$files"
+    # grep exits 1 when every mutant was killed.
+    survivors="$(grep -v ': killed$' <<< "$results" || true)"
+    if [[ -n "$survivors" ]]; then
+        echo "mutate: these mutants were not killed. Inspect one with:" >&2
+        echo "mutate:   uv run --locked --group mutation mutmut show NAME" >&2
+        printf '%s\n' "$survivors" >&2
+        exit 1
+    fi
+    echo "mutate: killed all $(wc -l <<< "$results" | tr -d ' ') mutants"
+
+# Run every check that CI runs on the source tree, except `mutate`.
 check: lint type-check test
 
 # Install the pre-commit hook, which runs `just lint`.
@@ -145,4 +176,4 @@ release bump:
 
 # Remove build output, tool caches, and the virtual environment.
 clean:
-    rm -rf .coverage .mypy_cache .pytest_cache .ruff_cache .venv build dist htmlcov
+    rm -rf .coverage .hypothesis .mypy_cache .pytest_cache .ruff_cache .venv build dist htmlcov mutants
