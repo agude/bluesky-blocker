@@ -1,0 +1,65 @@
+{
+  "format": "bluesky-block-candidates",
+  "version": 1,
+  "created_at": "2026-01-02",
+  "rule": "Accounts that posted, liked, or reposted a synthetic reply or quote.",
+  "targets": [
+    "https://bsky.app/profile/did:plc:target/post/3targetpost"
+  ],
+  "posts": [
+    {
+      "url": "https://bsky.app/profile/did:plc:alice/post/3alicereply",
+      "reason": "A synthetic reply to the target post."
+    },
+    {
+      "url": "https://bsky.app/profile/did:plc:bob/post/3bobquote",
+      "reason": "A synthetic quote of the target post."
+    }
+  ],
+  "accounts": [
+    {
+      "did": "did:plc:alice",
+      "handle": "alice.example",
+      "sources": [
+        {
+          "kind": "reply",
+          "post": "https://bsky.app/profile/did:plc:alice/post/3alicereply"
+        }
+      ]
+    },
+    {
+      "did": "did:plc:bob",
+      "handle": "bob.example",
+      "sources": [
+        {
+          "kind": "like",
+          "post": "https://bsky.app/profile/did:plc:alice/post/3alicereply"
+        },
+        {
+          "kind": "quote",
+          "post": "https://bsky.app/profile/did:plc:bob/post/3bobquote"
+        }
+      ]
+    },
+    {
+      "did": "did:plc:carol",
+      "handle": "carol.test",
+      "sources": [
+        {
+          "kind": "repost",
+          "post": "https://bsky.app/profile/did:plc:bob/post/3bobquote"
+        }
+      ]
+    },
+    {
+      "did": "did:web:dave.example",
+      "handle": "dave.example",
+      "sources": [
+        {
+          "kind": "like",
+          "post": "https://bsky.app/profile/did:plc:alice/post/3alicereply"
+        }
+      ]
+    }
+  ]
+}
