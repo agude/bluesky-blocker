@@ -383,12 +383,14 @@ class Job:
         self.listed_at = listed_at
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(kw_only=True)
 class SentWrite:
     """A request to write a batch, and the time when it was built."""
 
     time: datetime
     writes: tuple[Write, ...]
+    # It used no points, because the worker saw that its token was refused.
+    is_refused: bool = False
 
     @property
     def points(self) -> int:
@@ -612,8 +614,6 @@ class BlockJobs(RuleBasedStateMachine):
         # The records of the unsettled batch that the worker's latest look did not find.
         self.keys_not_found: set[str] = set()
         self.sent_writes: list[SentWrite] = []
-        # Requests that used no points, because the worker saw that its token was refused.
-        self.refused_writes: list[SentWrite] = []
         self.limit_ends: set[datetime] = set()
         # The points left and the reset time in the newest reply to a write. The worker can
         # stop before it saves what a reply said.
@@ -1130,7 +1130,7 @@ class BlockJobs(RuleBasedStateMachine):
         if reply is None:
             return
         if read_error_name(reply) in ("ExpiredToken", "InvalidToken"):
-            self.refused_writes.append(self.sent_writes[-1])
+            self.sent_writes[-1].is_refused = True
         elif reply.status_code == httpx.codes.BAD_REQUEST and len(writes) == 1:
             job.refused_dids.add(writes[0].did)
             job.refused_in_a_row.add(writes[0].did)
@@ -1261,7 +1261,7 @@ class BlockJobs(RuleBasedStateMachine):
             other_points = sum(
                 write.points
                 for write in self.sent_writes
-                if write.time > sent.time - window and write not in self.refused_writes
+                if write.time > sent.time - window and not write.is_refused
             )
             if is_resend and sent.points > cap:
                 event("batch sent again that is larger than a cap")
