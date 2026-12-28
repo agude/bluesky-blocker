@@ -6,6 +6,7 @@ instead of handling the mistake as an outage.
 
 import json
 import re
+from base64 import urlsafe_b64encode
 from bisect import bisect_left, insort
 from collections import deque
 from collections.abc import Callable
@@ -29,6 +30,11 @@ _POINTS = {_CREATE: 3, _DELETE: 1}
 _MAXIMUM_WRITES = 200
 _DEFAULT_PAGE_SIZE = 50
 _MAXIMUM_PAGE_SIZE = 100
+
+_ACCESS_TOKEN_LIFETIME = timedelta(hours=2)
+_REFRESH_TOKEN_LIFETIME = timedelta(days=90)
+_SIGN_INS_PER_FIVE_MINUTES = 30
+_SIGN_INS_PER_DAY = 300
 
 # Any DID method is valid here, because the server accepts more than the service does.
 _DID_PATTERN = re.compile(r"did:[a-z]+:[A-Za-z0-9._:%-]*[A-Za-z0-9._-]")
@@ -60,6 +66,15 @@ class ReceivedRequest:
     token: str | None = field(repr=False)
 
 
+def make_token(claims: object) -> str:
+    """Return a JSON Web Token with these claims, and a signature that is not valid."""
+    parts = [
+        urlsafe_b64encode(json.dumps(part).encode()).decode().rstrip("=")
+        for part in ({"typ": "JWT"}, claims)
+    ]
+    return ".".join([*parts, "synthetic-signature"])
+
+
 class FakePds:
     """The PDS of one account.
 
@@ -79,18 +94,25 @@ class FakePds:
         self.before_request: Callable[[ReceivedRequest], None] | None = None
         # Accounts with a valid DID whose block records the server refuses.
         self.refused_subjects: set[str] = set()
+        # Change it to refuse every later sign-in with the old password.
+        self.app_password = "synthetic-app-password"
 
         self._clock = clock
         self._collections = {BLOCK: _Collection(), FOLLOW: _Collection()}
         # The hour comes first, because the server reports it if both limits are exceeded.
-        self._windows = (
+        self._write_windows = (
             _Window(hourly_limit, timedelta(hours=1)),
             _Window(daily_limit, timedelta(hours=24)),
         )
+        self._sign_in_windows = (
+            _Window(_SIGN_INS_PER_FIVE_MINUTES, timedelta(minutes=5)),
+            _Window(_SIGN_INS_PER_DAY, timedelta(hours=24)),
+        )
         self._faults: deque[Fault | httpx.Response] = deque()
         self._token_count = 0
-        self._valid_tokens: set[str] = set()
-        self._expired_tokens: set[str] = set()
+        # When each token stops working.
+        self._access_tokens: dict[str, datetime] = {}
+        self._refresh_tokens: dict[str, datetime] = {}
         self._last_manual_key: str | None = None
 
     def make_client(self) -> XrpcClient:
@@ -135,15 +157,22 @@ class FakePds:
 
     def issue_token(self) -> str:
         """Return a new access token, as a sign-in would."""
-        self._token_count += 1
-        token = f"synthetic.access-token-{self._token_count}"
-        self._valid_tokens.add(token)
-        return token
+        return self._issue_token(self._access_tokens, _ACCESS_TOKEN_LIFETIME)
 
     def expire_tokens(self) -> None:
-        """Expire every token issued so far."""
-        self._expired_tokens |= self._valid_tokens
-        self._valid_tokens.clear()
+        """Refuse every access token issued so far, even if its own expiry time is later."""
+        self._access_tokens = dict.fromkeys(self._access_tokens, self._clock.now())
+
+    def expire_refresh_tokens(self) -> None:
+        """Refuse every refresh token issued so far, even if its own expiry time is later."""
+        self._refresh_tokens = dict.fromkeys(self._refresh_tokens, self._clock.now())
+
+    def _issue_token(self, expiry_times: dict[str, datetime], lifetime: timedelta) -> str:
+        self._token_count += 1
+        expires_at = self._clock.now() + lifetime
+        token = make_token({"jti": str(self._token_count), "exp": int(expires_at.timestamp())})
+        expiry_times[token] = expires_at
+        return token
 
     def _add_manual_record(self, collection: str, did: str) -> str:
         now = self._clock.now()
@@ -198,6 +227,8 @@ class FakePds:
             ("GET", "com.atproto.repo.getRecord"): self._get_record,
             ("GET", "com.atproto.repo.listRecords"): self._list_records,
             ("POST", "com.atproto.repo.applyWrites"): self._apply_writes,
+            ("POST", "com.atproto.server.createSession"): self._create_session,
+            ("POST", "com.atproto.server.refreshSession"): self._refresh_session,
         }
         return routes[request.verb, request.method](request)
 
@@ -234,18 +265,14 @@ class FakePds:
 
     def _apply_writes(self, request: ReceivedRequest) -> httpx.Response:
         """Check the token, then the limits, and then the writes, in the order of the server."""
-        if request.token is None:
-            return _make_error(401, "AuthMissing", "Authentication Required")
-        if request.token in self._expired_tokens:
-            return _make_error(400, "ExpiredToken", "Token has expired")
-        if request.token not in self._valid_tokens:
-            return _make_error(400, "InvalidToken", "Token could not be verified")
+        refusal = self._refuse_token(request.token, self._access_tokens)
+        if refusal is not None:
+            return refusal
 
         writes = request.body["writes"]
-        for window in self._windows:
-            window.use(sum(_POINTS[write["$type"]] for write in writes), self._clock.now())
-        headers = self._make_limit_headers()
-        if any(window.is_exceeded for window in self._windows):
+        points = sum(_POINTS[write["$type"]] for write in writes)
+        headers, is_exceeded = self._use_points(self._write_windows, points)
+        if is_exceeded:
             return _make_error(429, "RateLimitExceeded", "Rate Limit Exceeded", headers)
 
         problem = self._find_problem(request.body["repo"], writes)
@@ -256,16 +283,62 @@ class FakePds:
         results = [self._describe_result(write) for write in writes]
         return httpx.Response(200, headers=headers, json={"results": results})
 
-    def _make_limit_headers(self) -> dict[str, str]:
-        """Describe only the window with the fewest points left, as the server does."""
-        window = min(self._windows, key=lambda window: (not window.is_exceeded, window.remaining))
+    def _create_session(self, request: ReceivedRequest) -> httpx.Response:
+        """Sign in. A refused sign-in counts toward the limits too."""
+        headers, is_exceeded = self._use_points(self._sign_in_windows, 1)
+        if is_exceeded:
+            return _make_error(429, "RateLimitExceeded", "Rate Limit Exceeded", headers)
+        if request.body != {"identifier": self.did, "password": self.app_password}:
+            message = "Invalid identifier or password"
+            return _make_error(401, "AuthenticationRequired", message, headers)
+        return httpx.Response(200, headers=headers, json=self._open_session())
+
+    def _refresh_session(self, request: ReceivedRequest) -> httpx.Response:
+        """Exchange a refresh token for new tokens. It works only once."""
+        refusal = self._refuse_token(request.token, self._refresh_tokens)
+        if refusal is not None:
+            return refusal
+        assert request.token is not None
+        self._refresh_tokens[request.token] = self._clock.now()
+        return httpx.Response(200, json=self._open_session())
+
+    def _open_session(self) -> dict[str, str]:
         return {
-            "RateLimit-Limit": str(window.limit),
-            "RateLimit-Remaining": str(window.remaining),
-            # Rounded down, so the window can last up to a second longer than reported.
-            "RateLimit-Reset": str(int(window.ends_at.timestamp())),
-            "RateLimit-Policy": f"{window.limit};w={int(window.length.total_seconds())}",
+            "did": self.did,
+            "accessJwt": self.issue_token(),
+            "refreshJwt": self._issue_token(self._refresh_tokens, _REFRESH_TOKEN_LIFETIME),
         }
+
+    def _refuse_token(
+        self, token: str | None, expiry_times: dict[str, datetime]
+    ) -> httpx.Response | None:
+        """Return the error for a token that does not work, or None if it does."""
+        if token is None:
+            return _make_error(401, "AuthMissing", "Authentication Required")
+        if token not in expiry_times:
+            return _make_error(400, "InvalidToken", "Token could not be verified")
+        if self._clock.now() >= expiry_times[token]:
+            return _make_error(400, "ExpiredToken", "Token has expired")
+        return None
+
+    def _use_points(
+        self, windows: tuple["_Window", ...], points: int
+    ) -> tuple[dict[str, str], bool]:
+        """Charge every window. Return the limit headers, and whether a limit is exceeded.
+
+        The headers describe only the window with the fewest points left, as on the server.
+        """
+        for window in windows:
+            window.use(points, self._clock.now())
+        tightest = min(windows, key=lambda window: (not window.is_exceeded, window.remaining))
+        headers = {
+            "RateLimit-Limit": str(tightest.limit),
+            "RateLimit-Remaining": str(tightest.remaining),
+            # Rounded down, so the window can last up to a second longer than reported.
+            "RateLimit-Reset": str(int(tightest.ends_at.timestamp())),
+            "RateLimit-Policy": f"{tightest.limit};w={int(tightest.length.total_seconds())}",
+        }
+        return headers, tightest.is_exceeded
 
     def _find_problem(self, repo: str, writes: list[dict[str, Any]]) -> str | None:
         """Return why the server refuses to try a batch, or None if it tries."""

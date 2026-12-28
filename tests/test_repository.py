@@ -10,7 +10,7 @@ from fake_clock import FakeClock
 from fake_pds import BLOCK, FOLLOW, FakePds, Fault, ReceivedRequest
 
 from bluesky_blocker.limits import LimitHeaders
-from bluesky_blocker.repository import Record, Repository
+from bluesky_blocker.repository import BlockCreate, BlockDelete, Record, Repository
 from bluesky_blocker.tid import next_record_key
 from bluesky_blocker.xrpc import (
     ExpiredTokenError,
@@ -304,6 +304,73 @@ def test_reads_send_no_token(pds: FakePds) -> None:
     repository.get_record(BLOCK, FIRST_KEY)
 
     assert [request.token for request in pds.requests] == [None, None]
+
+
+# Writing
+
+CREATED_AT = "2026-01-02T03:04:05.678Z"
+CREATES = [
+    BlockCreate(key=FIRST_KEY, subject_did=ALICE, created_at=CREATED_AT),
+    BlockCreate(key=SECOND_KEY, subject_did=BOB, created_at=CREATED_AT),
+]
+
+
+def test_creates_are_written_as_one_batch(pds: FakePds) -> None:
+    limit = open_repository(pds).apply_writes(CREATES, pds.issue_token())
+
+    assert len(pds.requests) == 1
+    assert pds.read_records(BLOCK) == {
+        FIRST_KEY: {"$type": BLOCK, "subject": ALICE, "createdAt": CREATED_AT},
+        SECOND_KEY: {"$type": BLOCK, "subject": BOB, "createdAt": CREATED_AT},
+    }
+    assert limit == LimitHeaders(remaining=5_000 - 6, reset_at=NOW + HOUR)
+
+
+def test_deletes_are_written_as_one_batch(pds: FakePds) -> None:
+    for key in (FIRST_KEY, SECOND_KEY, THIRD_KEY):
+        pds.add_record(BLOCK, key, make_block())
+
+    open_repository(pds).apply_writes(
+        [BlockDelete(key=THIRD_KEY), BlockDelete(key=FIRST_KEY)], pds.issue_token()
+    )
+
+    assert len(pds.requests) == 1
+    assert pds.blocks.keys() == {SECOND_KEY}
+
+
+def make_results(*uris: object) -> dict[str, object]:
+    return {"results": [{"uri": uri} for uri in uris]}
+
+
+FIRST_URI = f"at://{FakePds.did}/{BLOCK}/{FIRST_KEY}"
+SECOND_URI = f"at://{FakePds.did}/{BLOCK}/{SECOND_KEY}"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="no-results"),
+        pytest.param({"results": 7}, id="results-not-a-list"),
+        pytest.param({"results": ["synthetic", "synthetic"]}, id="result-not-an-object"),
+        pytest.param(make_results(FIRST_URI), id="one-missing"),
+        pytest.param(make_results(SECOND_URI, FIRST_URI), id="other-order"),
+        pytest.param(make_results(FIRST_URI, SECOND_URI, SECOND_URI), id="one-too-many"),
+        pytest.param(make_results(FIRST_URI, f"at://{ALICE}/{BLOCK}/{SECOND_KEY}"), id="other"),
+    ],
+)
+def test_success_without_the_expected_records_is_uncertain(
+    pds: FakePds, body: dict[str, object]
+) -> None:
+    headers = {
+        "RateLimit-Remaining": "7",
+        "RateLimit-Reset": str(int((NOW + HOUR).timestamp())),
+    }
+    pds.fail_next(httpx.Response(200, headers=headers, json=body))
+
+    with pytest.raises(UncertainError) as caught:
+        open_repository(pds).apply_writes(CREATES, pds.issue_token())
+
+    assert caught.value.limit == LimitHeaders(remaining=7, reset_at=NOW + HOUR)
 
 
 # The fake PDS

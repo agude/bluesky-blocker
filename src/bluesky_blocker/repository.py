@@ -1,15 +1,18 @@
-"""Read the records in one account's repository.
+"""Read and write the records in one account's repository.
 
-Reads need no sign-in. Each request sees the records that exist at that moment. A listing
-takes many requests, so it can miss a record written after it began, and it can include one
-that has been deleted since.
+Reads need no sign-in, but writes need an access token. Each request sees the records that
+exist at that moment. A listing takes many requests, so it can miss a record written after it
+began, and it can include one that has been deleted since.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from bluesky_blocker.limits import LimitHeaders
 from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient
+
+BLOCK_COLLECTION = "app.bsky.graph.block"
 
 # The most that the PDS allows.
 _PAGE_SIZE = 100
@@ -21,6 +24,22 @@ class Record:
 
     key: str
     value: dict[str, Any]
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlockCreate:
+    """A block record to add. `created_at` is the exact text of its `createdAt`."""
+
+    key: str
+    subject_did: str
+    created_at: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlockDelete:
+    """The key of a block record to remove."""
+
+    key: str
 
 
 class Repository:
@@ -85,6 +104,28 @@ class Repository:
             if on_page is not None:
                 on_page(len(records))
 
+    def apply_writes(
+        self, writes: Sequence[BlockCreate | BlockDelete], token: str
+    ) -> LimitHeaders | None:
+        """Carry out a whole batch of at most 200 writes, or none of it.
+
+        Return the rate limit that came with the response. Raises UncertainError if a
+        successful response does not name exactly the created records, in the order sent.
+        """
+        method = "com.atproto.repo.applyWrites"
+        body = {"repo": self._did, "writes": [_describe_write(write) for write in writes]}
+        result = self._client.call_procedure(self._pds, method, body=body, token=token)
+        created_uris = [
+            f"at://{self._did}/{BLOCK_COLLECTION}/{write.key}"
+            for write in writes
+            if isinstance(write, BlockCreate)
+        ]
+        if _read_created_uris(result.body) != created_uris:
+            raise UncertainError(
+                f"{method}: the response does not match the records sent", result.limit
+            )
+        return result.limit
+
     def _parse_page(self, body: dict[str, Any], collection: str) -> list[Record]:
         """Read the records of a page, and check that only an empty page has no cursor."""
         items = body.get("records")
@@ -104,3 +145,31 @@ class Repository:
         if parent != f"at://{self._did}/{collection}" or not key:
             raise ValueError("a record is not in the requested collection")
         return Record(key=key, value=item["value"])
+
+
+def _describe_write(write: BlockCreate | BlockDelete) -> dict[str, object]:
+    """Return one write in the form that applyWrites takes."""
+    if isinstance(write, BlockDelete):
+        return {
+            "$type": "com.atproto.repo.applyWrites#delete",
+            "collection": BLOCK_COLLECTION,
+            "rkey": write.key,
+        }
+    return {
+        "$type": "com.atproto.repo.applyWrites#create",
+        "collection": BLOCK_COLLECTION,
+        "rkey": write.key,
+        "value": {
+            "$type": BLOCK_COLLECTION,
+            "subject": write.subject_did,
+            "createdAt": write.created_at,
+        },
+    }
+
+
+def _read_created_uris(body: dict[str, Any]) -> list[object]:
+    """Return the URI in each result that has one. The result of a delete has none."""
+    results = body.get("results")
+    if not isinstance(results, list):
+        return []
+    return [result["uri"] for result in results if isinstance(result, dict) and "uri" in result]
