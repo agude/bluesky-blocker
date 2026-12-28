@@ -409,6 +409,8 @@ class FakeBluesky(FakePds):
         super().__init__(clock)
         # The account that the handle belongs to, or None if it belongs to nobody.
         self.handle_did: str | None = self.did
+        # Other handles, each mapped to its DID, or to None if nobody has the handle.
+        self.other_handles: dict[str, str | None] = {}
         self.lookup_times: list[datetime] = []
         # The answers to the next lookups, in place of the right ones.
         self.lookup_answers: deque[httpx.Response] = deque()
@@ -418,17 +420,20 @@ class FakeBluesky(FakePds):
         if address.startswith(self.origin):
             return super()._handle(request)
         self.lookup_times.append(self._clock.now())
-        right_answers = {
-            f"{_HANDLE_RESOLVER}?handle={self.handle}": self._resolve_handle(),
-            f"https://plc.directory/{self.did}": self._describe_account(),
-        }
-        right_answer = right_answers[address]
+        handle_prefix = f"{_HANDLE_RESOLVER}?handle="
+        if address == f"https://plc.directory/{self.did}":
+            right_answer = self._describe_account()
+        elif address.startswith(handle_prefix):
+            right_answer = self._resolve_handle(address.removeprefix(handle_prefix))
+        else:
+            raise AssertionError(f"the fake does not serve {address}")
         return self.lookup_answers.popleft() if self.lookup_answers else right_answer
 
-    def _resolve_handle(self) -> httpx.Response:
-        if self.handle_did is None:
+    def _resolve_handle(self, handle: str) -> httpx.Response:
+        did = self.handle_did if handle == self.handle else self.other_handles[handle]
+        if did is None:
             return _make_error(400, "InvalidRequest", "Unable to resolve handle")
-        return httpx.Response(200, json={"did": self.handle_did})
+        return httpx.Response(200, json={"did": did})
 
     def _describe_account(self) -> httpx.Response:
         service = {
