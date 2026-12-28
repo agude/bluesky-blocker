@@ -64,6 +64,16 @@ bluesky-blocker start 2 --expect 1234  # Delete the blocks.
   deletes those blocks too.
 - A revert never deletes a block that you made yourself.
 
+### Backups
+
+While jobs run, the worker saves a copy of the ledger to `backup/state.db` in the data directory
+every hour, and after each job ends. Copy that file to another computer, and not `state.db` itself,
+which can be in the middle of a change.
+
+To restore it, stop the worker, delete `state.db`, `state.db-wal`, and `state.db-shm`, and copy the
+file to `state.db`. The restored ledger does not know the blocks made after the copy, so it cannot
+revert them.
+
 ### Commands
 
 | Command | Effect |
@@ -78,6 +88,7 @@ bluesky-blocker start 2 --expect 1234  # Delete the blocks.
 | `resume JOB` | Continue a cancelled or failed job |
 | `revert JOB` | Save a preview that would undo a job |
 | `worker` | Carry out the started jobs |
+| `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
 
 A command exits with 0 if it succeeded, 1 if it was refused or failed, and 2 if it was typed
 wrong.

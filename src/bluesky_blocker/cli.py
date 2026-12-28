@@ -22,6 +22,7 @@ from bluesky_blocker.candidates import (
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, SettingsError, read_settings
 from bluesky_blocker.exclusions import Choice, Exclusion
+from bluesky_blocker.health import describe_silence
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import (
     JobError,
@@ -90,6 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_resume_command(commands)
     _add_revert_command(commands)
     commands.add_parser("worker", help="carry out the queued jobs, until the process is stopped")
+    commands.add_parser(
+        "healthcheck",
+        help="exit with 0 if the worker has checked in within the last 5 minutes",
+    )
     return parser
 
 
@@ -113,6 +118,8 @@ def run(
     arguments = build_parser().parse_args(argv)
     if arguments.command == "worker":
         return _run_worker(environment)
+    if arguments.command == "healthcheck":
+        return _run_healthcheck(environment, clock)
     try:
         settings = read_settings(environment)
         ledger_path = settings.data_directory / LEDGER_FILE
@@ -137,6 +144,19 @@ def _run_worker(environment: Mapping[str, str]) -> int:
     except (SettingsError, WorkerRunningError, LedgerError) as error:
         return _report_error(error)
     return 0
+
+
+def _run_healthcheck(environment: Mapping[str, str], clock: Clock) -> int:
+    """Return 0 if the worker has checked in recently. The ledger is never opened."""
+    try:
+        settings = read_settings(environment)
+        silence = describe_silence(settings.data_directory, clock.now())
+    except _USER_ERRORS as error:
+        return _report_error(error)
+    if silence is None:
+        return 0
+    print(f"bluesky-blocker: {silence}", file=sys.stderr)
+    return 1
 
 
 def _show_worker_messages() -> None:
@@ -276,6 +296,10 @@ def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
+    silence = describe_silence(session.settings.data_directory, session.clock.now())
+    if silence is not None:
+        print(silence)
+        print()
     caps = Caps(hourly=session.settings.hourly_cap, daily=session.settings.daily_cap)
     report = read_report(session.connection, caps, session.clock.now())
     if arguments.job is None:

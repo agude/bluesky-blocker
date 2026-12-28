@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from bluesky_blocker.account_lists import reconcile_started_jobs
+from bluesky_blocker.backup import SnapshotSchedule
 from bluesky_blocker.batches import (
     Batch,
     JobCompleted,
@@ -163,6 +164,7 @@ class Worker:
             clock=self._clock,
             lifecycle=self._lifecycle,
             waits=waits,
+            snapshots=SnapshotSchedule(connection, self._settings.data_directory, self._clock),
         )
 
     def _find_account(self, connection: sqlite3.Connection, waits: "_Waits") -> tuple[str, str]:
@@ -333,6 +335,7 @@ class _JobLoop:
     clock: Clock
     lifecycle: _Lifecycle
     waits: _Waits
+    snapshots: SnapshotSchedule
 
     size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
     sign_in_failures: int = field(default=0, init=False)
@@ -348,6 +351,7 @@ class _JobLoop:
         self.waits.wait_for_clock()
         # Read this first, so that a wait also notices a change from earlier in the round.
         ledger_version = self._read_ledger_version()
+        self.snapshots.save_if_due()
 
         batch = load_unsettled_batch(self.connection)
         if batch is not None:

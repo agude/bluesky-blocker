@@ -6,6 +6,7 @@ between two requests.
 """
 
 import logging
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -21,8 +22,10 @@ import pytest
 from fake_clock import FakeClock
 from fake_pds import FOLLOW, FakeBluesky, FakePds, Fault, ReceivedRequest, give_up
 
+from bluesky_blocker import backup as backup_module
 from bluesky_blocker import worker as worker_module
 from bluesky_blocker.account_lists import reconcile_ledger
+from bluesky_blocker.backup import SNAPSHOT_DIRECTORY, SNAPSHOT_FILE
 from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import (
@@ -1294,3 +1297,125 @@ def test_messages_name_jobs_but_no_accounts_or_tokens(
     ):
         assert caplog.text.count(words) == 1
     assert f"Job {job_id}: completed" in caplog.text
+
+
+# Snapshots
+
+SNAPSHOT_WARNING = "Could not save a snapshot of the ledger"
+
+
+def record_snapshots(monkeypatch: pytest.MonkeyPatch, clock: ScriptedClock) -> list[datetime]:
+    """Return a list that gets the time of each attempt to save a snapshot."""
+    attempts: list[datetime] = []
+    real_save_snapshot = backup_module.save_snapshot
+
+    def save_and_record(connection: sqlite3.Connection, directory: Path) -> None:
+        attempts.append(clock.time)
+        real_save_snapshot(connection, directory)
+
+    monkeypatch.setattr(backup_module, "save_snapshot", save_and_record)
+    return attempts
+
+
+def read_snapshot_status(directory: Path, job_id: int) -> str:
+    """Read a job in the snapshot, opened read-only so that it stays one file."""
+    path = directory / SNAPSHOT_DIRECTORY / SNAPSHOT_FILE
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as copy:
+        (status,) = copy.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    assert isinstance(status, str)
+    return status
+
+
+def test_snapshot_is_saved_every_hour_while_a_job_runs(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_settings(tmp_path, hourly_cap=POINTS_PER_CREATE)
+    worker = Worker(settings, bluesky.make_client(), clock)
+    attempts = record_snapshots(monkeypatch, clock)
+    job_id = start(ledger, *make_dids(5))
+
+    run_until(worker, clock, NOW + 6 * HOUR)
+
+    assert read_job_status(ledger, job_id) == "completed"
+    # The last attempt is the one after the job ended, and the others are an hour apart.
+    *hourly_attempts, _ = attempts
+    assert len(hourly_attempts) >= 3
+    for earlier, later in pairwise(hourly_attempts):
+        assert HOUR <= later - earlier <= 2 * HOUR
+
+
+def test_snapshot_is_saved_after_a_job_ends(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    worker: Worker,
+) -> None:
+    job_id = start(ledger, ALICE, BOB)
+
+    run_until(worker, clock, NOW + MINUTE)
+
+    assert read_job_status(ledger, job_id) == "completed"
+    assert read_snapshot_status(tmp_path, job_id) == "completed"
+
+
+def test_restart_saves_a_job_that_ended_before_it(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    worker: Worker,
+) -> None:
+    job_id = start(ledger, ALICE)
+    run_until(worker, clock, NOW + MINUTE)
+    shutil.rmtree(tmp_path / SNAPSHOT_DIRECTORY)
+    restarted = Worker(make_settings(tmp_path), bluesky.make_client(), clock)
+
+    run_until(restarted, clock, NOW + 2 * MINUTE)
+
+    assert read_snapshot_status(tmp_path, job_id) == "completed"
+
+
+def test_idle_worker_saves_no_snapshots(
+    tmp_path: Path, bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker
+) -> None:
+    run_until(worker, clock, NOW + HOUR)
+
+    assert not (tmp_path / SNAPSHOT_DIRECTORY).exists()
+
+
+def test_failed_snapshot_does_not_stop_the_jobs(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="bluesky_blocker")
+    settings = make_settings(tmp_path, hourly_cap=POINTS_PER_CREATE)
+    worker = Worker(settings, bluesky.make_client(), clock)
+    attempts: list[datetime] = []
+
+    def fail_to_save(connection: sqlite3.Connection, directory: Path) -> None:
+        attempts.append(clock.time)
+        raise OSError("disk is full")
+
+    monkeypatch.setattr(backup_module, "save_snapshot", fail_to_save)
+    job_id = start(ledger, *make_dids(5))
+
+    run_until(worker, clock, NOW + 6 * HOUR)
+
+    assert read_job_status(ledger, job_id) == "completed"
+    warnings = [record for record in caplog.records if SNAPSHOT_WARNING in record.getMessage()]
+    # The last attempt is the one after the job ended, and the others are an hour apart.
+    *hourly_attempts, _ = attempts
+    assert len(hourly_attempts) >= 3
+    assert len(warnings) == len(attempts)
+    for earlier, later in pairwise(hourly_attempts):
+        assert later - earlier >= HOUR
+    assert "did:" not in caplog.text

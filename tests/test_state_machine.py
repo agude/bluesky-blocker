@@ -44,6 +44,7 @@ from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule
 
+from bluesky_blocker import backup as backup_module
 from bluesky_blocker import repository as repository_module
 from bluesky_blocker import worker as worker_module
 from bluesky_blocker.account_lists import reconcile_ledger
@@ -725,6 +726,11 @@ class BlockJobs(RuleBasedStateMachine):
             bind_owner(connection, OWNER)
         self.connection = self.resources.enter_context(closing(connect(self.path, NOW)))
         self.resources.enter_context(mock.patch.object(worker_module, "open_ledger", connect))
+        # A snapshot every simulated hour makes the machine too slow, and the snapshots are
+        # tested in test_backup.py and test_worker.py.
+        self.resources.enter_context(
+            mock.patch.object(backup_module, "save_snapshot", lambda _connection, _directory: None)
+        )
         # With small pages, a listing of a few records has several of them.
         self.resources.enter_context(mock.patch.object(repository_module, "_PAGE_SIZE", 2))
 

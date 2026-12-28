@@ -2,13 +2,14 @@
 
 import io
 import logging
+import os
 import re
 import runpy
 import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from bluesky_blocker import __version__, cli
 from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
 from bluesky_blocker.candidates import parse_candidates
 from bluesky_blocker.cli import describe_revert, main, run
+from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import (
     APP_PASSWORD_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
@@ -29,11 +31,12 @@ from bluesky_blocker.config import (
     read_settings,
 )
 from bluesky_blocker.exclusions import Exclusion
+from bluesky_blocker.health import LONGEST_SILENCE
 from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize_job
 from bluesky_blocker.ledger import open_ledger
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.reverts import RevertSummary
-from bluesky_blocker.worker import LEDGER_FILE, Worker, hold_worker_lock
+from bluesky_blocker.worker import HEARTBEAT_FILE, LEDGER_FILE, Worker, hold_worker_lock
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
@@ -69,6 +72,14 @@ def _preview(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock, *argu
 def _saved_items(data_directory: Path, job_id: int = 1) -> list[JobItem]:
     with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
         return list_items(connection, job_id)
+
+
+def _check_in(data_directory: Path, clock: FakeClock) -> None:
+    """Set the heartbeat file to the clock's time, as a running worker does."""
+    path = data_directory / HEARTBEAT_FILE
+    path.touch()
+    nanoseconds = to_microseconds(clock.now()) * 1000
+    os.utime(path, ns=(nanoseconds, nanoseconds))
 
 
 def _write(path: Path, text: str) -> Path:
@@ -731,6 +742,7 @@ def test_status_prints_every_job(
 ) -> None:
     _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
     _preview_dids(tmp_path, bluesky, clock, CAROL)
+    _check_in(tmp_path, clock)
     capsys.readouterr()
 
     assert _requests_of(bluesky, clock, tmp_path, "status") == []
@@ -745,6 +757,7 @@ def test_status_of_one_job(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    _check_in(tmp_path, clock)
     capsys.readouterr()
 
     assert _requests_of(bluesky, clock, tmp_path, "status", "1") == []
@@ -752,6 +765,46 @@ def test_status_of_one_job(
     assert capsys.readouterr().out == (
         "Job 1 (block): preview, would block 2 accounts\n\nAccounts:\n  pending: 2\n"
     )
+
+
+def test_healthcheck_follows_the_heartbeat(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _command(tmp_path, bluesky, clock, "healthcheck") == 1
+    assert capsys.readouterr().err == "bluesky-blocker: The worker has never run.\n"
+
+    _check_in(tmp_path, clock)
+    assert _command(tmp_path, bluesky, clock, "healthcheck") == 0
+    assert capsys.readouterr() == ("", "")
+
+    clock.time += LONGEST_SILENCE + timedelta(seconds=1)
+    assert _command(tmp_path, bluesky, clock, "healthcheck") == 1
+    assert capsys.readouterr().err == (
+        "bluesky-blocker: The worker is not running. It last checked in at 2026-12-28 12:00 UTC.\n"
+    )
+    assert not (tmp_path / LEDGER_FILE).exists()
+
+
+def test_status_says_that_the_worker_is_not_running(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "status") == 0
+    assert capsys.readouterr().out == (
+        "The worker has never run.\n\nJob 1 (block): preview, would block 1 account\n"
+    )
+
+    _check_in(tmp_path, clock)
+    clock.time += LONGEST_SILENCE + timedelta(seconds=1)
+    assert _command(tmp_path, bluesky, clock, "status") == 0
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "The worker is not running. It last checked in at 2026-12-28 12:00 UTC.\n\n"
+        "Job 1 (block): preview, would block 1 account\n"
+    )
+    assert captured.err == ""
 
 
 def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
@@ -779,6 +832,7 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
     methods += command_requests("revert", "1")
     methods += command_requests("start", "2", "--expect", "2")
     _run_worker(tmp_path, bluesky, clock)
+    methods += command_requests("healthcheck")
 
     assert LIST_RECORDS in methods
     assert not [method for method in methods if method.startswith(SESSION_METHODS)]
