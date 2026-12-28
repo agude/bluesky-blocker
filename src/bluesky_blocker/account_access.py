@@ -20,7 +20,7 @@ from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
 
-# Progress is shown at each multiple of this many records.
+# Progress is shown each time the count passes another multiple of this many records.
 _PROGRESS_INTERVAL = 1_000
 
 _T = TypeVar("_T")
@@ -50,6 +50,7 @@ class AccountAccess:
         self._client = client
         self._clock = clock
         self._show = show
+        self._listed_count = 0
 
     def resolve_accounts(self, entries: Sequence[str]) -> list[NamedAccount]:
         """Resolve each entry to a DID, and keep the order of the entries.
@@ -118,5 +119,8 @@ class AccountAccess:
         self._clock.sleep(delay.total_seconds())
 
     def _show_progress(self, count: int) -> None:
-        if count % _PROGRESS_INTERVAL == 0:
+        # The count starts again for the blocks. A page can be short, so a count can skip the
+        # multiple itself.
+        if count // _PROGRESS_INTERVAL > self._listed_count // _PROGRESS_INTERVAL:
             self._show(f"Listed {count:,} records")
+        self._listed_count = count

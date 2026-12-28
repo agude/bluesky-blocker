@@ -1,6 +1,6 @@
 """Tests for reading the ledger's account."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,8 +10,10 @@ import pytest
 from fake_clock import FakeClock
 from fake_pds import BLOCK, FakeBluesky, Fault
 
+from bluesky_blocker import account_access
 from bluesky_blocker.account_access import AccountAccess
 from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE, HANDLE_VARIABLE, read_settings
+from bluesky_blocker.jobs import AccountLists
 from bluesky_blocker.ledger import LedgerError, bind_owner, open_ledger
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES
 from bluesky_blocker.xrpc import RateLimitedError, XrpcError
@@ -166,3 +168,21 @@ def test_progress_is_shown_for_each_thousand_records(
 
     assert len(current.lists.block_records) == 1_000
     assert messages == ["Listed 1,000 records"]
+
+
+def test_progress_is_shown_after_a_short_page(
+    access: AccountAccess, monkeypatch: pytest.MonkeyPatch, messages: list[str]
+) -> None:
+    def reconcile(
+        _connection: object, _repository: object, _wait: object, on_page: Callable[[int], None]
+    ) -> AccountLists:
+        # The follows, with a short first page, and then the blocks, which are counted again.
+        for count in [*range(99, 2_100, 100), *range(99, 1_100, 100)]:
+            on_page(count)
+        return AccountLists(followed_dids=frozenset(), block_records={})
+
+    monkeypatch.setattr(account_access, "reconcile_ledger", reconcile)
+
+    access.list_current()
+
+    assert messages == ["Listed 1,099 records", "Listed 2,099 records", "Listed 1,099 records"]

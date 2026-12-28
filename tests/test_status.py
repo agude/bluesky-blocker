@@ -24,6 +24,7 @@ from bluesky_blocker.jobs import (
     AccountLists,
     NamedAccount,
     UnknownJobError,
+    cancel_job,
     preview_accounts,
     start_job,
 )
@@ -210,6 +211,30 @@ def test_worker_problem_is_shown_with_its_time(ledger: sqlite3.Connection) -> No
     first_paragraph = describe_report(read_report(ledger, DEFAULT_CAPS, NOW)).split("\n\n")[0]
 
     assert first_paragraph == f"Worker problem at 2026-01-02 03:00 UTC: {problem}"
+
+
+def test_details_of_a_cancelling_job_show_the_worker_problem(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    caps = Caps(hourly=3, daily=600)
+    cancelling_job = _block_job(ledger, [ALICE], NOW)
+    waiting_job = _block_job(ledger, [BOB, CAROL], NOW)
+    _build(ledger, caps, clock)
+    cancel_job(ledger, cancelling_job, NOW)
+    ledger.execute(
+        "UPDATE ledger_meta SET worker_error = 'synthetic problem', worker_error_at = ?",
+        (to_microseconds(NOW),),
+    )
+    report = read_report(ledger, caps, NOW)
+
+    problem = "Worker problem at 2026-01-02 03:04 UTC: synthetic problem"
+    assert describe_job(report, waiting_job).startswith(
+        f"{problem}\n\nThe rate limit has room for the next batch at"
+    )
+    # This job sends no other batch, so it does not wait for the rate limit.
+    assert describe_job(report, cancelling_job).startswith(
+        f"{problem}\n\nJob 1 (block): cancelling"
+    )
 
 
 def test_failed_items_are_counted_as_done_and_shown(

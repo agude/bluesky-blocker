@@ -99,7 +99,7 @@ def read_report(connection: sqlite3.Connection, caps: Caps, now: datetime) -> Re
 
 def describe_report(report: Report) -> str:
     """Describe the worker problem, the rate limit, and every job, one line each."""
-    sections = _describe_warnings(report)
+    sections = [*_describe_worker_problem(report), *_describe_wait_to_send(report)]
     if report.jobs:
         sections.append("\n".join(_describe_job_line(job, report.now) for job in report.jobs))
     else:
@@ -111,8 +111,10 @@ def describe_job(report: Report, job_id: int) -> str:
     """Describe one job in detail. Raises UnknownJobError if there is no such job."""
     job = _find_job(report, job_id)
     sections: list[str] = []
+    if job.status in (*_ACTIVE_STATUSES, JobStatus.CANCELLING):
+        sections.extend(_describe_worker_problem(report))
     if job.status in _ACTIVE_STATUSES:
-        sections.extend(_describe_warnings(report))
+        sections.extend(_describe_wait_to_send(report))
     sections.append(_describe_job_line(job, report.now))
 
     details = _describe_times_and_error(job, report.now)
@@ -192,16 +194,18 @@ def _estimate_sends(
     return finish_estimates, next_send_time
 
 
-def _describe_warnings(report: Report) -> list[str]:
-    """Return the worker problem and the rate-limit wait, if there are any."""
-    lines: list[str] = []
-    if report.worker_error is not None and report.worker_error_at is not None:
-        at = _describe_time(report.worker_error_at, report.now)
-        lines.append(f"Worker problem at {at}: {report.worker_error}")
-    if report.next_send_time is not None and report.next_send_time > report.now:
-        at = _describe_time(report.next_send_time, report.now)
-        lines.append(f"The rate limit has room for the next batch at {at}.")
-    return lines
+def _describe_worker_problem(report: Report) -> list[str]:
+    if report.worker_error is None or report.worker_error_at is None:
+        return []
+    at = _describe_time(report.worker_error_at, report.now)
+    return [f"Worker problem at {at}: {report.worker_error}"]
+
+
+def _describe_wait_to_send(report: Report) -> list[str]:
+    if report.next_send_time is None or report.next_send_time <= report.now:
+        return []
+    at = _describe_time(report.next_send_time, report.now)
+    return [f"The rate limit has room for the next batch at {at}."]
 
 
 def _describe_job_line(job: JobReport, now: datetime) -> str:
