@@ -1,4 +1,4 @@
-"""Build the next batch of blocks to write.
+"""Build the next batch of blocks to create or delete.
 
 Only the worker builds batches, and only one can be unsettled. Building a batch commits it to
 the ledger before it is sent, so its result can be found out after a crash.
@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from bluesky_blocker.clock import Clock, from_microseconds, to_microseconds
-from bluesky_blocker.config import POINTS_PER_CREATE
-from bluesky_blocker.ledger import BatchOutcome, transaction
+from bluesky_blocker.config import POINTS_PER_CREATE, POINTS_PER_DELETE
+from bluesky_blocker.ledger import BatchOutcome, JobAction, transaction
 from bluesky_blocker.limits import (
     MAXIMUM_BATCH_SIZE,
     Caps,
@@ -19,8 +19,12 @@ from bluesky_blocker.limits import (
     choose_batch_size,
     find_next_send_time,
 )
-from bluesky_blocker.repository import BlockCreate
+from bluesky_blocker.repository import BlockCreate, BlockDelete
+from bluesky_blocker.reverts import drop_unneeded_deletes
 from bluesky_blocker.tid import next_record_key
+
+# A job has only one kind of write.
+_POINTS_PER_WRITE = {JobAction.BLOCK: POINTS_PER_CREATE, JobAction.REVERT: POINTS_PER_DELETE}
 
 # The longest window that `find_next_send_time` checks.
 _HISTORY_LENGTH = timedelta(hours=24)
@@ -32,11 +36,29 @@ class UnsettledBatchError(Exception):
 
 @dataclass(frozen=True, kw_only=True)
 class Batch:
-    """Blocks to write in one request, now in flight in the ledger. Send them at once."""
+    """The writes of one request, now in flight in the ledger. Send them at once.
+
+    All of them create blocks, or all of them delete blocks. There is at least one.
+    """
 
     batch_id: int
     job_id: int
-    writes: tuple[BlockCreate, ...]
+    writes: tuple[BlockCreate | BlockDelete, ...]
+
+    @property
+    def keys(self) -> frozenset[str]:
+        return frozenset(write.key for write in self.writes)
+
+    @property
+    def action(self) -> JobAction:
+        """What the job of this batch does."""
+        is_create = isinstance(self.writes[0], BlockCreate)
+        return JobAction.BLOCK if is_create else JobAction.REVERT
+
+    @property
+    def points(self) -> int:
+        """What the server charges for each request to carry out the batch."""
+        return len(self.writes) * _POINTS_PER_WRITE[self.action]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -58,7 +80,7 @@ class JobCompleted:
 
 @dataclass(frozen=True, kw_only=True)
 class NothingToDo:
-    """No block job is queued or running."""
+    """No job is queued or running."""
 
 
 class SizeLimits:
@@ -86,8 +108,12 @@ class SizeLimits:
             return MAXIMUM_BATCH_SIZE
         return max(1, suspect_count // 2)
 
-    def record(self, batch: Batch, outcome: BatchOutcome) -> None:
-        """Take the result of every settled batch into account."""
+    def record(self, batch: Batch, outcome: BatchOutcome | None) -> None:
+        """Take the result of every settled batch into account.
+
+        The outcome is None if the batch can never be carried out, which says nothing about the
+        records that are left.
+        """
         size = len(batch.writes)
         if outcome == BatchOutcome.REJECTED:
             self._suspect_counts[batch.job_id] = size
@@ -103,7 +129,7 @@ BuildResult = Batch | Wait | JobCompleted | NothingToDo
 def build_next_batch(
     connection: sqlite3.Connection, caps: Caps, size_limits: SizeLimits, clock: Clock
 ) -> BuildResult:
-    """Take the next items of the shortest block job, if the rate limit has room for them.
+    """Take the next items of the shortest job, if the rate limit has room for them.
 
     Raises UnsettledBatchError, and changes nothing, if any job has items in flight.
     """
@@ -111,22 +137,27 @@ def build_next_batch(
         # Read the time here, because the transaction can wait for a command to finish.
         now = clock.now()
         _refuse_unsettled_batch(connection)
-        job_id = _find_shortest_job(connection)
-        if job_id is None:
+        job = _find_shortest_job(connection)
+        if job is None:
             return NothingToDo()
 
-        _skip_blocked_accounts(connection, job_id)
+        job_id, action = job
+        if action == JobAction.BLOCK:
+            _skip_blocked_accounts(connection, job_id)
+        else:
+            drop_unneeded_deletes(connection, job_id)
         items_left = _count_pending_items(connection, job_id)
         if items_left == 0:
             _complete_job(connection, job_id, now)
             return JobCompleted(job_id=job_id)
 
-        size = choose_batch_size(min(items_left, size_limits.get(job_id)), POINTS_PER_CREATE, caps)
+        points_per_write = _POINTS_PER_WRITE[action]
+        size = choose_batch_size(min(items_left, size_limits.get(job_id)), points_per_write, caps)
         history = read_history(connection, now)
-        send_time = find_next_send_time(history, size * POINTS_PER_CREATE, caps, now)
+        send_time = find_next_send_time(history, size * points_per_write, caps, now)
         if send_time > now:
             return Wait(until=send_time)
-        return _add_batch(connection, job_id, size, now)
+        return _add_batch(connection, job_id, action, size, now)
 
 
 def _refuse_unsettled_batch(connection: sqlite3.Connection) -> None:
@@ -142,17 +173,20 @@ def _refuse_unsettled_batch(connection: sqlite3.Connection) -> None:
         raise UnsettledBatchError(f"job {unsettled_job[0]} has a batch that is not settled")
 
 
-def _find_shortest_job(connection: sqlite3.Connection) -> int | None:
-    """Return the active block job with the fewest pending items, or None if there is none."""
+def _find_shortest_job(connection: sqlite3.Connection) -> tuple[int, JobAction] | None:
+    """Return the ID and the action of the active job with the fewest pending items, if any."""
     row = connection.execute(
         """
-        SELECT id FROM jobs
-        WHERE action = 'block' AND status IN ('queued', 'running')
+        SELECT id, action FROM jobs
+        WHERE status IN ('queued', 'running')
         ORDER BY (SELECT count(*) FROM items WHERE job_id = jobs.id AND status = 'pending'), id
         LIMIT 1
         """
     ).fetchone()
-    return None if row is None else row[0]
+    if row is None:
+        return None
+    job_id, action = row
+    return job_id, JobAction(action)
 
 
 def _skip_blocked_accounts(connection: sqlite3.Connection, job_id: int) -> None:
@@ -210,37 +244,50 @@ def read_history(connection: sqlite3.Connection, now: datetime) -> list[SentBatc
     ]
 
 
-def _add_batch(connection: sqlite3.Connection, job_id: int, size: int, now: datetime) -> Batch:
+def _add_batch(
+    connection: sqlite3.Connection, job_id: int, action: JobAction, size: int, now: datetime
+) -> Batch:
     """Put the first pending items of a job in flight, in the order of their IDs."""
-    (created_at,) = connection.execute(
-        "SELECT record_created_at FROM jobs WHERE id = ?", (job_id,)
-    ).fetchone()
     items = connection.execute(
         """
-        SELECT id, subject_did FROM items
+        SELECT id, subject_did, rkey FROM items
         WHERE job_id = ? AND status = 'pending' ORDER BY id LIMIT ?
         """,
         (job_id, size),
     ).fetchall()
-    keys = _choose_record_keys(connection, len(items), now)
+    writes: tuple[BlockCreate | BlockDelete, ...]
+    if action == JobAction.BLOCK:
+        writes = _make_creates(connection, job_id, [did for _, did, _ in items], now)
+    else:
+        writes = tuple(BlockDelete(key=key) for _, _, key in items)
 
     batch_id = connection.execute(
         "INSERT INTO batches (job_id, sent_at, points) VALUES (?, ?, ?)",
-        (job_id, to_microseconds(now), len(items) * POINTS_PER_CREATE),
+        (job_id, to_microseconds(now), len(writes) * _POINTS_PER_WRITE[action]),
     ).lastrowid
     assert batch_id is not None
     connection.executemany(
         "UPDATE items SET status = 'in_flight', rkey = ?, batch_id = ? WHERE id = ?",
-        ((key, batch_id, item_id) for key, (item_id, _) in zip(keys, items, strict=True)),
+        (
+            (write.key, batch_id, item_id)
+            for write, (item_id, _, _) in zip(writes, items, strict=True)
+        ),
     )
     connection.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job_id,))
-    return Batch(
-        batch_id=batch_id,
-        job_id=job_id,
-        writes=tuple(
-            BlockCreate(key=key, subject_did=did, created_at=created_at)
-            for key, (_, did) in zip(keys, items, strict=True)
-        ),
+    return Batch(batch_id=batch_id, job_id=job_id, writes=writes)
+
+
+def _make_creates(
+    connection: sqlite3.Connection, job_id: int, dids: list[str], now: datetime
+) -> tuple[BlockCreate, ...]:
+    """Return a new record for each account."""
+    (created_at,) = connection.execute(
+        "SELECT record_created_at FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    keys = _choose_record_keys(connection, len(dids), now)
+    return tuple(
+        BlockCreate(key=key, subject_did=did, created_at=created_at)
+        for key, did in zip(keys, dids, strict=True)
     )
 
 

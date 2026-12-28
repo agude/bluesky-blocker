@@ -1,7 +1,9 @@
 """Reverts: preview, start, and resume a job that undoes one block job.
 
 A revert deletes the block records that its target job owns. If another block job was left
-without a record because the target already had one, it receives that record instead.
+without a record because the target already had one, it receives that record instead. Such a job
+can also start later, so the worker calls `drop_unneeded_deletes` before each batch and
+`give_up_deleted_records` after it.
 
 This module makes no requests. Its callers pass in the account's follows and blocks, and the
 time when they began to list them. See `apply_new_exclusions` for why that time matters.
@@ -24,6 +26,16 @@ from bluesky_blocker.jobs import (
     require_status,
 )
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, Operation, transaction
+
+# The items that can receive a record for their account. Only an item that is already_blocked
+# can, because nothing else keeps its account out. Its job must have started, because the user
+# never confirmed any other.
+_RECEIVERS = """
+    SELECT items.id, items.job_id, items.subject_did
+    FROM items JOIN jobs ON jobs.id = items.job_id
+    WHERE items.operation = 'create' AND items.exclusion = 'already_blocked'
+        AND jobs.started_at IS NOT NULL
+"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -149,6 +161,61 @@ def resume_revert(
         apply_new_exclusions(connection, lists, listing_began_at)
 
 
+def drop_unneeded_deletes(connection: sqlite3.Connection, job_id: int) -> None:
+    """Settle the pending deletes of a revert whose record is gone or has a new owner.
+
+    Call this in the transaction that builds a batch. The record can be gone because the user
+    removed it, or because another revert did. It gets a new owner if another job can receive it
+    now, which was not so when the revert started.
+    """
+    connection.execute(
+        """
+        UPDATE items SET status = 'applied', note = 'already absent'
+        WHERE job_id = ? AND status = 'pending' AND (
+            SELECT status FROM items AS source WHERE source.id = items.source_item_id
+        ) <> 'applied'
+        """,
+        (job_id,),
+    )
+    pending_sources = "SELECT source_item_id FROM items WHERE job_id = ? AND status = 'pending'"
+    _hand_over(connection, _find_records(connection, pending_sources, job_id))
+
+
+def give_up_deleted_records(connection: sqlite3.Connection, revert_job_id: int) -> None:
+    """Take the records of the deletes in flight away from their owners, because they are gone.
+
+    Call this in the transaction that marks these deletes applied, before it does so.
+
+    The owner keeps the key, which shows that an old listing with the record is out of date. A
+    listing that missed the record before now can have noted that the user removed it.
+
+    Another job can have left the account out since the batch was built, because the record still
+    existed. Its item returns to pending. That job is never completed. It started or resumed, or
+    was already cancelled or failed, while the batch was in flight, and the worker completes no
+    job then. An item that a completed job has left out received the record before the batch.
+    """
+    connection.execute(
+        """
+        UPDATE items SET status = 'reverted', note = NULL WHERE id IN (
+            SELECT source_item_id FROM items WHERE job_id = ? AND status = 'in_flight'
+        )
+        """,
+        (revert_job_id,),
+    )
+    connection.execute(
+        f"""
+        UPDATE items SET status = 'pending', exclusion = NULL
+        WHERE id IN (
+            SELECT receiver.id
+            FROM items AS deletes JOIN ({_RECEIVERS}) AS receiver
+                ON receiver.subject_did = deletes.subject_did
+            WHERE deletes.job_id = ? AND deletes.status = 'in_flight'
+        )
+        """,
+        (revert_job_id,),
+    )
+
+
 def _require_revertible(connection: sqlite3.Connection, target_job_id: int) -> None:
     """Raise a JobError if this job cannot be reverted now."""
     require_started(
@@ -176,21 +243,26 @@ def _read_target(connection: sqlite3.Connection, job_id: int) -> int:
 
 
 def _find_owned_records(connection: sqlite3.Connection, job_id: int) -> list[_OwnedRecord]:
-    """Return the records that a block job owns, each with the oldest job that can receive it.
+    """Return the records that a block job owns, each with the oldest job that can receive it."""
+    return _find_records(connection, "SELECT id FROM items WHERE job_id = ?", job_id)
 
-    Only an item that is already_blocked can receive a record, because nothing else keeps its
-    account out. Its job must have started, because the user never confirmed any other.
+
+def _find_records(
+    connection: sqlite3.Connection, owner_query: str, job_id: int
+) -> list[_OwnedRecord]:
+    """Return the records of the items that a query about one job finds, if they own any.
+
+    Each has the oldest job that can receive it.
     """
     rows = connection.execute(
-        """
+        f"""
         SELECT owner.rkey, owner.subject_did, owner.id, receiver.id, receiver.job_id
         FROM items AS owner LEFT JOIN items AS receiver ON receiver.id = (
-            SELECT items.id FROM items JOIN jobs ON jobs.id = items.job_id
-            WHERE items.subject_did = owner.subject_did AND items.operation = 'create'
-                AND items.exclusion = 'already_blocked' AND jobs.started_at IS NOT NULL
-            ORDER BY items.job_id LIMIT 1
+            SELECT candidate.id FROM ({_RECEIVERS}) AS candidate
+            WHERE candidate.subject_did = owner.subject_did
+            ORDER BY candidate.job_id LIMIT 1
         )
-        WHERE owner.job_id = ? AND owner.status = 'applied'
+        WHERE owner.id IN ({owner_query}) AND owner.status = 'applied'
         ORDER BY owner.id
         """,
         (job_id,),

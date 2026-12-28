@@ -20,7 +20,12 @@ from bluesky_blocker.batches import (
     build_next_batch,
 )
 from bluesky_blocker.clock import to_microseconds
-from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, POINTS_PER_CREATE
+from bluesky_blocker.config import (
+    DEFAULT_DAILY_CAP,
+    DEFAULT_HOURLY_CAP,
+    POINTS_PER_CREATE,
+    POINTS_PER_DELETE,
+)
 from bluesky_blocker.jobs import (
     AccountLists,
     NamedAccount,
@@ -30,7 +35,7 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
 from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps, LimitHeaders
-from bluesky_blocker.repository import BlockCreate
+from bluesky_blocker.repository import BlockCreate, BlockDelete
 from bluesky_blocker.tid import next_record_key
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
@@ -73,10 +78,11 @@ def preview(ledger: sqlite3.Connection, *dids: str) -> int:
     return preview_accounts(ledger, accounts, NO_LISTS, NOW).job_id
 
 
-def start(ledger: sqlite3.Connection, *dids: str) -> int:
+def start(ledger: sqlite3.Connection, *dids: str, expected_count: int | None = None) -> int:
     """Start a job that blocks these accounts, and return its ID."""
     job_id = preview(ledger, *dids)
-    start_job(ledger, job_id, NO_LISTS, NOW, expected_count=len(dids))
+    count = len(dids) if expected_count is None else expected_count
+    start_job(ledger, job_id, NO_LISTS, NOW, expected_count=count)
     return job_id
 
 
@@ -170,6 +176,11 @@ def run_jobs(
                 assert_never(result)
 
 
+def read_subjects(batch: Batch) -> list[str]:
+    """Return the accounts that a batch blocks, in the order sent."""
+    return [write.subject_did for write in batch.writes if isinstance(write, BlockCreate)]
+
+
 def run_batches(ledger: sqlite3.Connection, clock: FakeClock) -> list[Batch]:
     """Run until there is nothing to do, and return every batch in order."""
     return [result for result in run_jobs(ledger, clock) if isinstance(result, Batch)]
@@ -217,7 +228,7 @@ def test_short_job_overlap_does_not_create_duplicate_block(
 
     batches = run_batches(ledger, clock)
 
-    created = [write.subject_did for batch in batches for write in batch.writes]
+    created = [did for batch in batches for did in read_subjects(batch)]
     assert created == [CAROL, ALICE, BOB, DAVE]
     assert read_outcomes(ledger, short_job) == {CAROL: "applied", ALICE: "applied"}
     assert read_outcomes(ledger, long_job) == {
@@ -264,7 +275,8 @@ def test_batch_is_recorded_before_it_is_sent(ledger: sqlite3.Connection, clock: 
         "SELECT subject_did, status, rkey, batch_id FROM items ORDER BY id"
     ).fetchall()
     assert items == [
-        (write.subject_did, "in_flight", write.key, batch.batch_id) for write in batch.writes
+        (did, "in_flight", key, batch.batch_id)
+        for did, key in zip([CAROL, ALICE, BOB], keys, strict=True)
     ]
     batches = ledger.execute(
         "SELECT id, job_id, resend_of, sent_at, points, outcome FROM batches"
@@ -346,7 +358,7 @@ def test_account_is_blocked_again_after_a_revert_deleted_its_block(
     batch = build(ledger, clock)
 
     assert batch.job_id == job_id
-    assert [write.subject_did for write in batch.writes] == [ALICE]
+    assert read_subjects(batch) == [ALICE]
 
 
 @pytest.mark.parametrize("status", ["preview", "cancelling", "cancelled", "completed", "failed"])
@@ -363,18 +375,123 @@ def test_only_a_queued_or_running_job_is_built(
     assert read_table(ledger, "jobs") == saved_jobs
 
 
-def test_revert_jobs_are_left_alone(ledger: sqlite3.Connection, clock: FakeClock) -> None:
+def block(ledger: sqlite3.Connection, clock: FakeClock, *dids: str) -> int:
+    """Complete a job that blocks these accounts, and return its ID."""
+    job_id = start(ledger, *dids)
+    run_jobs(ledger, clock)
+    return job_id
+
+
+def test_block_and_revert_jobs_share_one_queue(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    first_target = block(ledger, clock, ALICE)
+    second_target = block(ledger, clock, BOB, CAROL)
+    long_job = start(ledger, "did:plc:grace", "did:plc:heidi", "did:plc:ivan")
+    long_revert = start_revert(ledger, second_target)
+    short_job = start(ledger, DAVE)
+    short_revert = start_revert(ledger, first_target)
+
+    batches = run_batches(ledger, clock)
+
+    assert [(batch.job_id, len(batch.writes)) for batch in batches] == [
+        (short_job, 1),
+        (short_revert, 1),
+        (long_revert, 2),
+        (long_job, 3),
+    ]
+
+
+def test_revert_without_deletes_completes_without_a_batch(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
     target_job = start(ledger, ALICE)
-    # This one has nothing to delete, which must not complete it.
-    start_revert(ledger, target_job)
-    set_items(ledger, target_job, "applied", key=next_record_key(NOW, None))
-    ledger.execute("UPDATE jobs SET status = 'completed' WHERE id = ?", (target_job,))
-    start_revert(ledger, target_job)
-    saved_tables = [read_table(ledger, table) for table in ("jobs", "items")]
+    ledger.execute("UPDATE jobs SET status = 'cancelled'")
+    revert_job = start_revert(ledger, target_job)
 
-    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == NothingToDo()
+    assert run_jobs(ledger, clock) == [JobCompleted(job_id=revert_job)]
 
-    assert [read_table(ledger, table) for table in ("jobs", "items")] == saved_tables
+
+def test_delete_batch_is_recorded_before_it_is_sent(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    target_job = block(ledger, clock, CAROL, ALICE)
+    keys = [key for (key,) in ledger.execute("SELECT rkey FROM items ORDER BY id")]
+    revert_job = start_revert(ledger, target_job)
+
+    batch = build(ledger, clock)
+
+    assert batch.job_id == revert_job
+    assert batch.writes == tuple(BlockDelete(key=key) for key in keys)
+    items = ledger.execute(
+        "SELECT status, rkey, batch_id FROM items WHERE job_id = ? ORDER BY id", (revert_job,)
+    )
+    assert items.fetchall() == [("in_flight", key, batch.batch_id) for key in keys]
+    row = ledger.execute(
+        "SELECT job_id, resend_of, sent_at, points, outcome FROM batches WHERE id = ?",
+        (batch.batch_id,),
+    ).fetchone()
+    assert row == (revert_job, None, to_microseconds(NOW), 2 * POINTS_PER_DELETE, None)
+
+
+def test_delete_costs_less_than_a_block(ledger: sqlite3.Connection, clock: FakeClock) -> None:
+    target_job = block(ledger, clock, ALICE, BOB, CAROL, DAVE)
+    clock.time = NOW + HOUR
+    start_revert(ledger, target_job)
+    # A batch of blocks would have one account here, and the next one would have to wait.
+    caps = Caps(hourly=3 * POINTS_PER_DELETE, daily=DEFAULT_DAILY_CAP)
+    first_batch = build(ledger, clock, caps)
+    assert len(first_batch.writes) == 3
+    apply_batch(ledger, first_batch)
+
+    assert build_next_batch(ledger, caps, NO_SIZE_LIMITS, clock) == Wait(until=clock.time + HOUR)
+
+    one_more = Caps(hourly=4 * POINTS_PER_DELETE, daily=DEFAULT_DAILY_CAP)
+    assert len(build(ledger, clock, one_more).writes) == 1
+
+
+def test_points_left_on_the_server_can_be_enough_for_a_delete_but_not_for_a_block(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    target_job = block(ledger, clock, ALICE)
+    reset_at = NOW + 10 * MINUTE
+    limit = LimitHeaders(remaining=POINTS_PER_DELETE, reset_at=reset_at)
+    add_batch(ledger, target_job, NOW, limit=limit)
+    revert_job = start_revert(ledger, target_job)
+
+    batch = build(ledger, clock)
+
+    assert batch.job_id == revert_job
+    apply_batch(ledger, batch)
+    start(ledger, BOB)
+    results = [build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) for _ in range(2)]
+    assert results == [JobCompleted(job_id=revert_job), Wait(until=reset_at)]
+
+
+def test_failed_build_of_a_delete_batch_changes_nothing(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    target_job = block(ledger, clock, ALICE, BOB, CAROL)
+    start_revert(ledger, target_job)
+    start(ledger, ALICE, expected_count=0)
+    ledger.execute(
+        "UPDATE items SET status = 'reverted' WHERE job_id = ? AND subject_did = ?",
+        (target_job, BOB),
+    )
+    # The job with nothing to send is completed first.
+    build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock)
+    ledger.execute(
+        """
+        CREATE TRIGGER fail BEFORE INSERT ON batches
+        BEGIN SELECT raise(ABORT, 'synthetic failure'); END
+        """
+    )
+    saved_items = read_table(ledger, "items")
+
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock)
+
+    assert read_table(ledger, "items") == saved_items
 
 
 def test_requests_of_every_job_and_outcome_count_toward_the_cap(

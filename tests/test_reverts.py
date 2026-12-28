@@ -5,12 +5,15 @@ from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fake_clock import FakeClock
+from fake_pds import BLOCK, FakePds, give_up
 
+from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.batches import (
     Batch,
     JobCompleted,
@@ -37,13 +40,15 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
+from bluesky_blocker.repository import Repository
 from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
-from bluesky_blocker.settlement import Reply, settle_batch
+from bluesky_blocker.session import Session
+from bluesky_blocker.settlement import Reply, Settled, send_batch, settle_batch
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 LATER = NOW + timedelta(hours=1)
 
-OWNER = "did:plc:owner"
+OWNER = FakePds.did
 ALICE = "did:plc:alice"
 BOB = "did:plc:bob"
 CAROL = "did:plc:carol"
@@ -59,6 +64,11 @@ def ledger(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     with closing(open_ledger(tmp_path / "state.db", NOW)) as connection:
         bind_owner(connection, OWNER)
         yield connection
+
+
+@pytest.fixture
+def pds() -> FakePds:
+    return FakePds(FakeClock(NOW))
 
 
 def make_lists(followed: AbstractSet[str] = NOBODY) -> AccountLists:
@@ -82,24 +92,64 @@ def start(
     return summary.job_id
 
 
-def run_block_jobs(ledger: sqlite3.Connection) -> None:
-    """Do what the worker does when the server accepts every block."""
+def run_jobs(
+    ledger: sqlite3.Connection,
+    pds: FakePds | None = None,
+    *,
+    before_batch: Callable[[], object] = lambda: None,
+) -> None:
+    """Do what the worker does when the server accepts every batch.
+
+    Without a PDS, no request is sent.
+    """
     clock = FakeClock(NOW)
     while True:
+        before_batch()
+        # A job that is completed is not looked at again, so it would never send these items.
+        assert count_pending_items(ledger, "completed") == 0
         match build_next_batch(ledger, CAPS, SizeLimits(), clock):
             case Batch() as batch:
                 reply = Reply(outcome=BatchOutcome.APPLIED, limit=None)
-                settle_batch(ledger, batch, reply, CAPS, clock)
+                if pds is not None:
+                    reply = send_to(pds, clock, batch)
+                assert settle_batch(ledger, batch, reply, CAPS, clock) == Settled(
+                    outcome=BatchOutcome.APPLIED
+                )
             case NothingToDo():
                 return
             case result:
                 assert isinstance(result, JobCompleted)
 
 
-def block(ledger: sqlite3.Connection, *dids: str, followed: AbstractSet[str] = NOBODY) -> int:
+def send_to(pds: FakePds, clock: FakeClock, batch: Batch) -> Reply:
+    client = pds.make_client()
+    session = Session(client, clock, pds=pds.origin, did=pds.did, app_password=pds.app_password)
+    repository = Repository(client, pds.origin, pds.did)
+    return send_batch(repository, session, batch, pds.issue_token())
+
+
+def count_pending_items(ledger: sqlite3.Connection, job_status: str) -> int:
+    """Count the pending items of all jobs in one state."""
+    (count,) = ledger.execute(
+        """
+        SELECT count(*) FROM items JOIN jobs ON jobs.id = items.job_id
+        WHERE items.status = 'pending' AND jobs.status = ?
+        """,
+        (job_status,),
+    ).fetchone()
+    assert isinstance(count, int)
+    return count
+
+
+def block(
+    ledger: sqlite3.Connection,
+    *dids: str,
+    followed: AbstractSet[str] = NOBODY,
+    pds: FakePds | None = None,
+) -> int:
     """Complete a job that blocks these accounts, and return its ID."""
     job_id = start(ledger, *dids, followed=followed)
-    run_block_jobs(ledger)
+    run_jobs(ledger, pds)
     return job_id
 
 
@@ -717,3 +767,189 @@ def test_resumed_revert_excludes_accounts_that_were_followed_since(
 
     assert read_outcomes(ledger, older_job) == {ALICE: "following"}
     assert read_outcomes(ledger, newer_job) == {ALICE: "already_blocked"}
+
+
+# Deletes
+
+
+def read_notes(ledger: sqlite3.Connection, job_id: int) -> dict[str, str | None]:
+    return dict(ledger.execute("SELECT subject_did, note FROM items WHERE job_id = ?", (job_id,)))
+
+
+def test_revert_skips_records_already_deleted(ledger: sqlite3.Connection, pds: FakePds) -> None:
+    target_job = block(ledger, ALICE, BOB, pds=pds)
+    bob_key = read_key(ledger, target_job, BOB)
+    alice_key = read_key(ledger, target_job, ALICE)
+    assert alice_key is not None
+    revert_job = revert(ledger, target_job)
+    pds.delete_record(BLOCK, alice_key)
+    reconcile_ledger(ledger, Repository(pds.make_client(), pds.origin, pds.did), give_up)
+
+    run_jobs(ledger, pds)
+
+    assert [write["rkey"] for write in pds.requests[-1].body["writes"]] == [bob_key]
+    assert read_outcomes(ledger, revert_job) == {ALICE: "applied", BOB: "applied"}
+    assert read_notes(ledger, revert_job) == {ALICE: "already absent", BOB: None}
+    assert read_notes(ledger, target_job) == {ALICE: "unblocked externally", BOB: None}
+    assert read_job(ledger, revert_job)["status"] == "completed"
+    assert pds.blocks == {}
+
+
+def test_resumed_revert_skips_what_a_later_revert_has_deleted(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    target_job = block(ledger, ALICE, pds=pds)
+    earlier_revert = revert(ledger, target_job)
+    cancel(ledger, earlier_revert)
+    revert(ledger, target_job)
+    run_jobs(ledger, pds)
+    request_count = len(pds.requests)
+
+    resume(ledger, earlier_revert)
+    run_jobs(ledger, pds)
+
+    assert len(pds.requests) == request_count
+    assert read_notes(ledger, earlier_revert) == {ALICE: "already absent"}
+    assert read_job(ledger, earlier_revert)["status"] == "completed"
+
+
+def test_revert_marks_original_item_reverted_so_later_job_blocks_again(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    target_job = block(ledger, ALICE, pds=pds)
+    old_blocks = pds.blocks
+    revert(ledger, target_job)
+    run_jobs(ledger, pds)
+    assert read_outcomes(ledger, target_job) == {ALICE: "reverted"}
+
+    # This listing began before the delete, so it still has the record.
+    old_lists = AccountLists(followed_dids=NOBODY, block_records=old_blocks)
+    summary = preview_accounts(ledger, [NamedAccount(did=ALICE)], old_lists, LATER)
+    assert summary.accounts_to_block == 1
+    start_job(ledger, summary.job_id, old_lists, LATER, expected_count=1)
+    run_jobs(ledger, pds)
+
+    assert list(pds.blocks.values()) == [ALICE]
+    assert old_blocks.keys().isdisjoint(pds.blocks)
+    assert read_outcomes(ledger, summary.job_id) == {ALICE: "applied"}
+
+
+def test_revert_deletes_duplicate_when_other_job_already_applied(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    target_job = block(ledger, ALICE, pds=pds)
+    # The other job must not see this block, or it would leave the account out.
+    ledger.execute("UPDATE items SET status = 'reverted'")
+    other_job = block(ledger, ALICE, pds=pds)
+    ledger.execute("UPDATE items SET status = 'applied'")
+    other_key = read_key(ledger, other_job, ALICE)
+    assert len(pds.blocks) == 2
+
+    revert_job = revert(ledger, target_job)
+    run_jobs(ledger, pds)
+
+    assert pds.blocks == {other_key: ALICE}
+    assert read_outcomes(ledger, revert_job) == {ALICE: "applied"}
+    assert read_outcomes(ledger, target_job) == {ALICE: "reverted"}
+    assert read_outcomes(ledger, other_job) == {ALICE: "applied"}
+
+
+def test_job_started_during_a_revert_keeps_its_blocks(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    target_job = block(ledger, ALICE, BOB, CAROL, pds=pds)
+    keys = {did: read_key(ledger, target_job, did) for did in (ALICE, BOB, CAROL)}
+    revert_job = revert(ledger, target_job)
+    preview(ledger, CAROL)
+    older_job = start(ledger, ALICE)
+    newer_job = start(ledger, ALICE, BOB)
+    blocks_before_batches = []
+
+    run_jobs(ledger, pds, before_batch=lambda: blocks_before_batches.append(pds.blocks))
+
+    # The records move to the other jobs, so the accounts are blocked all the time.
+    assert pds.blocks == {keys[ALICE]: ALICE, keys[BOB]: BOB}
+    assert all(pds.blocks.items() <= blocks.items() for blocks in blocks_before_batches)
+    assert read_outcomes(ledger, older_job) == {ALICE: "applied"}
+    assert read_outcomes(ledger, newer_job) == {ALICE: "already_blocked", BOB: "applied"}
+    assert read_outcomes(ledger, revert_job) == {
+        ALICE: "skipped",
+        BOB: "skipped",
+        CAROL: "applied",
+    }
+    assert read_notes(ledger, revert_job) == {
+        ALICE: f"handed over to job {older_job}",
+        BOB: f"handed over to job {newer_job}",
+        CAROL: None,
+    }
+    assert read_outcomes(ledger, target_job) == dict.fromkeys((ALICE, BOB, CAROL), "reverted")
+    # The new owner can be reverted like any other job.
+    revert(ledger, newer_job)
+    run_jobs(ledger, pds)
+    assert pds.blocks == {keys[ALICE]: ALICE}
+
+
+# Each two of these jobs share an account that no other job has, and all of them share one.
+OVERLAPPING_JOBS = (
+    ("all", "1", "1-2", "1-3", "1-4"),
+    ("2", "1-2", "2-3", "all", "2-4"),
+    ("1-3", "2-3", "3", "3-4", "all"),
+    ("3-4", "all", "4", "1-4", "2-4"),
+)
+OVERLAPPING_JOB_DIDS = tuple(
+    tuple(f"did:web:account-{name}.example" for name in names) for names in OVERLAPPING_JOBS
+)
+
+
+@pytest.mark.parametrize("runs_between", [True, False], ids=["one-by-one", "all-at-once"])
+@pytest.mark.parametrize(
+    "order",
+    [order for count in range(1, 5) for order in permutations(range(count))],
+    ids=lambda order: "-".join(str(index + 1) for index in order),
+)
+def test_reverting_all_overlapping_jobs_in_any_order_leaves_no_blocks(
+    ledger: sqlite3.Connection, pds: FakePds, order: Sequence[int], runs_between: bool
+) -> None:
+    jobs_left = {
+        block(ledger, *dids, pds=pds): set(dids) for dids in OVERLAPPING_JOB_DIDS[: len(order)]
+    }
+    job_ids = list(jobs_left)
+    assert sorted(pds.blocks.values()) == sorted(set().union(*jobs_left.values()))
+
+    # Each job is reverted once. A second revert would hide a record that it received later.
+    for index in order:
+        revert(ledger, job_ids[index])
+        del jobs_left[job_ids[index]]
+        if runs_between:
+            run_jobs(ledger, pds)
+            assert sorted(pds.blocks.values()) == sorted(set().union(*jobs_left.values()))
+    run_jobs(ledger, pds)
+
+    assert pds.blocks == {}
+    owners = ledger.execute(
+        "SELECT count(*) FROM items WHERE operation = 'create' AND status = 'applied'"
+    )
+    assert owners.fetchone() == (0,)
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+def test_jobs_started_during_the_reverts_of_others_can_be_reverted_too(
+    ledger: sqlite3.Connection, pds: FakePds, order: Sequence[int]
+) -> None:
+    """Start each job while a delete batch of the job before it is in flight."""
+    clock = FakeClock(NOW)
+    job_ids = [block(ledger, *OVERLAPPING_JOB_DIDS[order[0]], pds=pds)]
+    for index in order[1:]:
+        revert(ledger, job_ids[-1])
+        batch = build_next_batch(ledger, CAPS, SizeLimits(), clock)
+        assert isinstance(batch, Batch)
+        dids = OVERLAPPING_JOB_DIDS[index]
+        job_ids.append(start(ledger, *dids))
+        settle_batch(ledger, batch, send_to(pds, clock, batch), CAPS, clock)
+        run_jobs(ledger, pds)
+        assert sorted(pds.blocks.values()) == sorted(dids)
+
+    revert(ledger, job_ids[-1])
+    run_jobs(ledger, pds)
+
+    assert pds.blocks == {}

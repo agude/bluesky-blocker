@@ -42,8 +42,9 @@ from bluesky_blocker.jobs import (
     start_job,
 )
 from bluesky_blocker.ledger import LedgerError, bind_owner, open_ledger
-from bluesky_blocker.limits import Caps
-from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Repository
+from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps
+from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, BlockCreate, Repository
+from bluesky_blocker.reverts import preview_revert, start_revert
 from bluesky_blocker.worker import (
     HEARTBEAT_FILE,
     LEDGER_FILE,
@@ -177,6 +178,20 @@ def start(ledger: sqlite3.Connection, *dids: str, now: datetime = NOW) -> int:
     job_id = preview_accounts(ledger, accounts, NO_LISTS, now).job_id
     start_job(ledger, job_id, NO_LISTS, now, expected_count=len(dids))
     return job_id
+
+
+def revert(ledger: sqlite3.Connection, target_job: int, now: datetime) -> int:
+    """Start a job that deletes the blocks of another job, and return its ID."""
+    summary = preview_revert(ledger, target_job, NO_LISTS, now, listing_began_at=now)
+    start_revert(
+        ledger,
+        summary.job_id,
+        NO_LISTS,
+        now,
+        listing_began_at=now,
+        expected_count=summary.records_to_delete,
+    )
+    return summary.job_id
 
 
 def read_outcomes(ledger: sqlite3.Connection, job_id: int) -> dict[str | None, str]:
@@ -922,7 +937,7 @@ def test_unsettled_batch_of_a_cancelled_job_is_settled_first(
     assert methods.index(READ) < methods.index(WRITE)
     assert read_write_subjects(bluesky) == [[ALICE, BOB], [CAROL]]
     assert {
-        write.key: write.subject_did for write in batch.writes
+        write.key: write.subject_did for write in batch.writes if isinstance(write, BlockCreate)
     }.items() <= bluesky.blocks.items()
     assert read_job_status(ledger, cancelled_job) == "cancelled"
     assert read_job_status(ledger, next_job) == "completed"
@@ -994,6 +1009,67 @@ def test_batch_that_changes_while_it_is_read_is_read_again(
 
     assert read_write_subjects(bluesky) == [[BOB], [ALICE]]
     assert read_job_status(ledger, job_id) == "completed"
+
+
+# Reverts
+
+
+def test_interrupted_revert_continues_after_a_restart(
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    worker: Worker,
+    tmp_path: Path,
+) -> None:
+    target_job = start(ledger, *make_dids(MAXIMUM_BATCH_SIZE + 1))
+    run_until(worker, clock, NOW + MINUTE)
+    assert len(bluesky.blocks) == MAXIMUM_BATCH_SIZE + 1
+    revert_job = revert(ledger, target_job, clock.time)
+    interrupted_worker = Worker(make_settings(tmp_path), bluesky.make_client(), clock)
+
+    def lose_reply_and_stop() -> None:
+        bluesky.fail_next(Fault.DROP_RESPONSE)
+        interrupted_worker.request_stop()
+
+    act_before(bluesky, WRITE, 1, lose_reply_and_stop)
+    interrupted_worker.run()
+    assert "in_flight" in read_outcomes(ledger, revert_job).values()
+
+    last_worker = Worker(make_settings(tmp_path), bluesky.make_client(), clock)
+    run_until(last_worker, clock, clock.time + 5 * MINUTE)
+
+    assert bluesky.blocks == {}
+    sizes = [len(request.body["writes"]) for request in find_requests(bluesky, WRITE)]
+    assert sizes == [MAXIMUM_BATCH_SIZE, 1] * 2
+    assert read_job_status(ledger, revert_job) == "completed"
+    assert set(read_outcomes(ledger, target_job).values()) == {"reverted"}
+
+
+def test_account_followed_during_a_long_revert_receives_no_record(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ScriptedClock
+) -> None:
+    dids = [ALICE, BOB, CAROL]
+    # The blocks use up the cap, so the deletes must wait for a day.
+    cap = len(dids) * POINTS_PER_CREATE
+    settings = make_settings(tmp_path, hourly_cap=cap, daily_cap=cap)
+    worker = Worker(settings, bluesky.make_client(), clock)
+    target_job = start(ledger, *dids)
+    clock.at(NOW + MINUTE, lambda: revert(ledger, target_job, clock.time))
+    other_jobs = []
+
+    def start_other_job_and_follow() -> None:
+        accounts = [NamedAccount(did=did) for did in (ALICE, BOB)]
+        job_id = preview_accounts(ledger, accounts, NO_LISTS, clock.time).job_id
+        start_job(ledger, job_id, NO_LISTS, clock.time, expected_count=0)
+        other_jobs.append(job_id)
+        bluesky.follow(ALICE)
+
+    clock.at(NOW + 7 * HOUR, start_other_job_and_follow)
+
+    run_until(worker, clock, NOW + DAY + 5 * MINUTE)
+
+    assert read_outcomes(ledger, other_jobs[0]) == {ALICE: "following", BOB: "applied"}
+    assert list(bluesky.blocks.values()) == [BOB]
 
 
 # Follows and blocks

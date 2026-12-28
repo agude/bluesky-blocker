@@ -12,18 +12,25 @@ from typing import Any
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FakePds, Fault, ReceivedRequest
+from fake_pds import BLOCK, FakePds, Fault, ReceivedRequest, give_up
 
+from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.batches import (
     Batch,
     JobCompleted,
     NothingToDo,
     SizeLimits,
+    UnsettledBatchError,
     Wait,
     build_next_batch,
 )
 from bluesky_blocker.clock import to_microseconds
-from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, POINTS_PER_CREATE
+from bluesky_blocker.config import (
+    DEFAULT_DAILY_CAP,
+    DEFAULT_HOURLY_CAP,
+    POINTS_PER_CREATE,
+    POINTS_PER_DELETE,
+)
 from bluesky_blocker.jobs import (
     AccountLists,
     NamedAccount,
@@ -35,7 +42,8 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
-from bluesky_blocker.repository import BlockCreate, Repository
+from bluesky_blocker.repository import BlockCreate, BlockDelete, Repository
+from bluesky_blocker.reverts import preview_revert, resume_revert, start_revert
 from bluesky_blocker.session import Session
 from bluesky_blocker.settlement import (
     Action,
@@ -76,6 +84,8 @@ TWO_BLOCKS = 2 * POINTS_PER_CREATE
 APPLIED = Settled(outcome=BatchOutcome.APPLIED)
 RATE_LIMITED = Settled(outcome=BatchOutcome.RATE_LIMITED)
 REJECTED = Settled(outcome=BatchOutcome.REJECTED)
+# The user removed some of the records of a delete batch, so the server did not carry it out.
+NOT_CARRIED_OUT = Settled(outcome=None)
 
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
@@ -192,9 +202,30 @@ def worker(ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock) -> Worker
 def start(ledger: sqlite3.Connection, *dids: str) -> int:
     """Start a job that blocks these accounts, and return its ID."""
     accounts = [NamedAccount(did=did) for did in dids]
-    job_id = preview_accounts(ledger, accounts, NO_LISTS, NOW).job_id
-    start_job(ledger, job_id, NO_LISTS, NOW, expected_count=len(dids))
+    summary = preview_accounts(ledger, accounts, NO_LISTS, NOW)
+    start_job(ledger, summary.job_id, NO_LISTS, NOW, expected_count=summary.accounts_to_block)
+    return summary.job_id
+
+
+def block(worker: Worker, *dids: str) -> int:
+    """Complete a job that blocks these accounts, and return its ID."""
+    job_id = start(worker.ledger, *dids)
+    worker.run()
     return job_id
+
+
+def revert(ledger: sqlite3.Connection, target_job: int) -> int:
+    """Start a job that deletes the blocks of another job, and return its ID."""
+    summary = preview_revert(ledger, target_job, NO_LISTS, NOW, listing_began_at=NOW)
+    start_revert(
+        ledger,
+        summary.job_id,
+        NO_LISTS,
+        NOW,
+        listing_began_at=NOW,
+        expected_count=summary.records_to_delete,
+    )
+    return summary.job_id
 
 
 def refuse_tokens(pds: FakePds, write_count: int) -> None:
@@ -234,6 +265,11 @@ def read_statuses(ledger: sqlite3.Connection, job_id: int) -> dict[str | None, s
     return {item.did: item.status for item in list_items(ledger, job_id)}
 
 
+def read_record_keys(ledger: sqlite3.Connection, job_id: int) -> dict[str, str]:
+    """Return the record key of each account in a job."""
+    return dict(ledger.execute("SELECT subject_did, rkey FROM items WHERE job_id = ?", (job_id,)))
+
+
 def read_job_status(ledger: sqlite3.Connection, job_id: int) -> str:
     (status,) = ledger.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
     assert isinstance(status, str)
@@ -250,8 +286,10 @@ def read_table(ledger: sqlite3.Connection, table: str) -> list[tuple[Any, ...]]:
 
 
 def read_keys(batch: Batch) -> dict[str, str]:
-    """Return the key and the account of each record in a batch."""
-    return {write.key: write.subject_did for write in batch.writes}
+    """Return the key and the account of each record that a batch creates."""
+    return {
+        write.key: write.subject_did for write in batch.writes if isinstance(write, BlockCreate)
+    }
 
 
 def test_expired_token_does_not_fail_items(
@@ -879,13 +917,21 @@ def test_cancelling_job_finishes_an_uncertain_batch(
 # Rejected batches
 
 
-def reject_accounts(pds: FakePds, errors: Mapping[str, str]) -> None:
+def read_subjects(pds: FakePds, request: ReceivedRequest) -> list[str | None]:
+    """Return the account of each write. It is None if the record to delete does not exist."""
+    return [
+        write["value"]["subject"] if "value" in write else pds.blocks.get(write["rkey"])
+        for write in request.body["writes"]
+    ]
+
+
+def reject_accounts(pds: FakePds, errors: Mapping[str | None, str]) -> None:
     """Reject each batch that has one of these accounts, with the error of the first one."""
 
     def reject_write(request: ReceivedRequest) -> None:
         if request.method != WRITE:
             return
-        subjects = [write["value"]["subject"] for write in request.body["writes"]]
+        subjects = read_subjects(pds, request)
         names = [errors[did] for did in subjects if did in errors]
         if names:
             pds.fail_next(httpx.Response(400, json={"error": names[0]}))
@@ -1057,3 +1103,524 @@ def test_rejected_batch_that_exists_is_applied(
 
     assert settlement == APPLIED
     assert read_statuses(ledger, job_id) == {ALICE: "applied"}
+
+
+# Delete batches
+
+
+def test_delete_found_after_timeout_is_resent(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    pds.fail_next(Fault.DROP_REQUEST)
+
+    assert worker.finish(worker.build()) == APPLIED
+
+    first_write, resend = read_writes(pds)[1:]
+    assert resend.body == first_write.body
+    assert [write["rkey"] for write in resend.body["writes"]] == [keys[ALICE], keys[BOB]]
+    assert pds.blocks == {}
+    assert read_statuses(ledger, revert_job) == {ALICE: "applied", BOB: "applied"}
+    assert read_statuses(ledger, target_job) == {ALICE: "reverted", BOB: "reverted"}
+    # Both jobs keep the keys, which show that an old listing with these records is out of date.
+    assert read_record_keys(ledger, revert_job) == read_record_keys(ledger, target_job) == keys
+    assert read_outcomes(ledger) == ["applied", "uncertain", "applied"]
+
+
+def test_delete_carried_out_before_a_timeout_is_not_sent_again(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    revert_job = revert(ledger, target_job)
+    pds.fail_next(Fault.DROP_RESPONSE)
+
+    assert worker.finish(worker.build()) == APPLIED
+
+    assert len(read_writes(pds)) == 2
+    assert read_statuses(ledger, revert_job) == {ALICE: "applied", BOB: "applied"}
+    assert read_statuses(ledger, target_job) == {ALICE: "reverted", BOB: "reverted"}
+
+
+def test_listing_before_a_delete_is_settled_does_not_blame_the_user(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE)
+    revert(ledger, target_job)
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_RESPONSE)
+    assert worker.attempt(batch) == Unsettled()
+    reconcile_ledger(ledger, worker.repository, give_up)
+
+    assert worker.recover(batch) == APPLIED
+
+    rows = ledger.execute("SELECT status, note FROM items WHERE job_id = ?", (target_job,))
+    assert rows.fetchall() == [("reverted", None)]
+
+
+@pytest.mark.parametrize(
+    ("method", "number", "outcomes"),
+    [
+        # The first read finds a record, and the second one is too late.
+        pytest.param(READ, 2, ["uncertain"], id="during-the-reads"),
+        pytest.param(WRITE, 2, ["uncertain", "uncertain"], id="before-the-resend"),
+        pytest.param(None, None, ["uncertain", "applied"], id="after-the-resend"),
+    ],
+)
+def test_late_first_delete_leaves_no_job_without_its_block(
+    ledger: sqlite3.Connection,
+    pds: FakePds,
+    worker: Worker,
+    method: str | None,
+    number: int | None,
+    outcomes: list[str],
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+    other_job = start(ledger, ALICE)
+    pds.fail_next(Fault.HOLD_REQUEST)
+    if method is not None and number is not None:
+        act_before(pds, method, number, pds.carry_out_held_request)
+
+    assert worker.finish(batch) == APPLIED
+
+    assert read_outcomes(ledger)[1:] == outcomes
+    assert read_statuses(ledger, revert_job) == {ALICE: "applied", BOB: "applied"}
+    worker.run()
+    if pds.held_requests:
+        assert pds.carry_out_held_request().status_code == 500
+    # The other job never received the record that was already gone.
+    assert read_statuses(ledger, other_job) == {ALICE: "applied"}
+    assert pds.blocks == {read_record_keys(ledger, other_job)[ALICE]: ALICE}
+
+
+def act_during_reads(pds: FakePds, actions: Mapping[int, Callable[[], object]]) -> None:
+    """Run each action just before the server handles the read with this number."""
+    read_count = 0
+
+    def count_read(request: ReceivedRequest) -> None:
+        nonlocal read_count
+        if request.method == READ:
+            read_count += 1
+            actions.get(read_count, lambda: None)()
+
+    pds.before_request = count_read
+
+
+@pytest.mark.parametrize(
+    ("fault", "removals", "removed"),
+    [
+        # The server refuses the whole batch, because one of its records does not exist.
+        pytest.param(None, {ALICE: None}, [ALICE], id="before-the-batch"),
+        pytest.param(Fault.DROP_REQUEST, {ALICE: 1}, [ALICE], id="after-the-batch"),
+        pytest.param(Fault.DROP_REQUEST, {BOB: 2, ALICE: 4}, [ALICE, BOB], id="during-the-reads"),
+        pytest.param(
+            httpx.Response(400, json={"error": "InvalidRequest"}),
+            {ALICE: 1},
+            [ALICE],
+            id="after-a-rejection",
+        ),
+    ],
+)
+def test_manual_unblock_does_not_stop_a_delete_batch(
+    ledger: sqlite3.Connection,
+    pds: FakePds,
+    clock: FakeClock,
+    worker: Worker,
+    fault: Fault | httpx.Response | None,
+    removals: dict[str, int | None],
+    removed: list[str],
+) -> None:
+    dids = [ALICE, BOB, CAROL, DAVE]
+    target_job = block(worker, *dids)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+
+    def remove(did: str) -> Callable[[], None]:
+        return lambda: pds.delete_record(BLOCK, keys[did])
+
+    act_during_reads(
+        pds, {number: remove(did) for did, number in removals.items() if number is not None}
+    )
+    for did, number in removals.items():
+        if number is None:
+            remove(did)()
+    if fault is not None:
+        pds.fail_next(fault)
+
+    assert worker.finish(batch) == NOT_CARRIED_OUT
+
+    assert read_statuses(ledger, revert_job) == dict.fromkeys(dids, "pending")
+    assert read_statuses(ledger, target_job) == {
+        did: "reverted" if did in removed else "applied" for did in dids
+    }
+    assert read_record_keys(ledger, revert_job) == keys
+    # The rest needs no wait and no smaller batches, because nothing is wrong with it.
+    settled_at = clock.time
+    assert worker.finish(worker.build()) == APPLIED
+    assert clock.time == settled_at
+    last_write = read_writes(pds)[-1]
+    assert [write["rkey"] for write in last_write.body["writes"]] == [
+        keys[did] for did in dids if did not in removed
+    ]
+    assert read_statuses(ledger, revert_job) == dict.fromkeys(dids, "applied")
+    assert pds.blocks == {}
+
+
+def test_manual_unblock_during_a_delete_batch_is_not_undone(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    keys = read_record_keys(ledger, target_job)
+    revert(ledger, target_job)
+    batch = worker.build()
+    other_job = start(ledger, ALICE, BOB)
+    pds.fail_next(Fault.DROP_REQUEST)
+    pds.delete_record(BLOCK, keys[ALICE])
+
+    assert worker.finish(batch) == NOT_CARRIED_OUT
+    worker.run()
+
+    # The server never deletes a part of a batch, so only the user can have unblocked Alice.
+    notes = ledger.execute("SELECT note FROM items WHERE job_id = ? ORDER BY id", (target_job,))
+    assert notes.fetchall() == [("unblocked externally",), (None,)]
+    assert read_statuses(ledger, other_job) == {ALICE: "skipped", BOB: "applied"}
+    assert pds.blocks == {keys[BOB]: BOB}
+
+
+def test_manual_unblock_does_not_stop_the_cancellation_of_a_revert(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+    assert cancel_job(ledger, revert_job, NOW) == "cancelling"
+    pds.delete_record(BLOCK, keys[ALICE])
+
+    assert worker.finish(batch) == NOT_CARRIED_OUT
+
+    assert read_job_status(ledger, revert_job) == "cancelled"
+    resume_revert(ledger, revert_job, NO_LISTS, listing_began_at=NOW)
+    worker.run()
+    assert read_job_status(ledger, revert_job) == "completed"
+    assert pds.blocks == {}
+
+
+def test_failed_read_does_not_count_as_a_deleted_record(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    revert_job = revert(ledger, block(worker, ALICE, BOB))
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_REQUEST)
+    worker.attempt(batch)
+    act_before(pds, READ, 2, lambda: pds.fail_next(Fault.DROP_RESPONSE))
+
+    with pytest.raises(XrpcError):
+        worker.recover(batch)
+
+    assert read_statuses(ledger, revert_job) == {ALICE: "in_flight", BOB: "in_flight"}
+    assert isinstance(worker.recover(batch), ResendNeeded)
+
+
+@pytest.mark.parametrize("status", ["queued", "cancelled"])
+@pytest.mark.parametrize("fault", [None, Fault.DROP_REQUEST, Fault.DROP_RESPONSE])
+def test_job_started_while_a_delete_is_in_flight_blocks_again(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker, status: str, fault: Fault | None
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    old_keys = set(pds.blocks)
+    revert(ledger, target_job)
+    batch = worker.build()
+    preview_job = preview_accounts(ledger, [NamedAccount(did=BOB)], NO_LISTS, NOW).job_id
+    # A batch in flight cannot be stopped, so these jobs cannot keep the records.
+    jobs = [start(ledger, ALICE, CAROL), start(ledger, ALICE)]
+    if status == "cancelled":
+        for job_id in jobs:
+            cancel_job(ledger, job_id, NOW)
+    assert read_statuses(ledger, jobs[0]) == {ALICE: "skipped", CAROL: "pending"}
+    if fault is not None:
+        pds.fail_next(fault)
+
+    assert worker.finish(batch) == APPLIED
+
+    assert read_statuses(ledger, jobs[0]) == {ALICE: "pending", CAROL: "pending"}
+    assert read_statuses(ledger, jobs[1]) == {ALICE: "pending"}
+    # The user never confirmed this job, and its start looks for the blocks again.
+    assert read_statuses(ledger, preview_job) == {BOB: "skipped"}
+    if status == "cancelled":
+        for job_id in jobs:
+            resume_job(ledger, job_id, NO_LISTS)
+    worker.run()
+    assert sorted(pds.blocks.values()) == [ALICE, CAROL]
+    assert old_keys.isdisjoint(pds.blocks)
+    assert [read_job_status(ledger, job_id) for job_id in jobs] == ["completed", "completed"]
+
+
+@pytest.mark.parametrize("exclusion", ["following", "deselected"])
+def test_deleted_block_does_not_return_an_account_that_the_job_leaves_out(
+    ledger: sqlite3.Connection, worker: Worker, exclusion: str
+) -> None:
+    revert(ledger, block(worker, ALICE))
+    batch = worker.build()
+    other_job = start(ledger, ALICE)
+    ledger.execute("UPDATE items SET exclusion = ? WHERE job_id = ?", (exclusion, other_job))
+
+    assert worker.finish(batch) == APPLIED
+
+    assert read_statuses(ledger, other_job) == {ALICE: "skipped"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param("NEW.status = 'reverted'", id="reverting-the-source"),
+        pytest.param("NEW.status = 'pending'", id="returning-to-pending"),
+        pytest.param("NEW.status = 'applied'", id="applying-the-delete"),
+    ],
+)
+def test_delete_is_recorded_completely_or_not_at_all(
+    ledger: sqlite3.Connection, worker: Worker, change: str
+) -> None:
+    revert(ledger, block(worker, ALICE))
+    batch = worker.build()
+    start(ledger, ALICE)
+    saved_tables = [read_table(ledger, table) for table in ("jobs", "items", "batches")]
+    ledger.execute(
+        f"""
+        CREATE TRIGGER fail BEFORE UPDATE ON items WHEN {change}
+        BEGIN SELECT raise(ABORT, 'synthetic failure'); END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        worker.attempt(batch)
+
+    assert [read_table(ledger, table) for table in ("jobs", "items", "batches")] == saved_tables
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "cancelling"])
+def test_no_batch_is_built_while_a_delete_batch_is_unsettled(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker, status: str
+) -> None:
+    revert_job = revert(ledger, block(worker, ALICE))
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_REQUEST)
+    assert worker.attempt(batch) == Unsettled()
+    ledger.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, revert_job))
+    # Its only account has a block, so it could be completed or receive the record.
+    waiting_job = start(ledger, ALICE)
+    saved_tables = [read_table(ledger, table) for table in ("jobs", "items", "batches")]
+
+    with pytest.raises(UnsettledBatchError, match=f"job {revert_job}"):
+        build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock)
+
+    assert [read_table(ledger, table) for table in ("jobs", "items", "batches")] == saved_tables
+    assert worker.finish_after_restart() == APPLIED
+    worker.run()
+    assert read_statuses(ledger, waiting_job) == {ALICE: "applied"}
+
+
+@pytest.mark.parametrize("was_sent", [False, True])
+def test_restart_settles_the_delete_batch_in_flight(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker, was_sent: bool
+) -> None:
+    target_job = block(worker, BOB, ALICE)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+    if was_sent:
+        send_batch(worker.repository, worker.session, batch, worker.session.get_access_token())
+
+    assert load_unsettled_batch(ledger) == batch
+    assert Worker(ledger, pds, clock).finish_after_restart() == APPLIED
+
+    assert read_outcomes(ledger)[1:] == ([None] if was_sent else [None, "applied"])
+    assert pds.blocks == {}
+    assert read_statuses(ledger, revert_job) == {BOB: "applied", ALICE: "applied"}
+    assert read_statuses(ledger, target_job) == {BOB: "reverted", ALICE: "reverted"}
+
+
+@pytest.mark.parametrize(
+    ("fault", "settlement", "expected_status", "source_status"),
+    [
+        pytest.param(None, APPLIED, "applied", "reverted", id="deleted"),
+        pytest.param(Fault.DROP_REQUEST, APPLIED, "applied", "reverted", id="request-lost"),
+        pytest.param(Fault.DROP_RESPONSE, APPLIED, "applied", "reverted", id="response-lost"),
+        pytest.param(httpx.Response(429), RATE_LIMITED, "pending", "applied", id="rate-limited"),
+        pytest.param(
+            httpx.Response(400, json={"error": "InvalidRequest"}),
+            REJECTED,
+            "failed",
+            "applied",
+            id="rejected",
+        ),
+    ],
+)
+def test_cancelled_revert_ends_only_after_its_batch_is_settled(
+    ledger: sqlite3.Connection,
+    pds: FakePds,
+    clock: FakeClock,
+    worker: Worker,
+    fault: Fault | httpx.Response | None,
+    settlement: Settled,
+    expected_status: str,
+    source_status: str,
+) -> None:
+    target_job = block(worker, ALICE)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+    assert cancel_job(ledger, revert_job, NOW) == "cancelling"
+    pds.expire_tokens()
+    assert worker.attempt(batch) == ResendNeeded(wait_until=NOW)
+    assert read_job_status(ledger, revert_job) == "cancelling"
+    worker.session.get_access_token()
+    if fault is not None:
+        pds.fail_next(fault)
+
+    assert worker.finish(worker.build_resend(batch)) == settlement
+
+    assert read_job_status(ledger, revert_job) == "cancelled"
+    assert read_statuses(ledger, revert_job) == {ALICE: expected_status}
+    assert read_statuses(ledger, target_job) == {ALICE: source_status}
+    # Whatever happened, the delete still names its record.
+    assert read_record_keys(ledger, revert_job) == keys
+    clock.time = NOW + DAY
+    assert build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock) == NothingToDo()
+
+    resume_revert(ledger, revert_job, NO_LISTS, listing_began_at=NOW)
+    worker.run()
+    assert read_job_status(ledger, revert_job) == "completed"
+    assert pds.blocks == {}
+
+
+def test_rate_limited_delete_that_may_be_carried_out_is_sent_again(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    revert(ledger, target_job)
+    pds.fail_next(Fault.HOLD_REQUEST)
+    batch = worker.build()
+    assert worker.attempt(batch) == Unsettled()
+    assert isinstance(worker.recover(batch), ResendNeeded)
+    worker.clock.time += MINUTE
+    pds.fail_next(httpx.Response(429))
+
+    # The first request can still arrive, so the deletes cannot return to pending.
+    settlement = worker.attempt(worker.build_resend(batch))
+
+    assert isinstance(settlement, ResendNeeded)
+    assert read_statuses(ledger, target_job) == {ALICE: "applied", BOB: "applied"}
+    pds.carry_out_held_request()
+    assert worker.finish_after_restart() == APPLIED
+    assert read_statuses(ledger, target_job) == {ALICE: "reverted", BOB: "reverted"}
+
+
+def test_resend_of_a_delete_batch_costs_one_point_for_each_record(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    clock.time = NOW + HOUR
+    revert(ledger, target_job)
+    pds.fail_next(Fault.DROP_REQUEST)
+    batch = worker.build()
+    worker.attempt(batch)
+    # Both requests fit in the hour, but only at the cost of deletes.
+    caps = Caps(hourly=2 * len(batch.writes) * POINTS_PER_DELETE, daily=DEFAULT_DAILY_CAP)
+
+    resend_at = NOW + HOUR + 10 * SECOND
+    assert worker.recover(batch, caps) == ResendNeeded(wait_until=resend_at)
+    clock.time = resend_at
+    assert isinstance(build_resend(ledger, batch, caps, clock), Batch)
+    points = ledger.execute("SELECT points FROM batches WHERE job_id <> ?", (target_job,))
+    assert points.fetchall() == [(2 * POINTS_PER_DELETE,)] * 2
+
+
+def test_ledger_counts_the_points_that_the_server_charges(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    hourly_limit = 100
+    pds = FakePds(clock, hourly_limit=hourly_limit)
+    worker = Worker(ledger, pds, clock)
+
+    def finish_with_a_resend() -> None:
+        batch = worker.build()
+        pds.expire_tokens()
+        assert worker.finish(batch) == APPLIED
+        (counted,) = ledger.execute(
+            "SELECT sum(points) FROM batches WHERE outcome <> 'token_refused'"
+        ).fetchone()
+        (points_left,) = ledger.execute(
+            "SELECT limit_remaining FROM batches ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert counted == hourly_limit - points_left
+
+    target_job = start(ledger, ALICE, BOB, CAROL)
+    finish_with_a_resend()
+    worker.run()
+    revert(ledger, target_job)
+    finish_with_a_resend()
+
+
+@pytest.mark.parametrize("bad_position", [0, 130, 199])
+def test_rejected_delete_is_isolated(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker, bad_position: int
+) -> None:
+    dids = make_dids(500)
+    bad_did = dids[bad_position]
+    target_job = block(worker, *dids)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    reject_accounts(pds, {bad_did: "InvalidRequest"})
+
+    worker.run()
+
+    assert read_job_status(ledger, revert_job) == "completed"
+    assert read_statuses(ledger, revert_job) == dict.fromkeys(dids, "applied") | {bad_did: "failed"}
+    # The block still exists, so its owner keeps it, and another revert can try again.
+    assert read_statuses(ledger, target_job) == dict.fromkeys(dids, "reverted") | {
+        bad_did: "applied"
+    }
+    assert pds.blocks == {keys[bad_did]: bad_did}
+    pds.before_request = None
+    assert read_record_keys(ledger, revert(ledger, target_job)) == {bad_did: keys[bad_did]}
+    worker.run()
+    assert pds.blocks == {}
+
+
+def test_revert_that_failed_continues_after_a_resume(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    dids = make_dids(8)
+    target_job = block(worker, *dids)
+    keys = read_record_keys(ledger, target_job)
+    revert_job = revert(ledger, target_job)
+    reject_accounts(pds, dict.fromkeys(dids, "InvalidRequest"))
+    worker.run()
+    assert read_job_status(ledger, revert_job) == "failed"
+    assert list(read_statuses(ledger, revert_job).values()) == ["failed"] * 5 + ["pending"] * 3
+    assert read_record_keys(ledger, revert_job) == keys
+    assert set(read_statuses(ledger, target_job).values()) == {"applied"}
+    pds.before_request = None
+
+    resume_revert(ledger, revert_job, NO_LISTS, listing_began_at=NOW)
+    worker.run()
+
+    assert read_job_status(ledger, revert_job) == "completed"
+    assert set(read_statuses(ledger, target_job).values()) == {"reverted"}
+    assert pds.blocks == {}
+
+
+def test_unfinished_delete_batch_leaves_the_size_limit_as_it_was(worker: Worker) -> None:
+    size_limits = SizeLimits()
+    deletes = tuple(BlockDelete(key=f"synthetic-{number}") for number in range(40))
+    batch = Batch(batch_id=1, job_id=1, writes=deletes)
+    size_limits.record(batch, BatchOutcome.REJECTED)
+    limit = size_limits.get(1)
+
+    size_limits.record(replace(batch, writes=deletes[:limit]), None)
+
+    assert size_limits.get(1) == limit

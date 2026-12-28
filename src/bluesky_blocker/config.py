@@ -16,7 +16,9 @@ DEFAULT_HOURLY_CAP = 4_500
 DEFAULT_DAILY_CAP = 30_000
 DEFAULT_DATA_DIRECTORY = Path("/data")
 
+# What Bluesky charges for each record in a write request.
 POINTS_PER_CREATE = 3
+POINTS_PER_DELETE = 1
 
 
 class SettingsError(ValueError):

@@ -3,8 +3,8 @@
 These are separate functions, because commands can change the ledger while a request is under
 way. A batch stays unsettled, with its items in flight, until its result is known.
 
-If a request has no clear result, the records on the server show whether it wrote the batch.
-The same is true after a restart, for the batch that `load_unsettled_batch` returns.
+If a request has no clear result, the records on the server show whether it carried out the
+batch. The same is true after a restart, for the batch that `load_unsettled_batch` returns.
 
 Everything that decides about a resend is in the ledger, so it survives a restart. Each
 request for a batch has its own row in `batches`, which names the request before it.
@@ -20,12 +20,12 @@ from itertools import takewhile
 
 from bluesky_blocker.batches import Batch, Wait, read_history
 from bluesky_blocker.clock import Clock, from_microseconds, to_microseconds
-from bluesky_blocker.config import POINTS_PER_CREATE
 from bluesky_blocker.jobs import finish_cancellation
-from bluesky_blocker.ledger import BatchOutcome, transaction
+from bluesky_blocker.ledger import BatchOutcome, JobAction, transaction
 from bluesky_blocker.limits import Caps, LimitHeaders, find_next_send_time
-from bluesky_blocker.repository import BLOCK_COLLECTION, BlockCreate, Repository
+from bluesky_blocker.repository import BLOCK_COLLECTION, BlockCreate, BlockDelete, Repository
 from bluesky_blocker.retry import choose_retry_delay
+from bluesky_blocker.reverts import give_up_deleted_records
 from bluesky_blocker.session import Session
 from bluesky_blocker.xrpc import ExpiredTokenError, RateLimitedError, RejectedError, XrpcError
 
@@ -72,9 +72,12 @@ class Settled:
 
     The outcome is that of the whole batch: applied, rate limited, or rejected. Pass it to
     `SizeLimits.record`, or a rejected batch would be built again as it was.
+
+    It is None if the user removed some of the records of a delete batch before the server could.
+    The server then refuses the whole batch, so all of its deletes are pending again.
     """
 
-    outcome: BatchOutcome
+    outcome: BatchOutcome | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -172,22 +175,24 @@ def load_unsettled_batch(connection: sqlite3.Connection) -> Batch | None:
     """
     rows = connection.execute(
         """
-        SELECT items.batch_id, jobs.id, items.rkey, items.subject_did, jobs.record_created_at
+        SELECT items.batch_id, jobs.id, jobs.action,
+            items.rkey, items.subject_did, jobs.record_created_at
         FROM jobs JOIN items ON items.job_id = jobs.id
         WHERE items.status = 'in_flight' ORDER BY items.id
         """
     ).fetchall()
     if not rows:
         return None
-    [(batch_id, job_id)] = {(batch_id, job_id) for batch_id, job_id, *_ in rows}
-    return Batch(
-        batch_id=batch_id,
-        job_id=job_id,
-        writes=tuple(
+    [(batch_id, job_id, action)] = {tuple(row[:3]) for row in rows}
+    writes: tuple[BlockCreate | BlockDelete, ...]
+    if action == JobAction.BLOCK:
+        writes = tuple(
             BlockCreate(key=key, subject_did=did, created_at=created_at)
-            for _, _, key, did, created_at in rows
-        ),
-    )
+            for *_, key, did, created_at in rows
+        )
+    else:
+        writes = tuple(BlockDelete(key=key) for *_, key, _, _ in rows)
+    return Batch(batch_id=batch_id, job_id=job_id, writes=writes)
 
 
 def find_existing_records(repository: Repository, batch: Batch) -> AbstractSet[str]:
@@ -196,12 +201,13 @@ def find_existing_records(repository: Repository, batch: Batch) -> AbstractSet[s
     Raises XrpcError if any read fails, because the records found until then prove nothing
     about the others. Wait, and then read them all again.
     """
-    keys = {write.key for write in batch.writes}
-    existing_keys = _read_existing_keys(repository, keys)
-    if existing_keys:
-        # A late request can write the batch between two reads. The records are written all at
-        # once, so now that one exists, a second look shows whether the others do too.
-        existing_keys |= _read_existing_keys(repository, keys - existing_keys)
+    existing_keys = _read_existing_keys(repository, batch.keys)
+    # A late request can carry out the batch between two reads. It changes all of the records at
+    # once, so when one has changed, a second look shows whether the others have too.
+    if batch.action == JobAction.BLOCK and existing_keys:
+        existing_keys |= _read_existing_keys(repository, batch.keys - existing_keys)
+    elif batch.action == JobAction.REVERT and existing_keys != batch.keys:
+        existing_keys = _read_existing_keys(repository, existing_keys)
     return existing_keys
 
 
@@ -214,9 +220,14 @@ def settle_from_records(
 ) -> Settlement:
     """Settle a batch whose result was unknown, from the keys of its records that exist.
 
-    If one record exists, the whole batch was written, and the user has removed the others. If
-    none exists, the batch must be sent again, unless the server rejected it. Then its items
-    return to pending for a smaller batch, or a single item fails.
+    The server carries out all of a batch or nothing. If a record that the batch creates exists,
+    the whole batch was written, and the user has removed the others. If only some of the records
+    that the batch deletes are missing, the user has removed those, and the server refuses the
+    batch from now on. Its deletes then return to pending, and the next build drops those that
+    have nothing left to delete.
+
+    Otherwise nothing has happened, and the batch must be sent again, unless the server rejected
+    it. Then its items return to pending for a smaller batch, or a single item fails.
 
     Raises StaleBatchError, and changes nothing, if the batch has changed since it was read.
     """
@@ -224,11 +235,21 @@ def settle_from_records(
         now = clock.now()
         if load_unsettled_batch(connection) != batch:
             raise StaleBatchError(f"batch {batch.batch_id} changed while its records were read")
-        if existing_keys:
-            _mark_reverted(connection, {write.key for write in batch.writes} - existing_keys)
+        missing_keys = batch.keys - existing_keys
+        if batch.action == JobAction.BLOCK and existing_keys:
+            _mark_reverted(connection, missing_keys)
             _mark_applied(connection, batch)
             finish_cancellation(connection, batch.job_id, now)
             return Settled(outcome=BatchOutcome.APPLIED)
+        if batch.action == JobAction.REVERT and not existing_keys:
+            _mark_applied(connection, batch)
+            finish_cancellation(connection, batch.job_id, now)
+            return Settled(outcome=BatchOutcome.APPLIED)
+        if batch.action == JobAction.REVERT and missing_keys:
+            _mark_reverted(connection, missing_keys)
+            _return_to_pending(connection, batch)
+            finish_cancellation(connection, batch.job_id, now)
+            return Settled(outcome=None)
 
         latest = _read_attempts(connection, batch)[0]
         if latest.outcome == BatchOutcome.REJECTED:
@@ -259,7 +280,7 @@ def build_resend(
             """
             INSERT INTO batches (job_id, resend_of, sent_at, points) VALUES (?, ?, ?, ?)
             """,
-            (batch.job_id, batch.batch_id, to_microseconds(now), _count_points(batch)),
+            (batch.job_id, batch.batch_id, to_microseconds(now), batch.points),
         ).lastrowid
         assert batch_id is not None
         connection.execute(
@@ -329,11 +350,10 @@ def _find_resend_time(
     connection: sqlite3.Connection, batch: Batch, caps: Caps, now: datetime
 ) -> datetime:
     """Return the first time, from now on, when the batch may be sent again."""
-    points = _count_points(batch)
     # A cap can be lowered after the batch was built, but the batch must stay the same. It
     # then waits until no other request counts.
-    raised_caps = Caps(hourly=max(caps.hourly, points), daily=max(caps.daily, points))
-    limit_time = find_next_send_time(read_history(connection, now), points, raised_caps, now)
+    raised_caps = Caps(hourly=max(caps.hourly, batch.points), daily=max(caps.daily, batch.points))
+    limit_time = find_next_send_time(read_history(connection, now), batch.points, raised_caps, now)
     return max(limit_time, _find_retry_time(_read_attempts(connection, batch)))
 
 
@@ -354,11 +374,10 @@ def _find_retry_time(attempts: Sequence[_Attempt]) -> datetime:
     return latest.sent_at + choose_retry_delay(failure_count)
 
 
-def _count_points(batch: Batch) -> int:
-    return len(batch.writes) * POINTS_PER_CREATE
-
-
 def _mark_applied(connection: sqlite3.Connection, batch: Batch) -> None:
+    """Mark the items of the batch that are still in flight, and the owners of deleted records."""
+    if batch.action == JobAction.REVERT:
+        give_up_deleted_records(connection, batch.job_id)
     connection.execute(
         """
         UPDATE items SET status = 'applied' WHERE job_id = ? AND status = 'in_flight'
@@ -368,21 +387,29 @@ def _mark_applied(connection: sqlite3.Connection, batch: Batch) -> None:
 
 
 def _mark_reverted(connection: sqlite3.Connection, removed_keys: Iterable[str]) -> None:
-    """Mark items in flight whose records were written and then removed by the user."""
+    """Mark the items whose records were written and then removed by the user.
+
+    They are in flight if the batch wrote the records, and applied if the batch deletes them.
+    """
     connection.executemany(
         """
         UPDATE items SET status = 'reverted', note = 'unblocked externally'
-        WHERE rkey = ? AND status = 'in_flight'
+        WHERE rkey = ? AND operation = 'create' AND status IN ('in_flight', 'applied')
         """,
         ((key,) for key in removed_keys),
     )
 
 
 def _return_to_pending(connection: sqlite3.Connection, batch: Batch) -> None:
-    """Take the items out of the batch. They get new record keys in the next one."""
+    """Take the items out of the batch.
+
+    A block gets a new key in the next one, but a delete keeps the key of the record that it
+    removes.
+    """
     connection.execute(
         """
-        UPDATE items SET status = 'pending', rkey = NULL, batch_id = NULL
+        UPDATE items SET status = 'pending', batch_id = NULL,
+            rkey = CASE operation WHEN 'delete' THEN rkey END
         WHERE job_id = ? AND status = 'in_flight'
         """,
         (batch.job_id,),
