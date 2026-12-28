@@ -5,11 +5,15 @@ without a record because the target already had one, it receives that record ins
 can also start later, so the worker calls `drop_unneeded_deletes` before each batch and
 `give_up_deleted_records` after it.
 
+A revert can cover only the accounts that one post brought in. It can also undo the blocks of
+these accounts in all other jobs that have started. The options are saved with the revert.
+
 This module makes no requests. Its callers pass in the account's follows and blocks, and the
 time when they began to list them. See `apply_new_exclusions` for why that time matters.
 """
 
 import sqlite3
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +21,8 @@ from datetime import datetime
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.jobs import (
     AccountLists,
+    JobError,
+    JobStateError,
     UnexpectedCountError,
     apply_new_exclusions,
     refuse_active_revert,
@@ -37,13 +43,49 @@ _RECEIVERS = """
         AND jobs.started_at IS NOT NULL
 """
 
+# The items that a revert undoes. A target item that was skipped does not count, unless it is
+# already_blocked, because the target never wanted to block that account. An item that is already
+# reverted does count, because another job can own a block of its account now.
+_COVERED_ITEMS = """
+    SELECT covered.id
+    FROM jobs AS revert
+        JOIN items AS target ON target.job_id = revert.reverts_job_id
+        JOIN items AS covered ON covered.subject_did = target.subject_did
+        JOIN jobs AS owner ON owner.id = covered.job_id
+    WHERE revert.id = :revert_job_id
+        AND target.operation = 'create' AND covered.operation = 'create'
+        AND (target.status <> 'skipped' OR target.exclusion = 'already_blocked')
+        AND (
+            revert.reverts_post_id IS NULL
+            OR (
+                EXISTS (SELECT 1 FROM item_sources WHERE item_id = target.id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM item_sources
+                    WHERE item_id = target.id AND post_id <> revert.reverts_post_id
+                )
+            )
+        )
+        AND (
+            covered.id = target.id
+            OR (revert.include_overlapping AND owner.started_at IS NOT NULL)
+        )
+"""
+
+
+class UnknownPostError(JobError):
+    """The job has no post with this URL."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class RevertSummary:
-    """The numbers to check before a revert starts."""
+    """The numbers to check before a revert starts.
+
+    `records_of_other_jobs` counts those of the records to delete that the target does not own.
+    """
 
     job_id: int
     records_to_delete: int
+    records_of_other_jobs: int
     records_to_hand_over: int
 
 
@@ -62,6 +104,7 @@ class _OwnedRecord:
     key: str
     subject_did: str
     owner_item_id: int
+    owner_job_id: int
     receiver: _Receiver | None
 
 
@@ -72,27 +115,41 @@ def preview_revert(
     now: datetime,
     *,
     listing_began_at: datetime,
+    post_url: str | None = None,
+    include_overlapping: bool = False,
 ) -> RevertSummary:
     """Save a revert of a block job as a preview, and count what it would do.
+
+    With a post, the revert covers only the accounts whose sources in the target are all that
+    post. With `include_overlapping`, it also deletes the blocks of the covered accounts that
+    other started jobs own, and those jobs give the accounts up.
 
     The preview has no items, and it changes no other job.
 
     Raises UnknownJobError, JobStateError if the target is active, never started, or has an
-    active revert, or JobError if the target is itself a revert.
+    active revert, JobError if the target is itself a revert, or UnknownPostError. Also raises
+    JobStateError if a job is blocking a covered account now, which can only happen with
+    `include_overlapping`.
     """
     with transaction(connection):
         _require_revertible(connection, target_job_id)
-        job_id = _add_job(connection, target_job_id, now)
-        # Count what `start_revert` would find after it excludes accounts, but exclude none yet.
-        connection.execute("SAVEPOINT before_exclusions")
+        post_id = None if post_url is None else _find_post(connection, target_job_id, post_url)
+        job_id = _add_job(
+            connection, target_job_id, now, post_id=post_id, include_overlapping=include_overlapping
+        )
+        # Make the changes of `start_revert` that decide the count, and then undo them.
+        connection.execute("SAVEPOINT before_changes")
         apply_new_exclusions(connection, lists, listing_began_at)
-        records = _find_owned_records(connection, target_job_id)
-        connection.execute("ROLLBACK TO before_exclusions")
-    records_to_delete = sum(record.receiver is None for record in records)
+        records = _give_up_accounts(connection, job_id)
+        connection.execute("ROLLBACK TO before_changes")
+    records_to_delete = [record for record in records if record.receiver is None]
     return RevertSummary(
         job_id=job_id,
-        records_to_delete=records_to_delete,
-        records_to_hand_over=len(records) - records_to_delete,
+        records_to_delete=len(records_to_delete),
+        records_of_other_jobs=sum(
+            record.owner_job_id != target_job_id for record in records_to_delete
+        ),
+        records_to_hand_over=len(records) - len(records_to_delete),
     )
 
 
@@ -107,6 +164,8 @@ def start_revert(
 ) -> None:
     """Hand over the shared records, and queue the revert to delete exactly the expected number.
 
+    The number includes the records of other jobs. The options are those of the preview.
+
     It applies new exclusions to the other jobs first. Otherwise an account that the user has
     followed since could receive a record.
 
@@ -117,14 +176,15 @@ def start_revert(
     with transaction(connection):
         require_status(connection, job_id, JobStatus.PREVIEW)
         require_action(connection, job_id, JobAction.REVERT)
-        target_job_id = _read_target(connection, job_id)
-        _require_revertible(connection, target_job_id)
+        _require_revertible(connection, _read_target(connection, job_id))
         apply_new_exclusions(connection, lists, listing_began_at)
-        records = _find_owned_records(connection, target_job_id)
+        connection.execute("SAVEPOINT after_exclusions")
+        records = _give_up_accounts(connection, job_id)
         records_to_delete = [record for record in records if record.receiver is None]
         count = len(records_to_delete)
-        if count == expected_count:
-            _give_up_other_accounts(connection, target_job_id)
+        if count != expected_count:
+            connection.execute("ROLLBACK TO after_exclusions")
+        else:
             _hand_over(connection, records)
             _add_deletes(connection, job_id, records_to_delete)
             connection.execute(
@@ -177,7 +237,9 @@ def drop_unneeded_deletes(connection: sqlite3.Connection, job_id: int) -> None:
         """,
         (job_id,),
     )
-    pending_sources = "SELECT source_item_id FROM items WHERE job_id = ? AND status = 'pending'"
+    pending_sources = """
+        SELECT source_item_id FROM items WHERE job_id = :revert_job_id AND status = 'pending'
+    """
     _hand_over(connection, _find_records(connection, pending_sources, job_id))
 
 
@@ -225,10 +287,39 @@ def _require_revertible(connection: sqlite3.Connection, target_job_id: int) -> N
     refuse_active_revert(connection, target_job_id)
 
 
-def _add_job(connection: sqlite3.Connection, target_job_id: int, now: datetime) -> int:
+def _find_post(connection: sqlite3.Connection, job_id: int, url: str) -> int:
+    """Return the ID of a post of a block job, or raise UnknownPostError."""
+    row = connection.execute(
+        "SELECT id FROM posts WHERE job_id = ? AND url = ?", (job_id, url)
+    ).fetchone()
+    if row is None:
+        raise UnknownPostError(f"job {job_id} has no post {url}")
+    post_id: int = row[0]
+    return post_id
+
+
+def _add_job(
+    connection: sqlite3.Connection,
+    target_job_id: int,
+    now: datetime,
+    *,
+    post_id: int | None,
+    include_overlapping: bool,
+) -> int:
     cursor = connection.execute(
-        "INSERT INTO jobs (action, reverts_job_id, status, created_at) VALUES (?, ?, ?, ?)",
-        (JobAction.REVERT, target_job_id, JobStatus.PREVIEW, to_microseconds(now)),
+        """
+        INSERT INTO jobs
+            (action, reverts_job_id, reverts_post_id, include_overlapping, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            JobAction.REVERT,
+            target_job_id,
+            post_id,
+            include_overlapping,
+            JobStatus.PREVIEW,
+            to_microseconds(now),
+        ),
     )
     assert cursor.lastrowid is not None
     return cursor.lastrowid
@@ -242,57 +333,82 @@ def _read_target(connection: sqlite3.Connection, job_id: int) -> int:
     return target_job_id
 
 
-def _find_owned_records(connection: sqlite3.Connection, job_id: int) -> list[_OwnedRecord]:
-    """Return the records that a block job owns, each with the oldest job that can receive it."""
-    return _find_records(connection, "SELECT id FROM items WHERE job_id = ?", job_id)
+def _give_up_accounts(connection: sqlite3.Connection, revert_job_id: int) -> list[_OwnedRecord]:
+    """Stop the covered items that own no record, and return the records of the others.
+
+    The first group is marked reverted. Otherwise such an item could receive a record later, or
+    block its account after a resume, although the user has undone the job.
+
+    Raises JobStateError if a covered item is in flight, because its record could still appear.
+    """
+    parameters = {"revert_job_id": revert_job_id}
+    blocking_job = connection.execute(
+        f"SELECT job_id FROM items WHERE status = 'in_flight' AND id IN ({_COVERED_ITEMS})",
+        parameters,
+    ).fetchone()
+    if blocking_job is not None:
+        raise JobStateError(
+            f"job {blocking_job[0]} is blocking accounts that this revert covers, so wait until "
+            "the result of its batch is known"
+        )
+    # Without a batch, the item does not look like one of a batch that was written.
+    connection.execute(
+        f"""
+        UPDATE items SET status = 'reverted', exclusion = NULL, error = NULL, batch_id = NULL
+        WHERE id IN ({_COVERED_ITEMS})
+            AND (status IN ('pending', 'failed') OR exclusion = 'already_blocked')
+        """,
+        parameters,
+    )
+    return _find_records(connection, _COVERED_ITEMS, revert_job_id)
 
 
 def _find_records(
-    connection: sqlite3.Connection, owner_query: str, job_id: int
+    connection: sqlite3.Connection, owner_query: str, revert_job_id: int
 ) -> list[_OwnedRecord]:
-    """Return the records of the items that a query about one job finds, if they own any.
+    """Return the records of the items that a query about one revert finds, if they own any.
 
-    Each has the oldest job that can receive it.
+    Each has the item in the oldest job that can receive it. An item can receive only one record,
+    so a second record of the same account goes to the next job.
+
+    Nobody can receive a record that another revert is deleting, because it may be gone already.
     """
-    rows = connection.execute(
+    parameters = {"revert_job_id": revert_job_id}
+    receivers: defaultdict[str, deque[_Receiver]] = defaultdict(deque)
+    for did, item_id, job_id in connection.execute(
         f"""
-        SELECT owner.rkey, owner.subject_did, owner.id, receiver.id, receiver.job_id
-        FROM items AS owner LEFT JOIN items AS receiver ON receiver.id = (
-            SELECT candidate.id FROM ({_RECEIVERS}) AS candidate
-            WHERE candidate.subject_did = owner.subject_did
-            ORDER BY candidate.job_id LIMIT 1
-        )
-        WHERE owner.id IN ({owner_query}) AND owner.status = 'applied'
-        ORDER BY owner.id
+        SELECT subject_did, id, job_id FROM ({_RECEIVERS})
+        WHERE subject_did IN (SELECT subject_did FROM items WHERE id IN ({owner_query}))
+        ORDER BY job_id
         """,
-        (job_id,),
-    )
-    return [
-        _OwnedRecord(
-            key=key,
-            subject_did=did,
-            owner_item_id=owner_item_id,
-            receiver=None
-            if receiver_item_id is None
-            else _Receiver(item_id=receiver_item_id, job_id=receiver_job_id),
+        parameters,
+    ):
+        receivers[did].append(_Receiver(item_id=item_id, job_id=job_id))
+
+    owners = connection.execute(
+        f"""
+        SELECT rkey, subject_did, id, job_id, EXISTS (
+            SELECT 1 FROM items AS deletes
+            WHERE deletes.rkey = owner.rkey AND deletes.operation = 'delete'
+                AND deletes.status = 'in_flight'
         )
-        for key, did, owner_item_id, receiver_item_id, receiver_job_id in rows
-    ]
-
-
-def _give_up_other_accounts(connection: sqlite3.Connection, job_id: int) -> None:
-    """Mark the items of a job reverted if it still wants their accounts but owns no record.
-
-    Otherwise such an item could receive a record later, or block its account after a resume,
-    although the user has undone the job.
-    """
-    connection.execute(
-        """
-        UPDATE items SET status = 'reverted', exclusion = NULL, error = NULL
-        WHERE job_id = ? AND (status IN ('pending', 'failed') OR exclusion = 'already_blocked')
+        FROM items AS owner WHERE id IN ({owner_query}) AND status = 'applied' ORDER BY id
         """,
-        (job_id,),
+        parameters,
     )
+    records = []
+    for key, did, owner_item_id, owner_job_id, is_being_deleted in owners:
+        can_be_received = receivers[did] and not is_being_deleted
+        records.append(
+            _OwnedRecord(
+                key=key,
+                subject_did=did,
+                owner_item_id=owner_item_id,
+                owner_job_id=owner_job_id,
+                receiver=receivers[did].popleft() if can_be_received else None,
+            )
+        )
+    return records
 
 
 def _hand_over(connection: sqlite3.Connection, records: Iterable[_OwnedRecord]) -> None:
