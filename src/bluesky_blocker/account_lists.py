@@ -51,7 +51,7 @@ def reconcile_started_jobs(
     wait_to_retry: Callable[[XrpcError, int], None],
     on_page: Callable[[int], None] | None = None,
 ) -> None:
-    """Reconcile the ledger, and leave out more accounts of every started block job.
+    """Reconcile the ledger, and leave out more accounts of every block job started before.
 
     Only the worker calls this. It records the current time as the start of the listing, to
     show when the next one is due. A command must not do so, because it classifies only one
@@ -61,7 +61,7 @@ def reconcile_started_jobs(
     """
     lists = reconcile_ledger(connection, repository, wait_to_retry, on_page)
     with transaction(connection):
-        apply_new_exclusions(connection, lists)
+        apply_new_exclusions(connection, lists, listing_began_at=now)
         connection.execute("UPDATE ledger_meta SET listed_at = ?", (to_microseconds(now),))
 
 

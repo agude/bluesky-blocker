@@ -124,12 +124,17 @@ def classify_items(connection: sqlite3.Connection, job_id: int, lists: AccountLi
     _classify(connection, job_id, lists, can_return_to_pending=True)
 
 
-def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) -> None:
+def apply_new_exclusions(
+    connection: sqlite3.Connection, lists: AccountLists, listing_began_at: datetime
+) -> None:
     """Leave out the accounts of started block jobs that now have a reason to be left out.
 
     Call this in a transaction. It never returns an item to pending, so a job does not grow
     after the user confirmed its size. It covers jobs in every state, but it leaves failed
     items as they are.
+
+    It does not cover a job that started after the listing began. The user confirmed that job
+    with a listing of its own, and this one can still have a follow or a block that is gone.
 
     It also replaces already_blocked, in finished jobs too. A revert hands a shared block to
     an item with that reason, so an account that the user follows now must not keep it.
@@ -137,11 +142,12 @@ def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) ->
     jobs = connection.execute(
         """
         SELECT id FROM jobs
-        WHERE action = 'block' AND started_at IS NOT NULL AND EXISTS (
+        WHERE action = 'block' AND started_at <= ? AND EXISTS (
             SELECT 1 FROM items WHERE job_id = jobs.id
                 AND (status = 'pending' OR exclusion = 'already_blocked')
         )
-        """
+        """,
+        (to_microseconds(listing_began_at),),
     ).fetchall()
     for (job_id,) in jobs:
         _classify(connection, job_id, lists, can_return_to_pending=False)

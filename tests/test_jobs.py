@@ -300,7 +300,7 @@ def test_classifying_one_job_leaves_others_unchanged(ledger: sqlite3.Connection)
 
 def exclude_again(connection: sqlite3.Connection, lists: AccountLists) -> None:
     with transaction(connection):
-        apply_new_exclusions(connection, lists)
+        apply_new_exclusions(connection, lists, listing_began_at=NOW)
 
 
 @pytest.mark.parametrize("status", ["queued", "running", "cancelling", "cancelled", "failed"])

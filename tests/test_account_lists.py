@@ -177,6 +177,29 @@ def test_reload_excludes_a_newly_followed_account_from_a_cancelled_job(
     assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
 
 
+def test_older_listing_of_the_worker_leaves_no_accounts_out_of_a_new_job(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    follow_key = pds.follow(ALICE)
+    block_key = pds.block(BOB)
+    block_other_accounts(pds, PAGE_SIZE - 1)
+    old_job = start(ledger, ALICE, BOB)
+    new_job = preview(ledger, ALICE, BOB)
+
+    def start_after_changes_by_hand() -> None:
+        pds.delete_record(FOLLOW, follow_key)
+        pds.delete_record(BLOCK, block_key)
+        start_job(ledger, new_job, NO_LISTS, LATER, expected_count=2)
+
+    # The worker has already read the pages with both records.
+    act_before_page(pds, BLOCK, 2, start_after_changes_by_hand)
+
+    reconcile_started_jobs(ledger, open_repository(pds), NOW, give_up)
+
+    assert read_outcomes(ledger, new_job) == {ALICE: "pending", BOB: "pending"}
+    assert read_outcomes(ledger, old_job) == {ALICE: "following", BOB: "already_blocked"}
+
+
 def test_block_removed_after_its_page_was_read_is_found_by_the_next_listing(
     ledger: sqlite3.Connection, pds: FakePds
 ) -> None:
