@@ -13,20 +13,34 @@ from bluesky_blocker import __version__
 from bluesky_blocker.account_access import AccountAccess
 from bluesky_blocker.candidates import (
     CandidatesError,
+    normalize_account,
     parse_account_list,
     parse_candidates,
 )
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, SettingsError, read_settings
+from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import (
     JobError,
     JobItem,
     JobSummary,
+    cancel_job,
+    find_did,
+    list_items,
     preview_accounts,
     preview_candidates,
+    read_action,
+    require_action,
+    require_started,
+    require_status,
+    resume_job,
+    set_choice,
+    start_job,
+    summarize_job,
 )
-from bluesky_blocker.ledger import ItemStatus, LedgerError, open_ledger
+from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError, open_ledger
+from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
 from bluesky_blocker.worker import LEDGER_FILE
 from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
@@ -63,6 +77,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     _add_preview_command(commands)
+    _add_items_command(commands)
+    _add_choice_command(commands, "select", Choice.SELECTED)
+    _add_choice_command(commands, "deselect", Choice.DESELECTED)
+    _add_start_command(commands)
+    _add_cancel_command(commands)
+    _add_resume_command(commands)
+    _add_revert_command(commands)
     return parser
 
 
@@ -113,9 +134,7 @@ def _add_preview_command(commands: "argparse._SubParsersAction[argparse.Argument
 def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
     # Read and parse the whole input before the first request.
     text = _read_input(arguments.file)
-    access = AccountAccess(
-        session.connection, session.settings, session.client, session.clock, _show
-    )
+    access = _account_access(session)
     if arguments.dids:
         entries = parse_account_list(text)
         accounts = access.resolve_accounts(entries)
@@ -133,8 +152,8 @@ def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
 
 def describe_preview(summary: JobSummary) -> str:
     """Describe a preview job: what it would block, why accounts are left out, and how to start it."""
-    account_word = "account" if summary.accounts_to_block == 1 else "accounts"
-    sections = [f"Job {summary.job_id} would block {summary.accounts_to_block:,} {account_word}."]
+    accounts = _count_words(summary.accounts_to_block, "account", "accounts")
+    sections = [f"Job {summary.job_id} would block {accounts}."]
 
     left_out_lines = [
         f"  {reason}: {count:,}" for reason, count in sorted(summary.excluded.items()) if count > 0
@@ -164,6 +183,203 @@ def _describe_followed(item: JobItem) -> str:
     name = item.did if item.handle is None else f"{item.handle} ({item.did})"
     outcome = "will be blocked" if item.status == ItemStatus.PENDING else "left out"
     return f"{name}: {outcome}"
+
+
+def describe_revert(target_job_id: int, summary: RevertSummary) -> str:
+    """Describe a revert preview: what it would delete, what other jobs keep, and how to start it."""
+    deletes = _count_words(summary.records_to_delete, "block", "blocks")
+    sections = [f"Job {summary.job_id} would delete {deletes} to revert job {target_job_id}."]
+
+    if summary.records_of_other_jobs > 0:
+        sections.append(f"Other jobs own {summary.records_of_other_jobs:,} of these blocks.")
+    if summary.records_to_hand_over > 0:
+        kept = _count_words(summary.records_to_hand_over, "more block", "more blocks")
+        sections.append(f"{kept} would stay, because other jobs block the same accounts.")
+
+    sections.append(
+        f"To delete these blocks: bluesky-blocker start {summary.job_id} "
+        f"--expect {summary.records_to_delete}"
+    )
+    return "\n\n".join(sections)
+
+
+def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    items = commands.add_parser("items", help="list the accounts of a job, with their status")
+    items.add_argument("job", metavar="JOB", type=int)
+    items.add_argument(
+        "--excluded",
+        metavar="REASON",
+        choices=[reason.value for reason in Exclusion],
+        help="list only the accounts that were left out for this reason",
+    )
+    items.set_defaults(handle_command=_run_items)
+
+
+def _run_items(arguments: argparse.Namespace, session: _Session) -> int:
+    exclusion = None if arguments.excluded is None else Exclusion(arguments.excluded)
+    for item in list_items(session.connection, arguments.job, exclusion):
+        columns = [_or_dash(item.did), _or_dash(item.handle), item.status, _or_dash(item.exclusion)]
+        print("\t".join(columns))
+    return 0
+
+
+def _add_choice_command(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]", name: str, choice: Choice
+) -> None:
+    command = commands.add_parser(name, help=f"{name} an account of a preview")
+    command.add_argument("job", metavar="JOB", type=int)
+    command.add_argument("account", metavar="ACCOUNT", help="a DID or a handle")
+    command.set_defaults(handle_command=_run_choice, choice=choice)
+
+
+def _run_choice(arguments: argparse.Namespace, session: _Session) -> int:
+    connection = session.connection
+    did = _find_account_did(connection, arguments.job, arguments.account)
+    set_choice(connection, arguments.job, did, arguments.choice)
+    # The count depends on the exclusions only, not on the followed accounts.
+    count = summarize_job(connection, arguments.job, frozenset()).accounts_to_block
+    print(f"Job {arguments.job} would now block {_count_words(count, 'account', 'accounts')}.")
+    return 0
+
+
+def _find_account_did(connection: sqlite3.Connection, job_id: int, account: str) -> str:
+    """Return the DID that a DID or a handle names, in the job. A handle is never looked up online."""
+    normalized = normalize_account(account)
+    if normalized is None:
+        raise CandidatesError(f"{account!r} is not a valid DID or handle")
+    if ":" in normalized:
+        return normalized
+    return find_did(connection, job_id, normalized)
+
+
+def _add_start_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    start = commands.add_parser("start", help="queue a job, if it has the expected number")
+    start.add_argument("job", metavar="JOB", type=int)
+    start.add_argument(
+        "--expect",
+        metavar="N",
+        type=int,
+        required=True,
+        help="the number that the preview showed",
+    )
+    start.set_defaults(handle_command=_run_start)
+
+
+def _run_start(arguments: argparse.Namespace, session: _Session) -> int:
+    connection = session.connection
+    job_id = arguments.job
+    # Refuse before the listing, which takes minutes.
+    require_status(connection, job_id, JobStatus.PREVIEW)
+    action = read_action(connection, job_id)
+
+    current = _account_access(session).list_current()
+    now = session.clock.now()
+    if action == JobAction.BLOCK:
+        start_job(connection, job_id, current.lists, now, expected_count=arguments.expect)
+        accounts = _count_words(arguments.expect, "account", "accounts")
+        print(f"Job {job_id} is queued to block {accounts}.")
+    else:
+        start_revert(
+            connection,
+            job_id,
+            current.lists,
+            now,
+            listing_began_at=current.began_at,
+            expected_count=arguments.expect,
+        )
+        blocks = _count_words(arguments.expect, "block", "blocks")
+        print(f"Job {job_id} is queued to delete {blocks}.")
+    return 0
+
+
+def _add_cancel_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    cancel = commands.add_parser("cancel", help="stop a job that is not finished")
+    cancel.add_argument("job", metavar="JOB", type=int)
+    cancel.set_defaults(handle_command=_run_cancel)
+
+
+def _run_cancel(arguments: argparse.Namespace, session: _Session) -> int:
+    status = cancel_job(session.connection, arguments.job, session.clock.now())
+    if status == JobStatus.CANCELLING:
+        print(
+            f"Job {arguments.job} is cancelling. "
+            "It ends when the result of its last batch is known."
+        )
+    else:
+        print(f"Job {arguments.job} is cancelled.")
+    return 0
+
+
+def _add_resume_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    resume = commands.add_parser("resume", help="queue a cancelled or failed job again")
+    resume.add_argument("job", metavar="JOB", type=int)
+    resume.set_defaults(handle_command=_run_resume)
+
+
+def _run_resume(arguments: argparse.Namespace, session: _Session) -> int:
+    connection = session.connection
+    job_id = arguments.job
+    # Refuse before the listing, which takes minutes.
+    require_started(connection, job_id, JobStatus.CANCELLED, JobStatus.FAILED)
+    action = read_action(connection, job_id)
+
+    current = _account_access(session).list_current()
+    if action == JobAction.BLOCK:
+        resume_job(connection, job_id, current.lists)
+    else:
+        resume_revert(connection, job_id, current.lists, listing_began_at=current.began_at)
+    print(f"Job {job_id} is queued again.")
+    return 0
+
+
+def _add_revert_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    revert = commands.add_parser("revert", help="save a preview of a revert, which deletes nothing")
+    revert.add_argument("job", metavar="JOB", type=int)
+    revert.add_argument(
+        "--post",
+        metavar="URL",
+        help="revert only the accounts that this post brought into the job",
+    )
+    revert.add_argument(
+        "--include-overlapping",
+        action="store_true",
+        help="also delete the blocks that other jobs own for the same accounts",
+    )
+    revert.set_defaults(handle_command=_run_revert)
+
+
+def _run_revert(arguments: argparse.Namespace, session: _Session) -> int:
+    connection = session.connection
+    job_id = arguments.job
+    # Refuse before the listing, which takes minutes.
+    require_started(connection, job_id, JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED)
+    require_action(connection, job_id, JobAction.BLOCK)
+
+    current = _account_access(session).list_current()
+    summary = preview_revert(
+        connection,
+        job_id,
+        current.lists,
+        session.clock.now(),
+        listing_began_at=current.began_at,
+        post_url=arguments.post,
+        include_overlapping=arguments.include_overlapping,
+    )
+    print(describe_revert(job_id, summary))
+    return 0
+
+
+def _account_access(session: _Session) -> AccountAccess:
+    return AccountAccess(session.connection, session.settings, session.client, session.clock, _show)
+
+
+def _count_words(count: int, singular: str, plural: str) -> str:
+    """Return a count with its noun, such as `1 account` or `1,234 accounts`."""
+    return f"{count:,} {singular if count == 1 else plural}"
+
+
+def _or_dash(value: str | None) -> str:
+    return "-" if value is None else str(value)
 
 
 def _read_input(file: str) -> str:

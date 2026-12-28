@@ -9,20 +9,38 @@ from pathlib import Path
 
 import pytest
 from fake_clock import FakeClock
-from fake_pds import FakeBluesky
+from fake_pds import BLOCK, FakeBluesky, ReceivedRequest
 
 from bluesky_blocker import __version__
+from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
 from bluesky_blocker.candidates import parse_candidates
-from bluesky_blocker.cli import main, run
-from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE, HANDLE_VARIABLE
+from bluesky_blocker.cli import describe_revert, main, run
+from bluesky_blocker.config import (
+    APP_PASSWORD_VARIABLE,
+    DATA_DIRECTORY_VARIABLE,
+    DEFAULT_DAILY_CAP,
+    DEFAULT_HOURLY_CAP,
+    HANDLE_VARIABLE,
+    read_settings,
+)
 from bluesky_blocker.exclusions import Exclusion
-from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items
+from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize_job
 from bluesky_blocker.ledger import open_ledger
-from bluesky_blocker.worker import LEDGER_FILE
+from bluesky_blocker.limits import Caps
+from bluesky_blocker.reverts import RevertSummary
+from bluesky_blocker.worker import LEDGER_FILE, Worker
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
 LIST_RECORDS = "com.atproto.repo.listRecords"
+APPLY_WRITES = "com.atproto.repo.applyWrites"
+SESSION_METHODS = "com.atproto.server."
+APP_PASSWORD = "synthetic-app-password"
+ALICE = "did:plc:alice"
+BOB = "did:plc:bob"
+CAROL = "did:plc:carol"
+ALICE_POST = "https://bsky.app/profile/did:plc:alice/post/3alicereply"
+CAPS = Caps(hourly=DEFAULT_HOURLY_CAP, daily=DEFAULT_DAILY_CAP)
 
 
 @pytest.fixture
@@ -263,3 +281,469 @@ def test_unexpected_error_is_not_hidden(
 
     with pytest.raises(RuntimeError, match="synthetic bug"):
         _preview(tmp_path, bluesky, clock, "--dids", str(list_path))
+
+
+class _StopWhenIdle:
+    """The clock of one worker run. The worker stops at its first sleep, when no job is left."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self._clock = clock
+        self.worker: Worker | None = None
+
+    def now(self) -> datetime:
+        return self._clock.now()
+
+    def sleep(self, seconds: float) -> None:
+        self._clock.sleep(seconds)
+        assert self.worker is not None
+        self.worker.request_stop()
+
+
+def _run_worker(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
+    """Run the real worker until it has nothing left to do."""
+    environment = {**_environment(data_directory), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    stopping_clock = _StopWhenIdle(clock)
+    worker = Worker(read_settings(environment), bluesky.make_client(), stopping_clock)
+    stopping_clock.worker = worker
+    worker.run()
+
+
+def _command(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock, *arguments: str) -> int:
+    return run(list(arguments), _environment(data_directory), bluesky.make_client(), clock)
+
+
+def _requests_of(
+    bluesky: FakeBluesky, clock: FakeClock, data_directory: Path, *arguments: str
+) -> list[ReceivedRequest]:
+    """Run a command, and return only the requests that it sent."""
+    first_index = len(bluesky.requests)
+    assert _command(data_directory, bluesky, clock, *arguments) == 0
+    return bluesky.requests[first_index:]
+
+
+def _job_status(data_directory: Path, job_id: int) -> str:
+    with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
+        (status,) = connection.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return str(status)
+
+
+def _accounts_to_block(data_directory: Path, job_id: int) -> int:
+    with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
+        return summarize_job(connection, job_id, frozenset()).accounts_to_block
+
+
+def _preview_dids(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, *dids: str) -> None:
+    """Preview a plain list as job 1, and clear the output of the preview."""
+    list_path = _write(tmp_path / "accounts.txt", "".join(f"{did}\n" for did in dids))
+    assert _preview(tmp_path, bluesky, clock, "--dids", str(list_path)) == 0
+
+
+def test_items_lists_accounts_and_reasons(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bluesky.other_handles.update(
+        {"alice.example": ALICE, "bob.example": BOB, "nobody.example": None}
+    )
+    bluesky.follow(BOB)
+    list_path = _write(
+        tmp_path / "accounts.txt",
+        "alice.example\nbob.example\ndid:plc:carol\nnobody.example\n",
+    )
+    assert _preview(tmp_path, bluesky, clock, "--dids", str(list_path)) == 0
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "items", "1") == 0
+
+    assert capsys.readouterr().out == (
+        f"{ALICE}\talice.example\tpending\t-\n"
+        f"{BOB}\tbob.example\tskipped\tfollowing\n"
+        f"{CAROL}\t-\tpending\t-\n"
+        "-\tnobody.example\tskipped\tnot_found\n"
+    )
+
+
+def test_items_can_show_one_reason_only(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bluesky.other_handles.update({"alice.example": ALICE, "bob.example": BOB})
+    bluesky.follow(BOB)
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "items", "1", "--excluded", "following") == 0
+
+    assert capsys.readouterr().out == f"{BOB}\t-\tskipped\tfollowing\n"
+
+
+def test_deselect_prints_the_new_count(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB, CAROL)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "deselect", "1", ALICE) == 0
+
+    assert capsys.readouterr().out == "Job 1 would now block 2 accounts.\n"
+
+
+def test_select_accepts_a_handle(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bluesky.other_handles["bob.example"] = BOB
+    list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\nbob.example\n")
+    assert _preview(tmp_path, bluesky, clock, "--dids", str(list_path)) == 0
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "deselect", "1", "bob.example") == 0
+    assert capsys.readouterr().out == "Job 1 would now block 1 account.\n"
+
+    assert _command(tmp_path, bluesky, clock, "select", "1", "@Bob.Example") == 0
+    assert capsys.readouterr().out == "Job 1 would now block 2 accounts.\n"
+
+
+def test_select_rejects_a_name_that_is_neither_did_nor_handle(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "select", "1", "not a handle") == 1
+
+    assert capsys.readouterr().err == (
+        "bluesky-blocker: 'not a handle' is not a valid DID or handle\n"
+    )
+
+
+def test_select_makes_no_request(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    request_count = len(bluesky.requests)
+
+    assert _command(tmp_path, bluesky, clock, "deselect", "1", ALICE) == 0
+    assert _command(tmp_path, bluesky, clock, "select", "1", ALICE) == 0
+    assert _command(tmp_path, bluesky, clock, "items", "1") == 0
+    assert _command(tmp_path, bluesky, clock, "cancel", "1") == 0
+
+    assert len(bluesky.requests) == request_count
+
+
+def test_start_queues_exactly_the_expected_number(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "2") == 0
+
+    assert capsys.readouterr().out == "Job 1 is queued to block 2 accounts.\n"
+    assert _job_status(tmp_path, 1) == "queued"
+    _run_worker(tmp_path, bluesky, clock)
+    assert _job_status(tmp_path, 1) == "completed"
+    assert set(bluesky.blocks.values()) == {ALICE, BOB}
+
+
+def test_start_with_another_number_queues_nothing(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "3") == 1
+
+    assert capsys.readouterr().err == (
+        "bluesky-blocker: job 1 would block 2 accounts, not the expected 3\n"
+    )
+    assert _job_status(tmp_path, 1) == "preview"
+
+
+def test_start_requires_the_expected_number(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _command(tmp_path, bluesky, clock, "start", "1")
+    assert exit_info.value.code == 2
+
+
+def test_start_of_a_queued_job_is_refused_before_the_listing(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "1") == 0
+    capsys.readouterr()
+
+    first_index = len(bluesky.requests)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "1") == 1
+
+    methods = [request.method for request in bluesky.requests[first_index:]]
+    assert LIST_RECORDS not in methods
+    assert capsys.readouterr().err == ("bluesky-blocker: job 1 is queued, but must be preview\n")
+
+
+def test_cancel_says_whether_a_batch_is_unsettled(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "1") == 0
+    capsys.readouterr()
+    assert _command(tmp_path, bluesky, clock, "cancel", "1") == 0
+    assert capsys.readouterr().out == "Job 1 is cancelled.\n"
+
+    list_path = _write(tmp_path / "second.txt", f"{BOB}\n")
+    assert _preview(tmp_path, bluesky, clock, "--dids", str(list_path)) == 0
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "1") == 0
+    with closing(open_ledger(tmp_path / LEDGER_FILE, START)) as connection:
+        batch = build_next_batch(connection, CAPS, SizeLimits(), clock)
+    assert isinstance(batch, Batch)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "cancel", "2") == 0
+    assert capsys.readouterr().out == (
+        "Job 2 is cancelling. It ends when the result of its last batch is known.\n"
+    )
+
+
+def test_resume_continues_a_cancelled_job(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "2") == 0
+    assert _command(tmp_path, bluesky, clock, "cancel", "1") == 0
+    assert _job_status(tmp_path, 1) == "cancelled"
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "resume", "1") == 0
+
+    assert capsys.readouterr().out == "Job 1 is queued again.\n"
+    _run_worker(tmp_path, bluesky, clock)
+    assert _job_status(tmp_path, 1) == "completed"
+    assert set(bluesky.blocks.values()) == {ALICE, BOB}
+
+
+def _block_and_complete(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
+    """Block alice and bob as job 1, and run the worker until the job is completed."""
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "2") == 0
+    _run_worker(tmp_path, bluesky, clock)
+    assert _job_status(tmp_path, 1) == "completed"
+
+
+def test_revert_deletes_the_blocks_of_a_job(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "revert", "1") == 0
+    assert capsys.readouterr().out == (
+        "Job 2 would delete 2 blocks to revert job 1.\n"
+        "\n"
+        "To delete these blocks: bluesky-blocker start 2 --expect 2\n"
+    )
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "2") == 0
+    _run_worker(tmp_path, bluesky, clock)
+
+    assert _job_status(tmp_path, 2) == "completed"
+    assert bluesky.blocks == {}
+
+
+def test_revert_only_saves_a_preview(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    blocks_before = dict(bluesky.blocks)
+
+    requests = _requests_of(bluesky, clock, tmp_path, "revert", "1")
+
+    assert APPLY_WRITES not in [request.method for request in requests]
+    assert bluesky.blocks == blocks_before
+    assert _job_status(tmp_path, 2) == "preview"
+
+
+def test_revert_of_a_revert_is_refused_before_the_listing(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    assert _command(tmp_path, bluesky, clock, "revert", "1") == 0
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "2") == 0
+    _run_worker(tmp_path, bluesky, clock)
+    request_count = len(bluesky.requests)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "revert", "2") == 1
+
+    assert capsys.readouterr().err == ("bluesky-blocker: job 2 is a revert job, not a block job\n")
+    assert len(bluesky.requests) == request_count
+
+
+def test_revert_of_one_post_leaves_the_rest(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock
+) -> None:
+    assert _command(tmp_path, bluesky, clock, "preview", str(CANDIDATES_FILE)) == 0
+    assert (
+        _command(
+            tmp_path, bluesky, clock, "start", "1", "--expect", str(_accounts_to_block(tmp_path, 1))
+        )
+        == 0
+    )
+    _run_worker(tmp_path, bluesky, clock)
+    assert set(bluesky.blocks.values()) == {ALICE, BOB, CAROL, "did:web:dave.example"}
+
+    assert _command(tmp_path, bluesky, clock, "revert", "1", "--post", ALICE_POST) == 0
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "2") == 0
+    _run_worker(tmp_path, bluesky, clock)
+
+    assert set(bluesky.blocks.values()) == {BOB, CAROL}
+
+
+def test_revert_can_include_other_jobs(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    # The user unblocks alice in an app, so job 2 can block alice again.
+    alice_record_key = next(key for key, did in bluesky.blocks.items() if did == ALICE)
+    bluesky.delete_record(BLOCK, alice_record_key)
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "1") == 0
+    _run_worker(tmp_path, bluesky, clock)
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "revert", "1") == 0
+    plain = capsys.readouterr().out
+    assert _command(tmp_path, bluesky, clock, "revert", "1", "--include-overlapping") == 0
+    overlapping = capsys.readouterr().out
+
+    assert plain != overlapping
+    assert "Other jobs own" not in plain
+    assert "Other jobs own" in overlapping
+
+
+def test_revert_prints_the_whole_summary() -> None:
+    summary = RevertSummary(
+        job_id=4, records_to_delete=1234, records_of_other_jobs=12, records_to_hand_over=56
+    )
+
+    assert describe_revert(3, summary) == (
+        "Job 4 would delete 1,234 blocks to revert job 3.\n"
+        "\n"
+        "Other jobs own 12 of these blocks.\n"
+        "\n"
+        "56 more blocks would stay, because other jobs block the same accounts.\n"
+        "\n"
+        "To delete these blocks: bluesky-blocker start 4 --expect 1234"
+    )
+
+
+def test_revert_counts_of_one_use_the_singular() -> None:
+    summary = RevertSummary(
+        job_id=4, records_to_delete=1, records_of_other_jobs=0, records_to_hand_over=0
+    )
+
+    assert describe_revert(3, summary) == (
+        "Job 4 would delete 1 block to revert job 3.\n"
+        "\n"
+        "To delete these blocks: bluesky-blocker start 4 --expect 1"
+    )
+
+
+def test_revert_counts_of_one_with_other_jobs_use_the_singular() -> None:
+    summary = RevertSummary(
+        job_id=4, records_to_delete=1, records_of_other_jobs=1, records_to_hand_over=1
+    )
+
+    assert describe_revert(3, summary) == (
+        "Job 4 would delete 1 block to revert job 3.\n"
+        "\n"
+        "Other jobs own 1 of these blocks.\n"
+        "\n"
+        "1 more block would stay, because other jobs block the same accounts.\n"
+        "\n"
+        "To delete these blocks: bluesky-blocker start 4 --expect 1"
+    )
+
+
+def test_cancelled_revert_can_be_resumed(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    assert _command(tmp_path, bluesky, clock, "revert", "1") == 0
+    assert _command(tmp_path, bluesky, clock, "start", "2", "--expect", "2") == 0
+    assert _command(tmp_path, bluesky, clock, "cancel", "2") == 0
+    capsys.readouterr()
+
+    assert _command(tmp_path, bluesky, clock, "resume", "2") == 0
+
+    assert capsys.readouterr().out == "Job 2 is queued again.\n"
+    _run_worker(tmp_path, bluesky, clock)
+    assert _job_status(tmp_path, 2) == "completed"
+    assert bluesky.blocks == {}
+
+
+def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
+    environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\n{BOB}\n")
+
+    def command_requests(*arguments: str) -> list[str]:
+        first_index = len(bluesky.requests)
+        assert run(list(arguments), environment, bluesky.make_client(), clock) == 0
+        return [request.method for request in bluesky.requests[first_index:]]
+
+    methods = [
+        *command_requests("preview", "--dids", str(list_path)),
+        *command_requests("items", "1"),
+        *command_requests("deselect", "1", ALICE),
+        *command_requests("select", "1", ALICE),
+        *command_requests("start", "1", "--expect", "2"),
+        *command_requests("cancel", "1"),
+        *command_requests("resume", "1"),
+    ]
+    _run_worker(tmp_path, bluesky, clock)
+    methods += command_requests("revert", "1")
+    methods += command_requests("start", "2", "--expect", "2")
+    _run_worker(tmp_path, bluesky, clock)
+
+    assert LIST_RECORDS in methods
+    assert not [method for method in methods if method.startswith(SESSION_METHODS)]
+    assert APPLY_WRITES not in methods

@@ -170,6 +170,17 @@ def summarize_job(
     )
 
 
+def read_action(connection: sqlite3.Connection, job_id: int) -> JobAction:
+    """Return whether a job blocks or reverts.
+
+    Raises UnknownJobError if there is no such job.
+    """
+    row = connection.execute("SELECT action FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise UnknownJobError(f"there is no job {job_id}")
+    return JobAction(row[0])
+
+
 def list_items(
     connection: sqlite3.Connection, job_id: int, exclusion: Exclusion | None = None
 ) -> list[JobItem]:
@@ -196,6 +207,30 @@ def list_items(
         )
         for did, handle, status, reason, choice in rows
     ]
+
+
+def find_did(connection: sqlite3.Connection, job_id: int, handle: str) -> str:
+    """Return the DID of the job's account with this saved handle, ignoring case.
+
+    Raises UnknownJobError if there is no such job, UnknownAccountError if the job has no
+    account with this handle or its handle did not resolve, and JobError if two accounts of
+    the job have this handle.
+    """
+    matches = [
+        item
+        for item in list_items(connection, job_id)
+        if item.handle is not None and item.handle.lower() == handle.lower()
+    ]
+    if not matches:
+        raise UnknownAccountError(f"job {job_id} has no account with the handle {handle}")
+    if len(matches) > 1:
+        raise JobError(
+            f"job {job_id} has two accounts with the handle {handle}. Use the DID instead"
+        )
+    (match,) = matches
+    if match.did is None:
+        raise UnknownAccountError(f"{handle} did not resolve to an account")
+    return match.did
 
 
 def set_choice(connection: sqlite3.Connection, job_id: int, did: str, choice: Choice) -> None:
@@ -504,8 +539,8 @@ def require_started(connection: sqlite3.Connection, job_id: int, *allowed: JobSt
 
 
 def require_action(connection: sqlite3.Connection, job_id: int, required: JobAction) -> None:
-    """Raise JobError if an existing job has another action."""
-    (action,) = connection.execute("SELECT action FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    """Raise JobError if a job has another action, or UnknownJobError if there is no such job."""
+    action = read_action(connection, job_id)
     if action != required:
         raise JobError(f"job {job_id} is a {action} job, not a {required} job")
 

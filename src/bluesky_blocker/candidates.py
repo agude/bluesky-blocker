@@ -104,7 +104,7 @@ def parse_account_list(text: str) -> tuple[str, ...]:
         entry = line.strip()
         if not entry:
             continue
-        account = _normalize_account(entry)
+        account = normalize_account(entry)
         if account is None:
             raise CandidatesError(f"line {line_number}: {entry!r} is not a valid DID or handle")
         if account in line_numbers:
@@ -117,7 +117,7 @@ def parse_account_list(text: str) -> tuple[str, ...]:
     return tuple(line_numbers)
 
 
-def _normalize_account(entry: str) -> str | None:
+def normalize_account(entry: str) -> str | None:
     """Return a DID unchanged, a handle in lower case without its @, or None if neither."""
     if DID_PATTERN.fullmatch(entry):
         return entry

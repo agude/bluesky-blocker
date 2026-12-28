@@ -12,6 +12,7 @@ from bluesky_blocker.candidates import (
     Post,
     Source,
     SourceKind,
+    normalize_account,
     parse_account_list,
     parse_candidates,
 )
@@ -234,3 +235,9 @@ def test_invalid_account_is_reported_with_its_line(account: str) -> None:
 def test_duplicate_account_in_a_plain_list_is_rejected(first: str, second: str) -> None:
     with pytest.raises(CandidatesError, match=r"^line 4: .* line 1"):
         parse_account_list(f"{first}\nbob.example\n\n{second}\n")
+
+
+def test_normalize_account_keeps_a_did_and_lowers_a_handle() -> None:
+    assert normalize_account("did:plc:alice") == "did:plc:alice"
+    assert normalize_account("@Alice.Example") == "alice.example"
+    assert normalize_account("not a handle") is None

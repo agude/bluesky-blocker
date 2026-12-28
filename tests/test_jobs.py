@@ -26,16 +26,19 @@ from bluesky_blocker.jobs import (
     apply_new_exclusions,
     cancel_job,
     classify_items,
+    find_did,
     finish_cancellation,
     list_items,
     preview_accounts,
     preview_candidates,
+    read_action,
     resume_job,
     set_choice,
     start_job,
     summarize_job,
 )
-from bluesky_blocker.ledger import bind_owner, open_ledger, transaction
+from bluesky_blocker.ledger import JobAction, bind_owner, open_ledger, transaction
+from bluesky_blocker.reverts import preview_revert
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "candidates-v1.json"
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
@@ -202,6 +205,67 @@ def test_choice_is_refused_after_start(
         set_choice(ledger, job_id, ALICE, Choice.DESELECTED)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
+
+
+def preview_named(connection: sqlite3.Connection, *accounts: NamedAccount) -> int:
+    """Preview accounts that have handles, and return the job ID."""
+    return preview_accounts(connection, accounts, make_lists(), NOW).job_id
+
+
+def test_find_did_matches_a_handle_in_another_case(ledger: sqlite3.Connection) -> None:
+    job_id = preview_named(ledger, NamedAccount(did=ALICE, handle="alice.example"))
+
+    assert find_did(ledger, job_id, "Alice.Example") == ALICE
+
+
+def test_find_did_reports_a_handle_that_the_job_does_not_have(ledger: sqlite3.Connection) -> None:
+    job_id = preview_named(ledger, NamedAccount(did=ALICE, handle="alice.example"))
+
+    with pytest.raises(UnknownAccountError, match=r"nobody\.example"):
+        find_did(ledger, job_id, "nobody.example")
+
+
+def test_find_did_reports_a_handle_that_did_not_resolve(ledger: sqlite3.Connection) -> None:
+    job_id = preview_named(ledger, NamedAccount(handle="nobody.example"))
+
+    with pytest.raises(UnknownAccountError) as error_info:
+        find_did(ledger, job_id, "nobody.example")
+    assert str(error_info.value) == "nobody.example did not resolve to an account"
+
+
+def test_find_did_refuses_two_accounts_with_one_handle(ledger: sqlite3.Connection) -> None:
+    job_id = preview_named(
+        ledger,
+        NamedAccount(did=ALICE, handle="shared.example"),
+        NamedAccount(did=BOB, handle="shared.example"),
+    )
+
+    with pytest.raises(JobError) as error_info:
+        find_did(ledger, job_id, "shared.example")
+    assert not isinstance(error_info.value, UnknownAccountError)
+    assert str(error_info.value) == (
+        f"job {job_id} has two accounts with the handle shared.example. Use the DID instead"
+    )
+
+
+def test_find_did_reports_an_unknown_job(ledger: sqlite3.Connection) -> None:
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        find_did(ledger, UNKNOWN_JOB, "alice.example")
+
+
+def test_read_action_tells_a_block_job_from_a_revert(ledger: sqlite3.Connection) -> None:
+    block_job = preview_dids(ledger, ALICE)
+    start_job(ledger, block_job, make_lists(), NOW, expected_count=1)
+    cancel_job(ledger, block_job, NOW)
+    revert_job = preview_revert(ledger, block_job, make_lists(), NOW, listing_began_at=NOW).job_id
+
+    assert read_action(ledger, block_job) == JobAction.BLOCK
+    assert read_action(ledger, revert_job) == JobAction.REVERT
+
+
+def test_read_action_reports_an_unknown_job(ledger: sqlite3.Connection) -> None:
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        read_action(ledger, UNKNOWN_JOB)
 
 
 def test_choice_reports_an_unknown_job_or_account(ledger: sqlite3.Connection) -> None:
