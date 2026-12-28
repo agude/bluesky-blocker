@@ -1,0 +1,530 @@
+"""Run the jobs in the ledger, one request at a time, until the process is told to stop.
+
+The worker runs for days without attention, so what it does about a problem depends on who can
+solve it:
+
+- An outage, a refused sign-in, or a wrong clock can end by itself. The worker shows the
+  problem in `ledger_meta.worker_error`, waits, and tries again without a limit.
+- With another worker, another account's ledger, or no password, it refuses to start.
+- Any other error is a mistake in the program or a ledger that cannot be used. It ends the
+  process with a traceback. The next start finds an unsettled batch in the ledger.
+
+Log lines and `worker_error` never contain a DID or a token.
+"""
+
+import fcntl
+import logging
+import os
+import signal
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from bluesky_blocker.account_lists import reconcile_started_jobs
+from bluesky_blocker.batches import (
+    Batch,
+    JobCompleted,
+    NothingToDo,
+    SizeLimits,
+    Wait,
+    build_next_batch,
+)
+from bluesky_blocker.clock import Clock, SystemClock, from_microseconds, to_microseconds
+from bluesky_blocker.config import APP_PASSWORD_VARIABLE, Settings, SettingsError
+from bluesky_blocker.did import DID_PATTERN
+from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
+from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
+from bluesky_blocker.limits import Caps
+from bluesky_blocker.repository import Record, Repository
+from bluesky_blocker.retry import choose_retry_delay
+from bluesky_blocker.session import Session, WrongAccountError
+from bluesky_blocker.settlement import (
+    ResendNeeded,
+    Settled,
+    Settlement,
+    StaleBatchError,
+    build_resend,
+    find_existing_records,
+    load_unsettled_batch,
+    send_batch,
+    settle_batch,
+    settle_from_records,
+)
+from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
+
+_LOGGER = logging.getLogger(__name__)
+
+# The files in the data directory.
+LEDGER_FILE = "state.db"
+LOCK_FILE = "worker.lock"
+HEARTBEAT_FILE = "heartbeat"
+
+_LONGEST_SLEEP = timedelta(seconds=5)
+_LONGEST_LISTING_AGE = timedelta(hours=6)
+# A wait until this time ends only when a command changes the ledger, or when the worker stops.
+_NEVER = datetime.max.replace(tzinfo=UTC)
+
+# The server checks the token before anything that leads to one of these.
+_TOKEN_ACCEPTED = frozenset(
+    {BatchOutcome.APPLIED, BatchOutcome.RATE_LIMITED, BatchOutcome.REJECTED}
+)
+
+
+class WorkerRunningError(Exception):
+    """Another worker already uses this data directory."""
+
+
+class _StopRequested(Exception):
+    """The worker must end. No request is under way."""
+
+
+def run_worker(settings: Settings) -> None:
+    """Run jobs until the process receives SIGTERM.
+
+    Raises SettingsError if there is no app password, WorkerRunningError if another worker
+    runs, or LedgerError if the ledger belongs to another account.
+    """
+    clock = SystemClock()
+    worker = Worker(settings, XrpcClient(clock), clock)
+    previous_handler = signal.signal(signal.SIGTERM, lambda *_: worker.request_stop())
+    try:
+        worker.run()
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+
+
+@contextmanager
+def hold_worker_lock(directory: Path) -> Iterator[None]:
+    """Keep every other worker out of a data directory.
+
+    The operating system releases the lock when the process ends, even if it is killed. The
+    file stays, because deleting it would let two workers lock two different files.
+
+    Raises WorkerRunningError if another worker has the lock.
+    """
+    with (directory / LOCK_FILE).open("a") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise WorkerRunningError(f"another worker is already using {directory}") from error
+        yield
+
+
+class Worker:
+    """The one process that signs in and writes blocks for a ledger."""
+
+    def __init__(self, settings: Settings, client: XrpcClient, clock: Clock) -> None:
+        """Raise SettingsError if the settings have no app password."""
+        if settings.app_password is None:
+            raise SettingsError(f"{APP_PASSWORD_VARIABLE} is not set")
+        self._settings = settings
+        self._app_password = settings.app_password
+        self._client = client
+        self._clock = clock
+        self._lifecycle = _Lifecycle(settings.data_directory / HEARTBEAT_FILE, clock)
+
+    def request_stop(self) -> None:
+        """Make `run` return after the current request. A signal handler can call this."""
+        self._lifecycle.request_stop()
+
+    def run(self) -> None:
+        """Run jobs, and wait for more, until `request_stop` is called.
+
+        Raises the same errors as `run_worker`, except SettingsError.
+        """
+        directory = self._settings.data_directory
+        with (
+            hold_worker_lock(directory),
+            closing(open_ledger(directory / LEDGER_FILE, self._clock.now())) as connection,
+        ):
+            _LOGGER.info("The worker has started")
+            try:
+                loop = self._prepare(connection)
+                while True:
+                    loop.run_round()
+            except _StopRequested:
+                _LOGGER.info("The worker has stopped")
+
+    def _prepare(self, connection: sqlite3.Connection) -> "_JobLoop":
+        """Find the ledger's account, however long that takes."""
+        waits = _Waits(connection, self._clock, self._lifecycle)
+        waits.wait_for_clock()
+        did, pds = self._find_account(connection, waits)
+        return _JobLoop(
+            connection=connection,
+            repository=_WatchedRepository(self._client, pds, did, self._lifecycle),
+            session=Session(
+                self._client, self._clock, pds=pds, did=did, app_password=self._app_password
+            ),
+            caps=Caps(hourly=self._settings.hourly_cap, daily=self._settings.daily_cap),
+            clock=self._clock,
+            lifecycle=self._lifecycle,
+            waits=waits,
+        )
+
+    def _find_account(self, connection: sqlite3.Connection, waits: "_Waits") -> tuple[str, str]:
+        """Return the DID and the PDS of the ledger's account.
+
+        Raises LedgerError if the handle belongs to another account.
+        """
+        handle = self._settings.handle
+        failure_count = 0
+        while True:
+            self._lifecycle.check_in()
+            try:
+                did = resolve_handle(self._client, handle)
+                if did is None:
+                    raise IdentityError(f"no account has the handle {handle}")
+                bind_owner(connection, did)
+                self._lifecycle.check_in()
+                return did, find_pds(self._client, did)
+            except (XrpcError, IdentityError) as error:
+                failure_count += 1
+                waits.wait_to_retry(error, failure_count)
+
+
+class _Lifecycle:
+    """Shows that the worker is alive, and ends it when it is told to stop.
+
+    `check_in` runs before each request and during each wait. A worker that hangs therefore
+    stops updating the heartbeat.
+    """
+
+    def __init__(self, heartbeat: Path, clock: Clock) -> None:
+        self._heartbeat = heartbeat
+        self._clock = clock
+        self._is_stopping = False
+
+    def request_stop(self) -> None:
+        self._is_stopping = True
+
+    def check_in(self) -> None:
+        """Set the time of the heartbeat file to now. Raise _StopRequested if it is time to end."""
+        self._heartbeat.touch()
+        nanoseconds = to_microseconds(self._clock.now()) * 1000
+        os.utime(self._heartbeat, ns=(nanoseconds, nanoseconds))
+        if self._is_stopping:
+            raise _StopRequested
+
+
+class _Waits:
+    """Every wait of the worker, with the problem that causes it.
+
+    `ledger_meta.worker_error` always describes the latest wait. A wait for any other reason,
+    such as a rate limit or a new job, removes the problem of the wait before it.
+    """
+
+    def __init__(self, connection: sqlite3.Connection, clock: Clock, lifecycle: _Lifecycle) -> None:
+        self._connection = connection
+        self._clock = clock
+        self._lifecycle = lifecycle
+
+    def wait(
+        self,
+        until: datetime,
+        *,
+        problem: str | None = None,
+        is_over: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """Sleep until a time, or until `is_over` returns True."""
+        self._show_problem(problem)
+        time_left = until - self._clock.now()
+        while time_left > timedelta(0) and not is_over():
+            self._lifecycle.check_in()
+            sleep = min(time_left, _LONGEST_SLEEP)
+            self._clock.sleep(sleep.total_seconds())
+            # If the clock is set back during the wait, count only the sleeps. Otherwise, the
+            # wait would grow by the same amount, which can be years.
+            time_left = min(time_left - sleep, until - self._clock.now())
+        self._lifecycle.check_in()
+
+    def wait_to_retry(self, error: Exception, failure_count: int) -> None:
+        """Wait after a failure, before the next attempt.
+
+        New jobs do not end the wait, because they would fail in the same way, and each attempt
+        can use one of the few sign-ins that Bluesky allows.
+        """
+        retry_at = self._clock.now() + choose_retry_delay(failure_count)
+        if isinstance(error, RateLimitedError) and error.limit is not None:
+            retry_at = max(retry_at, error.limit.reset_at)
+        problem = DID_PATTERN.sub("[DID]", f"{error}. Trying again at {_format_time(retry_at)}")
+        _LOGGER.warning("%s", problem)
+        self.wait(retry_at, problem=problem)
+
+    def wait_for_clock(self) -> None:
+        """Wait while the system clock is earlier than a time in the ledger.
+
+        The computer may have no clock that runs while it is off. If the clock was once far
+        ahead, this wait is as long.
+        """
+        while (now := self._clock.now()) < (newest_time := self._read_newest_time()):
+            problem = (
+                f"The system clock shows {_format_time(now)}, which is before the newest time "
+                f"in the ledger. Waiting until {_format_time(newest_time)}"
+            )
+            _LOGGER.warning("%s", problem)
+            self.wait(newest_time, problem=problem)
+
+    def _show_problem(self, problem: str | None) -> None:
+        if problem is None:
+            self._connection.execute(
+                """
+                UPDATE ledger_meta SET worker_error = NULL, worker_error_at = NULL
+                WHERE worker_error IS NOT NULL
+                """
+            )
+            return
+        # The time never goes back, because a later one shows that the clock is behind.
+        self._connection.execute(
+            """
+            UPDATE ledger_meta
+            SET worker_error = ?, worker_error_at = max(ifnull(worker_error_at, 0), ?)
+            """,
+            (problem, to_microseconds(self._clock.now())),
+        )
+
+    def _read_newest_time(self) -> datetime:
+        (newest_time,) = self._connection.execute(
+            """
+            SELECT max(time) FROM (
+                SELECT max(sent_at) AS time FROM batches
+                UNION ALL SELECT created_at FROM ledger_meta
+                UNION ALL SELECT listed_at FROM ledger_meta
+                UNION ALL SELECT worker_error_at FROM ledger_meta
+                UNION ALL SELECT created_at FROM jobs
+                UNION ALL SELECT started_at FROM jobs
+                UNION ALL SELECT finished_at FROM jobs
+            )
+            """
+        ).fetchone()
+        return from_microseconds(newest_time)
+
+
+class _WatchedRepository(Repository):
+    """A repository that checks in before it reads each record.
+
+    Reading all records of a large batch takes at least 40 seconds.
+    """
+
+    def __init__(self, client: XrpcClient, pds: str, did: str, lifecycle: _Lifecycle) -> None:
+        super().__init__(client, pds, did)
+        self._lifecycle = lifecycle
+
+    def get_record(self, collection: str, key: str) -> Record | None:
+        self._lifecycle.check_in()
+        return super().get_record(collection, key)
+
+
+@dataclass(kw_only=True)
+class _JobLoop:
+    """Runs the jobs in rounds. Each round does the first thing that is due, or waits for it.
+
+    After any result, a new round decides again from the ledger. The only state in memory is
+    what the ledger does not need after a restart.
+    """
+
+    connection: sqlite3.Connection
+    repository: Repository
+    session: Session
+    caps: Caps
+    clock: Clock
+    lifecycle: _Lifecycle
+    waits: _Waits
+
+    size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
+    sign_in_failures: int = field(default=0, init=False)
+    read_failures: int = field(default=0, init=False)
+    # An unsettled batch that can be sent again without a look at its records.
+    batch_to_resend: Batch | None = field(default=None, init=False)
+    # Why the last write has to be sent again, unless it is only because of the rate limit.
+    write_problem: str | None = field(default=None, init=False)
+
+    def run_round(self) -> None:
+        """Settle the last batch, list the blocks and follows, or send the next batch."""
+        self.lifecycle.check_in()
+        self.waits.wait_for_clock()
+        # Read this first, so that a wait also notices a change from earlier in the round.
+        ledger_version = self._read_ledger_version()
+
+        batch = load_unsettled_batch(self.connection)
+        if batch is not None:
+            if batch == self.batch_to_resend:
+                self._resend(batch)
+            else:
+                self._recover(batch)
+            return
+
+        active_jobs = self._read_active_jobs()
+        if not active_jobs:
+            self._wait_for_job(ledger_version)
+        elif any(active_jobs) and self._is_listing_due():
+            self._list_accounts()
+        else:
+            self._send_next_batch(ledger_version)
+
+    def _read_ledger_version(self) -> int:
+        """Return a number that changes when another process changes the ledger."""
+        (version,) = self.connection.execute("PRAGMA data_version").fetchone()
+        assert isinstance(version, int)
+        return version
+
+    def _read_active_jobs(self) -> list[bool]:
+        """Return, for each job that can continue, whether it has items left to send."""
+        rows = self.connection.execute(
+            """
+            SELECT EXISTS (SELECT 1 FROM items WHERE job_id = jobs.id AND status = 'pending')
+            FROM jobs WHERE status IN ('queued', 'running')
+            """
+        )
+        return [bool(has_pending_items) for (has_pending_items,) in rows]
+
+    def _wait_for_job(self, ledger_version: int) -> None:
+        _LOGGER.info("Waiting for a job")
+        self._wait_for_change(_NEVER, ledger_version)
+
+    def _wait_for_change(self, until: datetime, ledger_version: int) -> None:
+        """Wait until a time, or until a command changes the ledger, because a job may be new."""
+        self.waits.wait(until, is_over=lambda: self._read_ledger_version() != ledger_version)
+
+    # Listings
+
+    def _is_listing_due(self) -> bool:
+        (listed_at,) = self.connection.execute("SELECT listed_at FROM ledger_meta").fetchone()
+        if listed_at is None:
+            return True
+        return self.clock.now() - from_microseconds(listed_at) > _LONGEST_LISTING_AGE
+
+    def _list_accounts(self) -> None:
+        """Leave out accounts that the user has followed or blocked since the last listing."""
+        page_count = 0
+
+        def wait_to_retry(error: XrpcError, _: int) -> None:
+            self._wait_after_failed_read(error)
+
+        def count_page(_: int) -> None:
+            nonlocal page_count
+            page_count += 1
+            self.read_failures = 0
+            self.lifecycle.check_in()
+
+        try:
+            reconcile_started_jobs(
+                self.connection, self.repository, self.clock.now(), wait_to_retry, count_page
+            )
+        except XrpcError as error:
+            self._wait_after_failed_read(error)
+            return
+        self.read_failures = 0
+        _LOGGER.info("Listed the follows and blocks, in %d pages", page_count)
+
+    # Batches
+
+    def _send_next_batch(self, ledger_version: int) -> None:
+        token = self._get_access_token()
+        if token is None:
+            return
+        self.lifecycle.check_in()
+
+        match build_next_batch(self.connection, self.caps, self.size_limits, self.clock):
+            case Batch() as batch:
+                self._send(batch, token)
+            case Wait(until=until):
+                _LOGGER.info("Waiting for the rate limit until %s", _format_time(until))
+                self._wait_for_change(until, ledger_version)
+            case JobCompleted(job_id=job_id):
+                _LOGGER.info("Job %d: completed", job_id)
+            case NothingToDo():
+                # The last job was cancelled just now.
+                self._wait_for_job(ledger_version)
+
+    def _resend(self, batch: Batch) -> None:
+        token = self._get_access_token()
+        if token is None:
+            return
+        self.lifecycle.check_in()
+        match build_resend(self.connection, batch, self.caps, self.clock):
+            case Batch() as resend:
+                self._send(resend, token)
+            case Wait(until=until):
+                self._wait_to_resend(batch, until)
+
+    def _send(self, batch: Batch, token: str) -> None:
+        """Send a batch that was built just now, and record its result."""
+        reply = send_batch(self.repository, self.session, batch, token)
+        settlement = settle_batch(self.connection, batch, reply, self.caps, self.clock)
+        description = f"Job {batch.job_id}: batch of {len(batch.writes)} {reply.outcome}"
+        if reply.problem is not None:
+            description += f" ({reply.problem})"
+        _LOGGER.info("%s", description)
+        if reply.outcome in _TOKEN_ACCEPTED:
+            self.sign_in_failures = 0
+            self.write_problem = None
+        else:
+            self.write_problem = description
+        self._follow_up(batch, settlement)
+
+    def _recover(self, batch: Batch) -> None:
+        """Settle a batch from its records on the server, because its result is unknown."""
+        try:
+            existing_keys = find_existing_records(self.repository, batch)
+        except XrpcError as error:
+            self._wait_after_failed_read(error)
+            return
+        self.read_failures = 0
+        try:
+            settlement = settle_from_records(
+                self.connection, batch, existing_keys, self.caps, self.clock
+            )
+        except StaleBatchError as error:
+            _LOGGER.warning("Job %d: %s", batch.job_id, error)
+            return
+        _LOGGER.info(
+            "Job %d: found %d records of a batch of %d",
+            batch.job_id,
+            len(existing_keys),
+            len(batch.writes),
+        )
+        self._follow_up(batch, settlement)
+
+    def _follow_up(self, batch: Batch, settlement: Settlement) -> None:
+        """Do what the result of a batch asks for. The next round reads records if necessary."""
+        match settlement:
+            case Settled(outcome=outcome):
+                self.size_limits.record(batch, outcome)
+            case ResendNeeded(wait_until=until):
+                self._wait_to_resend(batch, until)
+
+    def _wait_to_resend(self, batch: Batch, until: datetime) -> None:
+        """Wait even if a job is new, because no other batch can be sent before this one."""
+        self.batch_to_resend = batch
+        _LOGGER.info(
+            "Job %d: waiting to send a batch of %d again until %s",
+            batch.job_id,
+            len(batch.writes),
+            _format_time(until),
+        )
+        self.waits.wait(until, problem=self.write_problem)
+
+    # Failures
+
+    def _get_access_token(self) -> str | None:
+        """Return a token for one write, or None after a wait if there is none now."""
+        try:
+            return self.session.get_access_token()
+        except (XrpcError, WrongAccountError) as error:
+            # Only a write that gets past the token check ends this count, because a server that
+            # refuses its own tokens would otherwise cause one sign-in after another.
+            self.sign_in_failures += 1
+            self.waits.wait_to_retry(error, self.sign_in_failures)
+            return None
+
+    def _wait_after_failed_read(self, error: XrpcError) -> None:
+        self.read_failures += 1
+        self.waits.wait_to_retry(error, self.read_failures)
+
+
+def _format_time(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds")
