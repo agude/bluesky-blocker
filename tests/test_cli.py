@@ -19,7 +19,13 @@ from fake_pds import BLOCK, FakeBluesky, ReceivedRequest
 from bluesky_blocker import __version__, cli
 from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
 from bluesky_blocker.candidates import parse_candidates
-from bluesky_blocker.cli import describe_revert, main, run
+from bluesky_blocker.cli import (
+    describe_rebuilt_job,
+    describe_revert,
+    describe_shared_times,
+    main,
+    run,
+)
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import (
     APP_PASSWORD_VARIABLE,
@@ -35,6 +41,7 @@ from bluesky_blocker.health import LONGEST_SILENCE
 from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize_job
 from bluesky_blocker.ledger import open_ledger
 from bluesky_blocker.limits import Caps
+from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
 from bluesky_blocker.worker import HEARTBEAT_FILE, LEDGER_FILE, Worker, hold_worker_lock
 
@@ -701,6 +708,55 @@ def test_revert_counts_of_one_use_the_singular() -> None:
     )
 
 
+def test_shared_times_are_described_with_their_jobs() -> None:
+    shared_times = [
+        SharedTime(
+            created_at="2026-01-03T03:04:05.000Z", block_count=1_234, lost_count=1_234, job_id=None
+        ),
+        SharedTime(
+            created_at="2026-01-02T03:04:05.000Z", block_count=9_000, lost_count=2_000, job_id=2
+        ),
+        SharedTime(created_at="2026-01-01T03:04:05.000Z", block_count=12, lost_count=0, job_id=1),
+    ]
+
+    assert describe_shared_times(shared_times) == (
+        "These creation times are shared by several blocks:\n"
+        "\n"
+        "  2026-01-03T03:04:05.000Z: 1,234 blocks, lost\n"
+        "  2026-01-02T03:04:05.000Z: 9,000 blocks, job 2, which has lost 2,000 of them\n"
+        "  2026-01-01T03:04:05.000Z: 12 blocks, job 1\n"
+        "\n"
+        "To get the lost blocks of one time back: bluesky-blocker rebuild --created-at TIME"
+    )
+
+
+def test_no_shared_time_says_so() -> None:
+    assert describe_shared_times([]) == "No creation time is shared by several blocks."
+
+
+def test_rebuilt_job_is_described_with_its_losses_and_its_undo() -> None:
+    rebuilt = RebuiltJob(job_id=3, block_count=1_234, is_new=True)
+
+    assert describe_rebuilt_job(rebuilt, "2026-01-02T03:04:05.000Z") == (
+        "Job 3 now has the 1,234 lost blocks that were created at 2026-01-02T03:04:05.000Z.\n"
+        "\n"
+        "The posts and the reasons for these blocks are lost. If a block was handed over "
+        "to another job, it is in the job that created it.\n"
+        "\n"
+        "To undo this job, save a preview: bluesky-blocker revert 3"
+    )
+
+
+def test_known_job_that_gets_one_block_back_keeps_its_posts() -> None:
+    rebuilt = RebuiltJob(job_id=3, block_count=1, is_new=False)
+
+    assert describe_rebuilt_job(rebuilt, "2026-01-02T03:04:05.000Z") == (
+        "Job 3 now has the 1 lost block that was created at 2026-01-02T03:04:05.000Z.\n"
+        "\n"
+        "To undo this job, save a preview: bluesky-blocker revert 3"
+    )
+
+
 def test_revert_counts_of_one_with_other_jobs_use_the_singular() -> None:
     summary = RevertSummary(
         job_id=4, records_to_delete=1, records_of_other_jobs=1, records_to_hand_over=1
@@ -811,9 +867,9 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
     environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
     list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\n{BOB}\n")
 
-    def command_requests(*arguments: str) -> list[str]:
+    def command_requests(*arguments: str, exit_status: int = 0) -> list[str]:
         first_index = len(bluesky.requests)
-        assert run(list(arguments), environment, bluesky.make_client(), clock) == 0
+        assert run(list(arguments), environment, bluesky.make_client(), clock) == exit_status
         return [request.method for request in bluesky.requests[first_index:]]
 
     preview_methods = command_requests("preview", "--dids", str(list_path))
@@ -829,6 +885,10 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
         *command_requests("resume", "1"),
     ]
     _run_worker(tmp_path, bluesky, clock)
+    methods += command_requests("rebuild")
+    methods += command_requests(
+        "rebuild", "--created-at", "2000-01-01T00:00:00.000Z", exit_status=1
+    )
     methods += command_requests("revert", "1")
     methods += command_requests("start", "2", "--expect", "2")
     _run_worker(tmp_path, bluesky, clock)

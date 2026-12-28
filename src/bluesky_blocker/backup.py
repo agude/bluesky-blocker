@@ -34,11 +34,14 @@ def save_snapshot(connection: sqlite3.Connection, directory: Path) -> None:
     for leftover_path in backup_directory.glob(f"{_TEMPORARY_FILE}*"):
         leftover_path.unlink()
 
-    target = sqlite3.connect(temporary_path)
+    target = sqlite3.connect(temporary_path, isolation_level=None)
     try:
         connection.backup(target)
         # A copy in WAL mode would need the two extra files to be read.
         target.execute("PRAGMA journal_mode = DELETE")
+        # A restored ledger does not know the blocks made after the copy. The worker must list
+        # them before its next batch, or it would block the same accounts again.
+        target.execute("UPDATE ledger_meta SET listed_at = NULL")
     finally:
         target.close()
 

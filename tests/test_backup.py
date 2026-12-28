@@ -47,6 +47,18 @@ def test_snapshot_opens_as_a_ledger(connection: sqlite3.Connection, tmp_path: Pa
         assert list(copy.iterdump()) == list(connection.iterdump())
 
 
+def test_snapshot_does_not_know_a_recent_listing(
+    connection: sqlite3.Connection, tmp_path: Path
+) -> None:
+    connection.execute("UPDATE ledger_meta SET listed_at = 7")
+
+    save_snapshot(connection, tmp_path)
+
+    with closing(open_ledger(tmp_path / SNAPSHOT_DIRECTORY / SNAPSHOT_FILE, NOW)) as copy:
+        assert copy.execute("SELECT listed_at FROM ledger_meta").fetchone() == (None,)
+    assert connection.execute("SELECT listed_at FROM ledger_meta").fetchone() == (7,)
+
+
 def test_snapshot_is_a_single_file(connection: sqlite3.Connection, tmp_path: Path) -> None:
     save_snapshot(connection, tmp_path)
 

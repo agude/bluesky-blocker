@@ -95,6 +95,16 @@ def test_rate_limit_ends_the_listing_at_once(
     assert messages == []
 
 
+def test_blocks_are_listed_with_their_values(access: AccountAccess, bluesky: FakeBluesky) -> None:
+    block_key = bluesky.block("did:plc:bob")
+    bluesky.follow("did:plc:carol")
+
+    records = access.list_blocks()
+
+    assert [record.key for record in records] == [block_key]
+    assert {record.key: record.value for record in records} == bluesky.read_records(BLOCK)
+
+
 def test_listing_time_is_from_before_the_first_page(
     access: AccountAccess, bluesky: FakeBluesky, clock: FakeClock
 ) -> None:

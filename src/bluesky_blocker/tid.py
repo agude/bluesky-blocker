@@ -8,7 +8,7 @@ order, so keys sort as text in the order of their times.
 import re
 from datetime import datetime
 
-from bluesky_blocker.clock import to_microseconds
+from bluesky_blocker.clock import from_microseconds, to_microseconds
 
 _ALPHABET = "234567abcdefghijklmnopqrstuvwxyz"
 _KEY_LENGTH = 13
@@ -33,6 +33,14 @@ def next_record_key(now: datetime, last_key: str | None) -> str:
     if last_key is not None:
         timestamp = max(timestamp, _decode_timestamp(last_key) + 1)
     return _encode_timestamp(timestamp)
+
+
+def read_key_time(key: str) -> datetime:
+    """Return the time in a TID, in UTC.
+
+    Raises ValueError if the key is not a TID.
+    """
+    return from_microseconds(_decode_timestamp(key))
 
 
 def _decode_timestamp(key: str) -> int:

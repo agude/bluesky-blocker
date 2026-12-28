@@ -16,7 +16,12 @@ from bluesky_blocker.config import Settings
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.jobs import AccountLists, NamedAccount
 from bluesky_blocker.ledger import bind_owner
-from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Repository
+from bluesky_blocker.repository import (
+    BLOCK_COLLECTION,
+    MAXIMUM_PAGE_FAILURES,
+    Record,
+    Repository,
+)
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
 
@@ -76,6 +81,22 @@ class AccountAccess:
         Raises IdentityError if the handle has no account, LedgerError if the ledger belongs to
         another account, RateLimitedError at once, and XrpcError if a listing keeps failing.
         """
+        repository, began_at = self._find_repository()
+        lists = reconcile_ledger(
+            self._connection, repository, self._wait_to_retry, self._show_progress
+        )
+        return CurrentLists(lists=lists, began_at=began_at)
+
+    def list_blocks(self) -> list[Record]:
+        """List every block record of the ledger's account, with the same errors as `list_current`.
+
+        Unlike `list_current`, this changes no job, so it works when the ledger has lost its jobs.
+        """
+        repository, _began_at = self._find_repository()
+        return repository.list_records(BLOCK_COLLECTION, self._wait_to_retry, self._show_progress)
+
+    def _find_repository(self) -> tuple[Repository, datetime]:
+        """Return the repository of the ledger's account, and the time before its first request."""
         handle = self._settings.handle
         did = self._retry_lookup(lambda: resolve_handle(self._client, handle))
         if did is None:
@@ -86,11 +107,7 @@ class AccountAccess:
         # Read the time before the first request. A record written during the listing may be
         # missed, so the time must not be later than the listing.
         began_at = self._clock.now()
-        repository = Repository(self._client, pds, did)
-        lists = reconcile_ledger(
-            self._connection, repository, self._wait_to_retry, self._show_progress
-        )
-        return CurrentLists(lists=lists, began_at=began_at)
+        return Repository(self._client, pds, did), began_at
 
     def _resolve_entry(self, entry: str) -> NamedAccount:
         if ":" in entry:

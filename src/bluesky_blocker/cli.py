@@ -44,6 +44,7 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError, open_ledger
 from bluesky_blocker.limits import Caps
+from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
 from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
 from bluesky_blocker.status import count_words, describe_job, describe_report, read_report
 from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
@@ -90,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_cancel_command(commands)
     _add_resume_command(commands)
     _add_revert_command(commands)
+    _add_rebuild_command(commands)
     commands.add_parser("worker", help="carry out the queued jobs, until the process is stopped")
     commands.add_parser(
         "healthcheck",
@@ -262,6 +264,46 @@ def describe_revert(target_job_id: int, summary: RevertSummary) -> str:
         f"To delete these blocks: bluesky-blocker start {summary.job_id} "
         f"--expect {summary.records_to_delete}"
     )
+    return "\n\n".join(sections)
+
+
+def describe_shared_times(shared_times: Sequence[SharedTime]) -> str:
+    """Describe the creation times that several blocks share, and the job that has each one."""
+    if not shared_times:
+        return "No creation time is shared by several blocks."
+
+    lines = []
+    for shared_time in shared_times:
+        blocks = count_words(shared_time.block_count, "block", "blocks")
+        lines.append(f"  {shared_time.created_at}: {blocks}{_describe_owner(shared_time)}")
+    return "\n\n".join(
+        [
+            "These creation times are shared by several blocks:",
+            "\n".join(lines),
+            "To get the lost blocks of one time back: bluesky-blocker rebuild --created-at TIME",
+        ]
+    )
+
+
+def _describe_owner(shared_time: SharedTime) -> str:
+    if shared_time.job_id is None:
+        return ", lost"
+    if shared_time.lost_count == 0:
+        return f", job {shared_time.job_id}"
+    return f", job {shared_time.job_id}, which has lost {shared_time.lost_count:,} of them"
+
+
+def describe_rebuilt_job(rebuilt: RebuiltJob, created_at: str) -> str:
+    """Describe a rebuilt job: what it now has, what is lost, and how to undo it."""
+    blocks = count_words(rebuilt.block_count, "lost block", "lost blocks")
+    verb = "was" if rebuilt.block_count == 1 else "were"
+    sections = [f"Job {rebuilt.job_id} now has the {blocks} that {verb} created at {created_at}."]
+    if rebuilt.is_new:
+        sections.append(
+            "The posts and the reasons for these blocks are lost. If a block was handed over "
+            "to another job, it is in the job that created it."
+        )
+    sections.append(f"To undo this job, save a preview: bluesky-blocker revert {rebuilt.job_id}")
     return "\n\n".join(sections)
 
 
@@ -452,6 +494,28 @@ def _run_revert(arguments: argparse.Namespace, session: _Session) -> int:
         include_overlapping=arguments.include_overlapping,
     )
     print(describe_revert(job_id, summary))
+    return 0
+
+
+def _add_rebuild_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    rebuild = commands.add_parser(
+        "rebuild", help="get a lost job back from the blocks on the account"
+    )
+    rebuild.add_argument(
+        "--created-at",
+        metavar="TIME",
+        help="save the lost blocks created at this time in a job; without it, list the times",
+    )
+    rebuild.set_defaults(handle_command=_run_rebuild)
+
+
+def _run_rebuild(arguments: argparse.Namespace, session: _Session) -> int:
+    blocks = _account_access(session).list_blocks()
+    if arguments.created_at is None:
+        print(describe_shared_times(find_shared_times(session.connection, blocks)))
+        return 0
+    rebuilt = rebuild_job(session.connection, blocks, arguments.created_at, session.clock.now())
+    print(describe_rebuilt_job(rebuilt, arguments.created_at))
     return 0
 
 

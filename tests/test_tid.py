@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from bluesky_blocker.tid import next_record_key
+from bluesky_blocker.tid import next_record_key, read_key_time
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
 MICROSECOND = timedelta(microseconds=1)
@@ -102,3 +102,35 @@ def test_last_key_that_is_not_a_tid_is_rejected(last_key: str) -> None:
 def test_time_that_does_not_fit_in_a_tid_is_rejected() -> None:
     with pytest.raises(ValueError, match="does not fit"):
         next_record_key(NOW, LARGEST_TID)
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        pytest.param(NOW, id="recent"),
+        pytest.param(datetime(1970, 1, 1, tzinfo=UTC), id="epoch"),
+        pytest.param(datetime(2100, 1, 1, tzinfo=UTC), id="far-future"),
+    ],
+)
+def test_read_key_time_is_the_inverse_of_next_record_key(now: datetime) -> None:
+    assert read_key_time(next_record_key(now, None)) == now
+
+
+def test_read_key_time_of_a_key_after_the_last_is_one_microsecond_later() -> None:
+    last_key = next_record_key(NOW, None)
+
+    assert read_key_time(next_record_key(NOW, last_key)) == NOW + MICROSECOND
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("self", id="too-short"),
+        pytest.param("3jzfcijpj2z21", id="invalid-character"),
+        pytest.param("zzzzzzzzzzzzz", id="more-than-64-bits"),
+    ],
+)
+def test_read_key_time_refuses_a_key_that_is_not_a_tid(key: str) -> None:
+    with pytest.raises(ValueError, match="not a TID"):
+        read_key_time(key)

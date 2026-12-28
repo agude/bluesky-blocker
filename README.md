@@ -71,8 +71,23 @@ every hour, and after each job ends. Copy that file to another computer, and not
 which can be in the middle of a change.
 
 To restore it, stop the worker, delete `state.db`, `state.db-wal`, and `state.db-shm`, and copy the
-file to `state.db`. The restored ledger does not know the blocks made after the copy, so it cannot
-revert them.
+file to `state.db`. The restored ledger does not know the blocks made after the copy, and `revert`
+would miss them. To get them back, start the worker, and then use `rebuild` for each job that has
+lost some.
+
+### Get a lost job back
+
+Every block of a job has the same creation time, down to the millisecond. If the ledger is lost or
+was restored from an older copy, this time finds the blocks of a job again:
+
+```sh
+bluesky-blocker rebuild                                         # List the times, and what is lost.
+bluesky-blocker rebuild --created-at 2026-01-02T03:04:05.000Z   # Get the blocks of one time back.
+```
+
+The blocks go back to their job, or to a new job if the ledger does not know it. A new job has no
+posts or reasons, but it can be reverted like any other. Before you revert it, check its accounts
+with `items`, because another program can also give several blocks one time.
 
 ### Commands
 
@@ -87,6 +102,7 @@ revert them.
 | `cancel JOB` | Stop a job. The blocks that it has made stay |
 | `resume JOB` | Continue a cancelled or failed job |
 | `revert JOB` | Save a preview that would undo a job |
+| `rebuild [--created-at TIME]` | Get lost blocks back into their job, or list what is lost |
 | `worker` | Carry out the started jobs |
 | `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
 
