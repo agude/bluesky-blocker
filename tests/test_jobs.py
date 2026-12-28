@@ -25,6 +25,7 @@ from bluesky_blocker.jobs import (
     UnknownJobError,
     cancel_job,
     classify_items,
+    exclude_pending_items,
     finish_cancellation,
     list_items,
     preview_accounts,
@@ -280,6 +281,65 @@ def test_classifying_one_job_leaves_others_unchanged(ledger: sqlite3.Connection)
     classify_again(ledger, job_id, make_lists(followed={ALICE}))
 
     assert read_outcomes(ledger, other_job) == {ALICE: "pending"}
+
+
+def exclude_again(connection: sqlite3.Connection, lists: AccountLists) -> None:
+    with transaction(connection):
+        exclude_pending_items(connection, lists)
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "cancelling", "cancelled", "failed"])
+def test_pending_items_of_a_started_job_are_excluded(
+    ledger: sqlite3.Connection, status: str
+) -> None:
+    jobs = [preview_dids(ledger, ALICE, BOB, CAROL) for _ in range(2)]
+    for job_id in jobs:
+        set_job_status(ledger, job_id, status)
+
+    exclude_again(ledger, make_lists(followed={ALICE}, blocks={FIRST_KEY: BOB}))
+
+    for job_id in jobs:
+        assert read_outcomes(ledger, job_id) == {
+            ALICE: "following",
+            BOB: "already_blocked",
+            CAROL: "pending",
+        }
+
+
+def test_items_of_a_job_that_never_started_are_not_excluded(ledger: sqlite3.Connection) -> None:
+    preview_job = preview_dids(ledger, ALICE)
+    cancelled_job = preview_dids(ledger, ALICE)
+    cancel(ledger, cancelled_job)
+
+    exclude_again(ledger, make_lists(followed={ALICE}))
+
+    assert read_outcomes(ledger, preview_job) == {ALICE: "pending"}
+    assert read_outcomes(ledger, cancelled_job) == {ALICE: "pending"}
+
+
+def test_excluding_never_returns_an_item_to_pending(ledger: sqlite3.Connection) -> None:
+    lists = make_lists(followed={ALICE}, blocks={FIRST_KEY: BOB})
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL, lists=lists)
+    set_job_status(ledger, job_id, "running")
+
+    exclude_again(ledger, make_lists())
+
+    assert read_outcomes(ledger, job_id) == {
+        ALICE: "following",
+        BOB: "already_blocked",
+        CAROL: "pending",
+    }
+
+
+def test_excluding_keeps_a_selected_account(ledger: sqlite3.Connection) -> None:
+    lists = make_lists(followed={ALICE})
+    job_id = preview_dids(ledger, ALICE, lists=lists)
+    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
+    start(ledger, job_id, lists=lists)
+
+    exclude_again(ledger, lists)
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
 
 
 def test_unresolved_handle_is_listed_as_not_found(ledger: sqlite3.Connection) -> None:
