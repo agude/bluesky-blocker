@@ -3,12 +3,16 @@
 These are separate functions, because commands can change the ledger while a request is under
 way. A batch stays unsettled, with its items in flight, until its result is known.
 
+If a request has no clear result, the records on the server show whether it wrote the batch.
+The same is true after a restart, for the batch that `load_unsettled_batch` returns.
+
 Everything that decides about a resend is in the ledger, so it survives a restart. Each
 request for a batch has its own row in `batches`, which names the request before it.
 """
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
@@ -20,7 +24,7 @@ from bluesky_blocker.config import POINTS_PER_CREATE
 from bluesky_blocker.jobs import finish_cancellation
 from bluesky_blocker.ledger import BatchOutcome, transaction
 from bluesky_blocker.limits import Caps, LimitHeaders, find_next_send_time
-from bluesky_blocker.repository import Repository
+from bluesky_blocker.repository import BLOCK_COLLECTION, BlockCreate, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session
 from bluesky_blocker.xrpc import ExpiredTokenError, RateLimitedError, RejectedError, XrpcError
@@ -28,6 +32,12 @@ from bluesky_blocker.xrpc import ExpiredTokenError, RateLimitedError, RejectedEr
 _WROTE_NOTHING = frozenset(
     {BatchOutcome.RATE_LIMITED, BatchOutcome.TOKEN_REFUSED, BatchOutcome.REJECTED}
 )
+# After these, the same request may work later. A rate limit has its own time to wait for.
+_FAILURES = frozenset({None, BatchOutcome.UNCERTAIN, BatchOutcome.TOKEN_REFUSED})
+
+
+class StaleBatchError(Exception):
+    """The ledger's unsettled batch is no longer the one whose records were read."""
 
 
 class Action(Enum):
@@ -69,7 +79,10 @@ class ResendNeeded:
 
 @dataclass(frozen=True, kw_only=True)
 class Unsettled:
-    """The batch is still in flight. Only the records on the server can show its result."""
+    """The batch is still in flight. Only the records on the server can show its result.
+
+    Pass what `find_existing_records` returns to `settle_from_records`.
+    """
 
 
 Settlement = Settled | ResendNeeded | Unsettled
@@ -137,6 +150,77 @@ def settle_batch(
         return Settled()
 
 
+def load_unsettled_batch(connection: sqlite3.Connection) -> Batch | None:
+    """Return the batch that has items in flight, as it was built, or None if there is none.
+
+    Items that have been settled already are not part of it.
+    """
+    rows = connection.execute(
+        """
+        SELECT items.batch_id, jobs.id, items.rkey, items.subject_did, jobs.record_created_at
+        FROM jobs JOIN items ON items.job_id = jobs.id
+        WHERE items.status = 'in_flight' ORDER BY items.id
+        """
+    ).fetchall()
+    if not rows:
+        return None
+    [(batch_id, job_id)] = {(batch_id, job_id) for batch_id, job_id, *_ in rows}
+    return Batch(
+        batch_id=batch_id,
+        job_id=job_id,
+        writes=tuple(
+            BlockCreate(key=key, subject_did=did, created_at=created_at)
+            for _, _, key, did, created_at in rows
+        ),
+    )
+
+
+def find_existing_records(repository: Repository, batch: Batch) -> AbstractSet[str]:
+    """Return the keys of the batch's records that exist now.
+
+    Raises XrpcError if any read fails, because the records found until then prove nothing
+    about the others. Wait, and then read them all again.
+    """
+    keys = {write.key for write in batch.writes}
+    existing_keys = _read_existing_keys(repository, keys)
+    if existing_keys:
+        # A late request can write the batch between two reads. The records are written all at
+        # once, so now that one exists, a second look shows whether the others do too.
+        existing_keys |= _read_existing_keys(repository, keys - existing_keys)
+    return existing_keys
+
+
+def settle_from_records(
+    connection: sqlite3.Connection,
+    batch: Batch,
+    existing_keys: AbstractSet[str],
+    caps: Caps,
+    clock: Clock,
+) -> Settlement:
+    """Settle a batch whose result was unknown, from the keys of its records that exist.
+
+    If one record exists, the whole batch was written, and the user has removed the others. If
+    none exists, the batch must be sent again, unless the server rejected it. Then it stays
+    unsettled, because it would only be rejected again.
+
+    Raises StaleBatchError, and changes nothing, if the batch has changed since it was read.
+    """
+    with transaction(connection):
+        now = clock.now()
+        if load_unsettled_batch(connection) != batch:
+            raise StaleBatchError(f"batch {batch.batch_id} changed while its records were read")
+        if existing_keys:
+            _mark_reverted(connection, {write.key for write in batch.writes} - existing_keys)
+            _mark_applied(connection, batch)
+            finish_cancellation(connection, batch.job_id, now)
+            return Settled()
+
+        latest = _read_attempts(connection, batch)[0]
+        if latest.outcome == BatchOutcome.REJECTED:
+            return Unsettled()
+        return ResendNeeded(wait_until=_find_resend_time(connection, batch, caps, now))
+
+
 def build_resend(
     connection: sqlite3.Connection, batch: Batch, caps: Caps, clock: Clock
 ) -> Batch | Wait:
@@ -175,6 +259,10 @@ def _classify_error(error: XrpcError) -> BatchOutcome:
     if isinstance(error, RejectedError):
         return BatchOutcome.REJECTED
     return BatchOutcome.UNCERTAIN
+
+
+def _read_existing_keys(repository: Repository, keys: Iterable[str]) -> set[str]:
+    return {key for key in sorted(keys) if repository.get_record(BLOCK_COLLECTION, key)}
 
 
 def _record_reply(connection: sqlite3.Connection, batch: Batch, reply: Reply) -> None:
@@ -224,21 +312,24 @@ def _find_resend_time(
     # then waits until no other request counts.
     raised_caps = Caps(hourly=max(caps.hourly, points), daily=max(caps.daily, points))
     limit_time = find_next_send_time(read_history(connection, now), points, raised_caps, now)
-    return max(limit_time, _find_renewal_time(_read_attempts(connection, batch)))
+    return max(limit_time, _find_retry_time(_read_attempts(connection, batch)))
 
 
-def _find_renewal_time(attempts: Sequence[_Attempt]) -> datetime:
-    """Return when the session may be renewed after the latest request. It can be in the past.
+def _find_retry_time(attempts: Sequence[_Attempt]) -> datetime:
+    """Return when to try again after the latest request. It can be in the past.
 
-    A token can expire at any time, so the first refusal causes no wait. If the server
-    refuses new tokens too, the waits keep the number of sign-ins below its limits.
+    The wait grows with the number of failures in a row. It also keeps the number of sign-ins
+    below the server's limits, because each refused token costs one.
     """
-    refusals = takewhile(lambda attempt: attempt.outcome == BatchOutcome.TOKEN_REFUSED, attempts)
-    failed_renewal_count = len(list(refusals)) - 1
     latest = attempts[0]
-    if failed_renewal_count < 1:
+    failures = takewhile(lambda attempt: attempt.outcome in _FAILURES, attempts)
+    failure_count = len(list(failures))
+    if latest.outcome == BatchOutcome.TOKEN_REFUSED:
+        # A token can expire at any time, and a new one usually works.
+        failure_count -= 1
+    if failure_count == 0:
         return latest.sent_at
-    return latest.sent_at + choose_retry_delay(failed_renewal_count)
+    return latest.sent_at + choose_retry_delay(failure_count)
 
 
 def _count_points(batch: Batch) -> int:
@@ -251,6 +342,17 @@ def _mark_applied(connection: sqlite3.Connection, batch: Batch) -> None:
         UPDATE items SET status = 'applied' WHERE job_id = ? AND status = 'in_flight'
         """,
         (batch.job_id,),
+    )
+
+
+def _mark_reverted(connection: sqlite3.Connection, removed_keys: Iterable[str]) -> None:
+    """Mark items in flight whose records were written and then removed by the user."""
+    connection.executemany(
+        """
+        UPDATE items SET status = 'reverted', note = 'unblocked externally'
+        WHERE rkey = ? AND status = 'in_flight'
+        """,
+        ((key,) for key in removed_keys),
     )
 
 
