@@ -7,6 +7,7 @@ began, and it can include one that has been deleted since.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 from bluesky_blocker.limits import LimitHeaders
@@ -92,8 +93,9 @@ class Repository:
             result = self._client.query(self._pds, method, parameters)
             try:
                 page = self._parse_page(result.body, collection)
-                if records and page and page[0].key >= records[-1].key:
-                    raise ValueError("the page repeats earlier records")
+                # Keys that only ever decrease also prove that the listing ends.
+                if any(newer.key <= older.key for newer, older in pairwise(records[-1:] + page)):
+                    raise ValueError("the page repeats records or has them out of order")
             except ValueError as error:
                 raise UncertainError(f"{method}: {error}", result.limit) from error
             # Neither a short page nor a cursor shows whether more records follow.
@@ -110,21 +112,29 @@ class Repository:
         """Carry out a whole batch of at most 200 writes, or none of it.
 
         Return the rate limit that came with the response. Raises UncertainError if a
-        successful response does not name exactly the created records, in the order sent.
+        successful response does not have the result of each write, in the order sent.
         """
         method = "com.atproto.repo.applyWrites"
         body = {"repo": self._did, "writes": [_describe_write(write) for write in writes]}
         result = self._client.call_procedure(self._pds, method, body=body, token=token)
-        created_uris = [
-            f"at://{self._did}/{BLOCK_COLLECTION}/{write.key}"
-            for write in writes
-            if isinstance(write, BlockCreate)
-        ]
-        if _read_created_uris(result.body) != created_uris:
+        results = result.body.get("results")
+        if (
+            not isinstance(results, list)
+            or len(results) != len(writes)
+            or not all(map(self._is_result_of, results, writes))
+        ):
             raise UncertainError(
-                f"{method}: the response does not match the records sent", result.limit
+                f"{method}: the response does not match the writes sent", result.limit
             )
         return result.limit
+
+    def _is_result_of(self, result: object, write: BlockCreate | BlockDelete) -> bool:
+        """Check for the URI of a created record. The result of a delete has none."""
+        if not isinstance(result, dict):
+            return False
+        is_create = isinstance(write, BlockCreate)
+        uri = f"at://{self._did}/{BLOCK_COLLECTION}/{write.key}" if is_create else None
+        return bool(result.get("uri") == uri)
 
     def _parse_page(self, body: dict[str, Any], collection: str) -> list[Record]:
         """Read the records of a page, and check that only an empty page has no cursor."""
@@ -165,11 +175,3 @@ def _describe_write(write: BlockCreate | BlockDelete) -> dict[str, object]:
             "createdAt": write.created_at,
         },
     }
-
-
-def _read_created_uris(body: dict[str, Any]) -> list[object]:
-    """Return the URI in each result that has one. The result of a delete has none."""
-    results = body.get("results")
-    if not isinstance(results, list):
-        return []
-    return [result["uri"] for result in results if isinstance(result, dict) and "uri" in result]

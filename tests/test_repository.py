@@ -193,8 +193,16 @@ def test_malformed_page_is_an_error(pds: FakePds, page: dict[str, object]) -> No
         open_repository(pds).list_records(BLOCK)
 
 
-def test_repeated_page_is_an_error(pds: FakePds) -> None:
-    page = make_page(SECOND_KEY, FIRST_KEY)
+@pytest.mark.parametrize(
+    "keys",
+    [
+        pytest.param([SECOND_KEY, FIRST_KEY], id="newest-first"),
+        # The first key of this page is older than its last one, so it seems to continue.
+        pytest.param([FIRST_KEY, SECOND_KEY], id="oldest-first"),
+    ],
+)
+def test_repeated_page_is_an_error(pds: FakePds, keys: list[str]) -> None:
+    page = make_page(*keys)
     pds.fail_next(httpx.Response(200, json=page), httpx.Response(200, json=page))
 
     with pytest.raises(UncertainError, match="repeats"):
@@ -371,6 +379,27 @@ def test_success_without_the_expected_records_is_uncertain(
         open_repository(pds).apply_writes(CREATES, pds.issue_token())
 
     assert caught.value.limit == LimitHeaders(remaining=7, reset_at=NOW + HOUR)
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        pytest.param(None, id="no-results"),
+        pytest.param([], id="empty"),
+        pytest.param([{}], id="one-missing"),
+        pytest.param([{}, "synthetic"], id="result-not-an-object"),
+        pytest.param([{}, {"uri": SECOND_URI}], id="result-of-a-create"),
+    ],
+)
+def test_success_without_a_result_for_each_delete_is_uncertain(
+    pds: FakePds, results: object
+) -> None:
+    pds.fail_next(httpx.Response(200, json={"results": results}))
+
+    with pytest.raises(UncertainError):
+        open_repository(pds).apply_writes(
+            [BlockDelete(key=FIRST_KEY), BlockDelete(key=SECOND_KEY)], pds.issue_token()
+        )
 
 
 # The fake PDS
