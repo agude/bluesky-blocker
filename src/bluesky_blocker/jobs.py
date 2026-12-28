@@ -121,26 +121,30 @@ def classify_items(connection: sqlite3.Connection, job_id: int, lists: AccountLi
     Call this in a transaction. It moves items between pending and skipped in both
     directions, and changes no other items. Choices stay as they are.
     """
-    _classify(connection, job_id, lists, include_skipped=True)
+    _classify(connection, job_id, lists, can_return_to_pending=True)
 
 
-def exclude_pending_items(connection: sqlite3.Connection, lists: AccountLists) -> None:
-    """Skip each pending account of a started block job that now has a reason to be left out.
+def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) -> None:
+    """Leave out the accounts of started block jobs that now have a reason to be left out.
 
     Call this in a transaction. It never returns an item to pending, so a job does not grow
     after the user confirmed its size. It includes cancelled and failed jobs, because
     `resume_job` continues them without classifying their accounts.
+
+    It also replaces already_blocked, in finished jobs too. A revert hands a shared block to
+    an item with that reason, so an account that the user follows now must not keep it.
     """
     jobs = connection.execute(
         """
         SELECT id FROM jobs
         WHERE action = 'block' AND started_at IS NOT NULL AND EXISTS (
-            SELECT 1 FROM items WHERE job_id = jobs.id AND status = 'pending'
+            SELECT 1 FROM items WHERE job_id = jobs.id
+                AND (status = 'pending' OR exclusion = 'already_blocked')
         )
         """
     ).fetchall()
     for (job_id,) in jobs:
-        _classify(connection, job_id, lists, include_skipped=False)
+        _classify(connection, job_id, lists, can_return_to_pending=False)
 
 
 def summarize_job(
@@ -380,16 +384,26 @@ def _add_sources(connection: sqlite3.Connection, job_id: int, candidates: Candid
 
 
 def _classify(
-    connection: sqlite3.Connection, job_id: int, lists: AccountLists, *, include_skipped: bool
+    connection: sqlite3.Connection,
+    job_id: int,
+    lists: AccountLists,
+    *,
+    can_return_to_pending: bool,
 ) -> None:
-    """Decide again about the pending items of a block job, and optionally the skipped ones."""
+    """Decide again about the items of a block job that are pending or skipped.
+
+    If items cannot return to pending, only pending and already_blocked items can change.
+    """
     items = connection.execute(
         """
         SELECT id, subject_did, is_target_author, choice, exclusion FROM items
         WHERE job_id = :job_id AND operation = 'create'
-            AND (status = 'pending' OR (status = 'skipped' AND :include_skipped))
+            AND (
+                status = 'pending' OR exclusion = 'already_blocked'
+                OR (status = 'skipped' AND :can_return_to_pending)
+            )
         """,
-        {"job_id": job_id, "include_skipped": include_skipped},
+        {"job_id": job_id, "can_return_to_pending": can_return_to_pending},
     ).fetchall()
     known = KnownAccounts(
         owner_did=_read_owner(connection),
@@ -401,6 +415,8 @@ def _classify(
     changes = []
     for item_id, did, _, choice, old_exclusion in items:
         exclusion = find_exclusion(did, choice, known)
+        if exclusion is None and not can_return_to_pending:
+            continue
         if exclusion != old_exclusion:
             changes.append((_choose_status(exclusion), exclusion, item_id))
     connection.executemany("UPDATE items SET status = ?, exclusion = ? WHERE id = ?", changes)

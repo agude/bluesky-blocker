@@ -23,9 +23,9 @@ from bluesky_blocker.jobs import (
     UnexpectedCountError,
     UnknownAccountError,
     UnknownJobError,
+    apply_new_exclusions,
     cancel_job,
     classify_items,
-    exclude_pending_items,
     finish_cancellation,
     list_items,
     preview_accounts,
@@ -285,7 +285,7 @@ def test_classifying_one_job_leaves_others_unchanged(ledger: sqlite3.Connection)
 
 def exclude_again(connection: sqlite3.Connection, lists: AccountLists) -> None:
     with transaction(connection):
-        exclude_pending_items(connection, lists)
+        apply_new_exclusions(connection, lists)
 
 
 @pytest.mark.parametrize("status", ["queued", "running", "cancelling", "cancelled", "failed"])
@@ -304,6 +304,32 @@ def test_pending_items_of_a_started_job_are_excluded(
             BOB: "already_blocked",
             CAROL: "pending",
         }
+
+
+@pytest.mark.parametrize("status", ["running", "cancelled", "completed"])
+def test_blocked_account_that_is_followed_later_no_longer_waits_for_its_block(
+    ledger: sqlite3.Connection, status: str
+) -> None:
+    # A revert hands a shared block to an item that is already_blocked, but never to others.
+    blocks = {FIRST_KEY: ALICE, SECOND_KEY: BOB}
+    job_id = preview_dids(ledger, ALICE, BOB, lists=make_lists(blocks=blocks))
+    set_job_status(ledger, job_id, status)
+
+    exclude_again(ledger, make_lists(followed={ALICE}, blocks=blocks))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "already_blocked"}
+
+
+def test_followed_account_that_is_unfollowed_later_stays_excluded(
+    ledger: sqlite3.Connection,
+) -> None:
+    blocks = {FIRST_KEY: ALICE}
+    job_id = preview_dids(ledger, ALICE, lists=make_lists(followed={ALICE}, blocks=blocks))
+    set_job_status(ledger, job_id, "completed")
+
+    exclude_again(ledger, make_lists(blocks=blocks))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "following"}
 
 
 def test_items_of_a_job_that_never_started_are_not_excluded(ledger: sqlite3.Connection) -> None:

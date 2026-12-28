@@ -10,7 +10,7 @@ from collections.abc import Set as AbstractSet
 from datetime import datetime
 
 from bluesky_blocker.clock import to_microseconds
-from bluesky_blocker.jobs import AccountLists, exclude_pending_items
+from bluesky_blocker.jobs import AccountLists, apply_new_exclusions
 from bluesky_blocker.ledger import transaction
 from bluesky_blocker.repository import BLOCK_COLLECTION, Record, Repository
 
@@ -58,7 +58,7 @@ def reconcile_started_jobs(
     """
     lists = reconcile_ledger(connection, repository, on_page)
     with transaction(connection):
-        exclude_pending_items(connection, lists)
+        apply_new_exclusions(connection, lists)
         connection.execute("UPDATE ledger_meta SET listed_at = ?", (to_microseconds(now),))
 
 
