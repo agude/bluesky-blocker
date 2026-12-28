@@ -128,9 +128,8 @@ def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) ->
     """Leave out the accounts of started block jobs that now have a reason to be left out.
 
     Call this in a transaction. It never returns an item to pending, so a job does not grow
-    after the user confirmed its size. It includes cancelled and failed jobs, because
-    `resume_job` continues them without classifying their accounts. For the same reason, it
-    includes failed items, which `resume_job` sends again.
+    after the user confirmed its size. It covers jobs in every state, but it leaves failed
+    items as they are.
 
     It also replaces already_blocked, in finished jobs too. A revert hands a shared block to
     an item with that reason, so an account that the user follows now must not keep it.
@@ -140,7 +139,7 @@ def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) ->
         SELECT id FROM jobs
         WHERE action = 'block' AND started_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM items WHERE job_id = jobs.id
-                AND (status IN ('pending', 'failed') OR exclusion = 'already_blocked')
+                AND (status = 'pending' OR exclusion = 'already_blocked')
         )
         """
     ).fetchall()
@@ -303,10 +302,12 @@ def finish_cancellation(connection: sqlite3.Connection, job_id: int, now: dateti
     )
 
 
-def resume_job(connection: sqlite3.Connection, job_id: int) -> None:
+def resume_job(connection: sqlite3.Connection, job_id: int, lists: AccountLists) -> None:
     """Queue a cancelled or failed job again, to continue with its pending and failed items.
 
-    The job keeps its start time and the `createdAt` of its records.
+    It leaves out the accounts that the user has followed or blocked since the job stopped, but
+    adds none that were left out before. The job keeps its start time and the `createdAt` of
+    its records.
 
     Raises UnknownJobError, or JobStateError if the job is in another state or never started.
     """
@@ -329,6 +330,7 @@ def resume_job(connection: sqlite3.Connection, job_id: int) -> None:
             """,
             (job_id,),
         )
+        _classify(connection, job_id, lists, can_return_to_pending=False)
 
 
 def _add_job(connection: sqlite3.Connection, rule: str | None, now: datetime) -> int:
@@ -398,11 +400,9 @@ def _classify(
     *,
     can_return_to_pending: bool,
 ) -> None:
-    """Decide again about the items of a block job.
+    """Decide again about the items of a block job that are pending or skipped.
 
-    If items can return to pending, those that are pending or skipped can change. Otherwise
-    those that are pending, failed, or already_blocked can change, but only to a reason to
-    leave them out.
+    If items cannot return to pending, only pending and already_blocked items can change.
     """
     items = connection.execute(
         """
@@ -410,7 +410,7 @@ def _classify(
         WHERE job_id = :job_id AND operation = 'create'
             AND (
                 status = 'pending' OR exclusion = 'already_blocked'
-                OR status = iif(:can_return_to_pending, 'skipped', 'failed')
+                OR (status = 'skipped' AND :can_return_to_pending)
             )
         """,
         {"job_id": job_id, "can_return_to_pending": can_return_to_pending},
@@ -429,9 +429,7 @@ def _classify(
             continue
         if exclusion != old_exclusion:
             changes.append((_choose_status(exclusion), exclusion, item_id))
-    connection.executemany(
-        "UPDATE items SET status = ?, exclusion = ?, error = NULL WHERE id = ?", changes
-    )
+    connection.executemany("UPDATE items SET status = ?, exclusion = ? WHERE id = ?", changes)
 
 
 def _choose_status(exclusion: Exclusion | None) -> ItemStatus:

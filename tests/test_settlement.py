@@ -970,7 +970,7 @@ def test_resume_retries_failed_items(
     refused_keys = {key for (key,) in ledger.execute("SELECT rkey FROM items") if key is not None}
     pds.refused_subjects.clear()
 
-    resume_job(ledger, job_id)
+    resume_job(ledger, job_id, NO_LISTS)
     worker.run()
 
     assert read_job_status(ledger, job_id) == "completed"

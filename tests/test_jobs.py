@@ -127,6 +127,21 @@ def cancel(connection: sqlite3.Connection, job_id: int) -> None:
     cancel_job(connection, job_id, LATER)
 
 
+def resume(connection: sqlite3.Connection, job_id: int, lists: AccountLists | None = None) -> None:
+    resume_job(connection, job_id, lists or make_lists())
+
+
+def fail_items(connection: sqlite3.Connection, *dids: str) -> None:
+    """Mark accounts as rejected in every job."""
+    connection.executemany(
+        """
+        UPDATE items SET status = 'failed', rkey = ?, error = 'InvalidRequest'
+        WHERE subject_did = ?
+        """,
+        ((FIRST_KEY, did) for did in dids),
+    )
+
+
 @pytest.fixture
 def ledger(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     with closing(open_ledger(tmp_path / "state.db", NOW)) as connection:
@@ -320,19 +335,20 @@ def test_blocked_account_that_is_followed_later_no_longer_waits_for_its_block(
     assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "already_blocked"}
 
 
-def test_failed_account_that_is_followed_later_is_not_retried(ledger: sqlite3.Connection) -> None:
-    job_id = preview_dids(ledger, ALICE, BOB)
-    set_item_status(ledger, job_id, "failed", FIRST_KEY)
-    ledger.execute("UPDATE items SET error = 'InvalidRequest'")
-    set_job_status(ledger, job_id, "failed")
+@pytest.mark.parametrize("status", ["running", "failed", "completed"])
+def test_excluding_leaves_failed_items_unchanged(ledger: sqlite3.Connection, status: str) -> None:
+    # The blocked account does change, so the job is not passed over.
+    blocks = {SECOND_KEY: BOB}
+    job_id = preview_dids(ledger, ALICE, BOB, lists=make_lists(blocks=blocks))
+    fail_items(ledger, ALICE)
+    set_job_status(ledger, job_id, status)
+    failed_items = "SELECT * FROM items WHERE status = 'failed'"
+    saved_items = ledger.execute(failed_items).fetchall()
 
-    exclude_again(ledger, make_lists(followed={ALICE}))
-    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "failed"}
-    errors = ledger.execute("SELECT error FROM items ORDER BY id").fetchall()
-    assert errors == [(None,), ("InvalidRequest",)]
+    exclude_again(ledger, make_lists(followed={ALICE, BOB}, blocks=blocks))
 
-    resume_job(ledger, job_id)
-    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
+    assert read_outcomes(ledger, job_id) == {ALICE: "failed", BOB: "following"}
+    assert ledger.execute(failed_items).fetchall() == saved_items
 
 
 def test_followed_account_that_is_unfollowed_later_stays_excluded(
@@ -594,7 +610,7 @@ def test_resumed_job_is_queued_with_its_original_times(
     started_job = read_job(ledger, job_id)
     ledger.execute("UPDATE jobs SET status = ?, finished_at = 1, error = 'rejected'", (status,))
 
-    resume_job(ledger, job_id)
+    resume(ledger, job_id)
 
     assert started_job["status"] == "queued"
     assert read_job(ledger, job_id) == started_job
@@ -613,7 +629,7 @@ def test_resume_returns_only_the_failed_items_of_the_job(ledger: sqlite3.Connect
         set_job_status(ledger, job_id, "failed")
     resumed_job, other_job = jobs
 
-    resume_job(ledger, resumed_job)
+    resume(ledger, resumed_job)
 
     unchanged = {BOB: "applied", CAROL: "reverted"}
     assert read_outcomes(ledger, resumed_job) == {ALICE: "pending", DAVE: "pending"} | unchanged
@@ -624,13 +640,58 @@ def test_resume_returns_only_the_failed_items_of_the_job(ledger: sqlite3.Connect
     assert rows == [(None, None, None)] * 2
 
 
+def test_resume_leaves_out_accounts_that_were_followed_or_blocked_since(
+    ledger: sqlite3.Connection,
+) -> None:
+    dids = [ALICE, BOB, CAROL, DAVE, TARGET]
+    # The last account is no longer followed, but it was left out when the user confirmed.
+    job_id = preview_dids(ledger, *dids, lists=make_lists(followed={TARGET}))
+    start(ledger, job_id, expected_count=4, lists=make_lists(followed={TARGET}))
+    cancel(ledger, job_id)
+    fail_items(ledger, ALICE, BOB)
+    other_job = preview_dids(ledger, CAROL)
+
+    resume(ledger, job_id, make_lists(followed={ALICE, CAROL}, blocks={FIRST_KEY: BOB}))
+
+    assert read_job(ledger, job_id)["status"] == "queued"
+    assert read_outcomes(ledger, job_id) == {
+        ALICE: "following",
+        BOB: "already_blocked",
+        CAROL: "following",
+        DAVE: "pending",
+        TARGET: "following",
+    }
+    assert ledger.execute("SELECT DISTINCT error FROM items").fetchall() == [(None,)]
+    assert read_outcomes(ledger, other_job) == {CAROL: "pending"}
+
+
+def test_interrupted_resume_changes_nothing(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB)
+    start(ledger, job_id, expected_count=2)
+    cancel(ledger, job_id)
+    fail_items(ledger, ALICE)
+    # The follow is applied after the failed item has returned to pending.
+    ledger.execute(
+        """
+        CREATE TRIGGER fail BEFORE UPDATE ON items WHEN NEW.exclusion = 'following'
+        BEGIN SELECT raise(ABORT, 'synthetic failure'); END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        resume(ledger, job_id, make_lists(followed={BOB}))
+
+    assert read_job(ledger, job_id)["status"] == "cancelled"
+    assert read_outcomes(ledger, job_id) == {ALICE: "failed", BOB: "pending"}
+
+
 def test_resume_refuses_a_job_that_never_started(ledger: sqlite3.Connection) -> None:
     job_id = preview_dids(ledger, ALICE)
     cancel(ledger, job_id)
     cancelled_job = read_job(ledger, job_id)
 
     with pytest.raises(JobStateError, match="cancelled before it started"):
-        resume_job(ledger, job_id)
+        resume(ledger, job_id)
 
     assert read_job(ledger, job_id) == cancelled_job
 
@@ -641,8 +702,8 @@ def test_resume_refuses_a_job_that_never_started(ledger: sqlite3.Connection) -> 
         *((start, status) for status in ("queued", "running", "cancelling")),
         *((start, status) for status in ("cancelled", "completed", "failed")),
         *((cancel, status) for status in ("cancelling", "cancelled", "completed", "failed")),
-        *((resume_job, status) for status in ("preview", "queued", "running")),
-        *((resume_job, status) for status in ("cancelling", "completed")),
+        *((resume, status) for status in ("preview", "queued", "running")),
+        *((resume, status) for status in ("cancelling", "completed")),
     ],
 )
 def test_command_in_the_wrong_state_changes_nothing(
@@ -660,7 +721,7 @@ def test_command_in_the_wrong_state_changes_nothing(
     assert read_outcomes(ledger, job_id) == {ALICE: "following"}
 
 
-@pytest.mark.parametrize("command", [start, cancel, resume_job])
+@pytest.mark.parametrize("command", [start, cancel, resume])
 def test_command_on_an_unknown_job_is_refused(
     ledger: sqlite3.Connection, command: Callable[[sqlite3.Connection, int], None]
 ) -> None:
@@ -670,7 +731,7 @@ def test_command_on_an_unknown_job_is_refused(
 
 @pytest.mark.parametrize(
     ("command", "status"),
-    [pytest.param(start, "preview", id="start"), pytest.param(resume_job, "failed", id="resume")],
+    [pytest.param(start, "preview", id="start"), pytest.param(resume, "failed", id="resume")],
 )
 def test_revert_job_is_refused(
     ledger: sqlite3.Connection, command: Callable[[sqlite3.Connection, int], None], status: str
