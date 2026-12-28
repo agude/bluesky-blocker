@@ -1,9 +1,11 @@
 """Command-line interface for bluesky-blocker."""
 
 import argparse
+import logging
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -43,7 +45,7 @@ from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
 from bluesky_blocker.status import count_words, describe_job, describe_report, read_report
-from bluesky_blocker.worker import LEDGER_FILE
+from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
 from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
 # Errors that the user can fix. Any other exception is a bug, and its traceback must show.
@@ -87,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_cancel_command(commands)
     _add_resume_command(commands)
     _add_revert_command(commands)
+    commands.add_parser("worker", help="carry out the queued jobs, until the process is stopped")
     return parser
 
 
@@ -104,9 +107,12 @@ def run(
 ) -> int:
     """Run one command and return its exit status.
 
-    The client and the clock are passed in so that tests can replace them.
+    The client and the clock are passed in so that tests can replace them. The worker makes its
+    own.
     """
     arguments = build_parser().parse_args(argv)
+    if arguments.command == "worker":
+        return _run_worker(environment)
     try:
         settings = read_settings(environment)
         ledger_path = settings.data_directory / LEDGER_FILE
@@ -117,8 +123,41 @@ def run(
     except KeyboardInterrupt:
         return 130
     except _USER_ERRORS as error:
-        print(f"bluesky-blocker: {error}", file=sys.stderr)
-        return 1
+        return _report_error(error)
+
+
+def _run_worker(environment: Mapping[str, str]) -> int:
+    try:
+        settings = read_settings(environment)
+        _show_worker_messages()
+        run_worker(settings)
+    except KeyboardInterrupt:
+        return 130
+    # Any other error, such as a full disk, ends a run of days, so its traceback must show.
+    except (SettingsError, WorkerRunningError, LedgerError) as error:
+        return _report_error(error)
+    return 0
+
+
+def _show_worker_messages() -> None:
+    """Write the messages of this package to standard error, with the time in UTC.
+
+    Other loggers stay as they are. At this level, httpx logs every address, and some of them
+    contain the account's DID.
+    """
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%SZ")
+    formatter.converter = time.gmtime
+    handler = logging.StreamHandler()
+    handler.setFormatter(formatter)
+    package_logger = logging.getLogger("bluesky_blocker")
+    package_logger.addHandler(handler)
+    package_logger.setLevel(logging.INFO)
+
+
+def _report_error(error: Exception) -> int:
+    """Show an error that the user can fix, and return the exit status for it."""
+    print(f"bluesky-blocker: {error}", file=sys.stderr)
+    return 1
 
 
 def _add_preview_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:

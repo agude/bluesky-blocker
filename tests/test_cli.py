@@ -1,8 +1,12 @@
 """Tests for the bluesky-blocker command-line interface."""
 
 import io
+import logging
+import re
 import runpy
+import sqlite3
 import sys
+from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +15,7 @@ import pytest
 from fake_clock import FakeClock
 from fake_pds import BLOCK, FakeBluesky, ReceivedRequest
 
-from bluesky_blocker import __version__
+from bluesky_blocker import __version__, cli
 from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
 from bluesky_blocker.candidates import parse_candidates
 from bluesky_blocker.cli import describe_revert, main, run
@@ -21,6 +25,7 @@ from bluesky_blocker.config import (
     DEFAULT_DAILY_CAP,
     DEFAULT_HOURLY_CAP,
     HANDLE_VARIABLE,
+    Settings,
     read_settings,
 )
 from bluesky_blocker.exclusions import Exclusion
@@ -28,7 +33,7 @@ from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize
 from bluesky_blocker.ledger import open_ledger
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.reverts import RevertSummary
-from bluesky_blocker.worker import LEDGER_FILE, Worker
+from bluesky_blocker.worker import LEDGER_FILE, Worker, hold_worker_lock
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
@@ -778,3 +783,75 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
     assert LIST_RECORDS in methods
     assert not [method for method in methods if method.startswith(SESSION_METHODS)]
     assert APPLY_WRITES not in methods
+
+
+@pytest.fixture
+def package_logger() -> Iterator[logging.Logger]:
+    """The logger that the worker command changes, which is restored after the test."""
+    logger = logging.getLogger("bluesky_blocker")
+    handlers, level = list(logger.handlers), logger.level
+    yield logger
+    logger.handlers[:] = handlers
+    logger.setLevel(level)
+
+
+@pytest.mark.usefixtures("package_logger")
+def test_worker_command_runs_the_worker_and_shows_only_its_messages(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    used_settings = []
+
+    def run_worker(settings: Settings) -> None:
+        used_settings.append(settings)
+        logging.getLogger("httpx").info("GET a synthetic address with a DID")
+        logging.getLogger("bluesky_blocker.worker").info("The worker has started")
+
+    monkeypatch.setattr(cli, "run_worker", run_worker)
+    monkeypatch.setattr(logging.getLogger("httpx"), "level", logging.INFO)
+
+    assert _command(tmp_path, bluesky, clock, "worker") == 0
+
+    assert used_settings == [read_settings(_environment(tmp_path))]
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ INFO The worker has started\n", capsys.readouterr().err
+    )
+
+
+@pytest.mark.usefixtures("package_logger")
+def test_worker_without_a_password_does_not_start(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _command(tmp_path, bluesky, clock, "worker") == 1
+
+    assert capsys.readouterr().err == f"bluesky-blocker: {APP_PASSWORD_VARIABLE} is not set\n"
+
+
+@pytest.mark.usefixtures("package_logger")
+def test_second_worker_does_not_start(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+
+    with hold_worker_lock(tmp_path):
+        assert run(["worker"], environment, bluesky.make_client(), clock) == 1
+
+    assert capsys.readouterr().err == (
+        f"bluesky-blocker: another worker is already using {tmp_path}\n"
+    )
+
+
+@pytest.mark.usefixtures("package_logger")
+def test_unexpected_error_of_the_worker_is_not_hidden(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: Settings) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(cli, "run_worker", fail)
+
+    with pytest.raises(sqlite3.OperationalError):
+        _command(tmp_path, bluesky, clock, "worker")

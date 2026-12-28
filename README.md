@@ -4,9 +4,83 @@ Block large lists of Bluesky accounts within the rate limits, and undo any run.
 
 ## Usage
 
+A **job** blocks a list of accounts or reverts an earlier job. You save a job as a preview,
+check it, and start it. One **worker** process then carries out the started jobs, one batch at a
+time, and waits whenever a rate limit would be exceeded. With the default caps, it makes at
+most 10,000 blocks per day, so a large job takes days. You can stop and restart the worker at
+any time.
+
+### Settings
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `BSKY_HANDLE` | The handle of your account | Required |
+| `BSKY_APP_PASSWORD` | An app password for this account. Only `worker` needs it | |
+| `BLUESKY_BLOCKER_DATA_DIR` | An existing directory for the ledger | `/data` |
+| `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
+| `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
+
+A block costs 3 points, and removing one costs 1. Write the caps without commas.
+
+The directory holds the ledger, `state.db`, which records every block that this program made.
+`revert` needs it. Keep it on a local disk, and use one directory for each Bluesky account.
+
+### Block accounts
+
+Start the worker, and leave it running:
+
 ```sh
-bluesky-blocker --help
+bluesky-blocker worker
 ```
+
+Then, in another terminal with the same settings:
+
+```sh
+bluesky-blocker preview --dids accounts.txt    # One DID or handle on each line.
+bluesky-blocker items 1 --excluded following   # Check who is left out, and why.
+bluesky-blocker deselect 1 alice.example       # Leave out one more account.
+bluesky-blocker start 1 --expect 1234          # The number that the last command showed.
+bluesky-blocker status
+```
+
+A preview leaves out your own account, the accounts that you follow or already block, handles
+that nobody has, and, for a candidates file, the authors of the target posts. `select` puts an
+account back into a job, except your own, those that you already block, and handles that nobody
+has.
+
+`start` queues nothing if the job would now block another number of accounts than `--expect`
+says. `preview`, `start`, `resume`, and `revert` first list all of your follows and blocks,
+which takes minutes for tens of thousands of them.
+
+### Undo a job
+
+```sh
+bluesky-blocker revert 1               # Save a preview of the revert, as job 2.
+bluesky-blocker start 2 --expect 1234  # Delete the blocks.
+```
+
+- `--post URL` reverts only the accounts that this one post brought into the job.
+- If another started job blocks the same account, its block stays. `--include-overlapping`
+  deletes those blocks too.
+- A revert never deletes a block that you made yourself.
+
+### Commands
+
+| Command | Effect |
+| --- | --- |
+| `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
+| `preview --dids FILE` | The same for a plain list of DIDs or handles |
+| `items JOB [--excluded REASON]` | List the accounts of a job |
+| `select JOB ACCOUNT`, `deselect JOB ACCOUNT` | Change a preview |
+| `start JOB --expect N` | Queue a preview of a block job or of a revert |
+| `status [JOB]` | Show the progress, the estimated end, and the worker's last problem |
+| `cancel JOB` | Stop a job. The blocks that it has made stay |
+| `resume JOB` | Continue a cancelled or failed job |
+| `revert JOB` | Save a preview that would undo a job |
+| `worker` | Carry out the started jobs |
+
+A command exits with 0 if it succeeded, 1 if it was refused or failed, and 2 if it was typed
+wrong.
 
 ## Development
 
