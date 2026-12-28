@@ -38,7 +38,7 @@ class JobStateError(JobError):
 
 
 class UnexpectedCountError(JobError):
-    """A job would block a different number of accounts than the user confirmed."""
+    """A job would write or delete a different number of blocks than the user confirmed."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -207,7 +207,7 @@ def set_choice(connection: sqlite3.Connection, job_id: int, did: str, choice: Ch
     Raises UnknownJobError, JobStateError, or UnknownAccountError.
     """
     with transaction(connection):
-        _require_status(connection, job_id, JobStatus.PREVIEW)
+        require_status(connection, job_id, JobStatus.PREVIEW)
         item = connection.execute(
             """
             SELECT id, exclusion FROM items
@@ -247,8 +247,8 @@ def start_job(
     keeps its new classification. Raises UnknownJobError or JobStateError.
     """
     with transaction(connection):
-        _require_status(connection, job_id, JobStatus.PREVIEW)
-        _refuse_revert(connection, job_id)
+        require_status(connection, job_id, JobStatus.PREVIEW)
+        require_action(connection, job_id, JobAction.BLOCK)
         classify_items(connection, job_id, lists)
         count = summarize_job(connection, job_id, lists.followed_dids).accounts_to_block
         if count == expected_count:
@@ -276,7 +276,7 @@ def cancel_job(connection: sqlite3.Connection, job_id: int, now: datetime) -> Jo
     Raises UnknownJobError, or JobStateError if the job is already cancelled or finished.
     """
     with transaction(connection):
-        _require_status(connection, job_id, JobStatus.PREVIEW, JobStatus.QUEUED, JobStatus.RUNNING)
+        require_status(connection, job_id, JobStatus.PREVIEW, JobStatus.QUEUED, JobStatus.RUNNING)
         has_items_in_flight = connection.execute(
             "SELECT 1 FROM items WHERE job_id = ? AND status = 'in_flight' LIMIT 1", (job_id,)
         ).fetchone()
@@ -315,28 +315,35 @@ def resume_job(connection: sqlite3.Connection, job_id: int, lists: AccountLists)
     adds none that were left out before. The job keeps its start time and the `createdAt` of
     its records.
 
-    Raises UnknownJobError, or JobStateError if the job is in another state or never started.
+    Raises UnknownJobError, or JobStateError if the job is in another state, never started, or
+    is the target of an active revert.
     """
     with transaction(connection):
-        status = _require_status(connection, job_id, JobStatus.CANCELLED, JobStatus.FAILED)
-        _refuse_revert(connection, job_id)
-        (started_at,) = connection.execute(
-            "SELECT started_at FROM jobs WHERE id = ?", (job_id,)
-        ).fetchone()
-        if started_at is None:
-            raise JobStateError(f"job {job_id} was {status} before it started")
-        connection.execute(
-            "UPDATE jobs SET status = ?, finished_at = NULL, error = NULL WHERE id = ?",
-            (JobStatus.QUEUED, job_id),
-        )
-        connection.execute(
-            """
-            UPDATE items SET status = 'pending', error = NULL, rkey = NULL, batch_id = NULL
-            WHERE job_id = ? AND status = 'failed'
-            """,
-            (job_id,),
-        )
+        require_started(connection, job_id, JobStatus.CANCELLED, JobStatus.FAILED)
+        require_action(connection, job_id, JobAction.BLOCK)
+        refuse_active_revert(connection, job_id)
+        requeue_job(connection, job_id)
         _classify(connection, job_id, lists, can_return_to_pending=False)
+
+
+def requeue_job(connection: sqlite3.Connection, job_id: int) -> None:
+    """Queue a cancelled or failed job again, and return its failed items to pending.
+
+    Call this in a transaction, after the checks. A block gets a new record key, but a delete
+    keeps the key of the record that it removes.
+    """
+    connection.execute(
+        "UPDATE jobs SET status = ?, finished_at = NULL, error = NULL WHERE id = ?",
+        (JobStatus.QUEUED, job_id),
+    )
+    connection.execute(
+        """
+        UPDATE items SET status = 'pending', error = NULL, batch_id = NULL,
+            rkey = CASE operation WHEN 'delete' THEN rkey END
+        WHERE job_id = ? AND status = 'failed'
+        """,
+        (job_id,),
+    )
 
 
 def _add_job(connection: sqlite3.Connection, rule: str | None, now: datetime) -> int:
@@ -478,7 +485,7 @@ def _read_job_status(connection: sqlite3.Connection, job_id: int) -> JobStatus:
     return JobStatus(row[0])
 
 
-def _require_status(connection: sqlite3.Connection, job_id: int, *allowed: JobStatus) -> JobStatus:
+def require_status(connection: sqlite3.Connection, job_id: int, *allowed: JobStatus) -> JobStatus:
     """Return a job's status, or raise JobStateError if it is not one of those allowed."""
     status = _read_job_status(connection, job_id)
     if status not in allowed:
@@ -486,10 +493,37 @@ def _require_status(connection: sqlite3.Connection, job_id: int, *allowed: JobSt
     return status
 
 
-def _refuse_revert(connection: sqlite3.Connection, job_id: int) -> None:
+def require_started(connection: sqlite3.Connection, job_id: int, *allowed: JobStatus) -> None:
+    """Raise JobStateError if a job is not in one of the allowed states, or never started."""
+    status = require_status(connection, job_id, *allowed)
+    (started_at,) = connection.execute(
+        "SELECT started_at FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if started_at is None:
+        raise JobStateError(f"job {job_id} was {status} before it started")
+
+
+def require_action(connection: sqlite3.Connection, job_id: int, required: JobAction) -> None:
+    """Raise JobError if an existing job has another action."""
     (action,) = connection.execute("SELECT action FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if action != JobAction.BLOCK:
-        raise JobError(f"job {job_id} is a {action} job, not a block job")
+    if action != required:
+        raise JobError(f"job {job_id} is a {action} job, not a {required} job")
+
+
+def refuse_active_revert(connection: sqlite3.Connection, job_id: int) -> None:
+    """Raise JobStateError if an active revert targets this job."""
+    active_revert = connection.execute(
+        """
+        SELECT id, status FROM jobs
+        WHERE reverts_job_id = ? AND status IN ('queued', 'running', 'cancelling')
+        """,
+        (job_id,),
+    ).fetchone()
+    if active_revert is not None:
+        revert_job_id, status = active_revert
+        raise JobStateError(
+            f"job {job_id} is being reverted by job {revert_job_id}, which is {status}"
+        )
 
 
 def _choose_record_created_at(connection: sqlite3.Connection, now: datetime) -> str:
