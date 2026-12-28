@@ -1,7 +1,7 @@
 """Tests for sending batches and recording their results."""
 
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,14 @@ import pytest
 from fake_clock import FakeClock
 from fake_pds import BLOCK, FakePds, Fault, ReceivedRequest
 
-from bluesky_blocker.batches import Batch, JobCompleted, NothingToDo, Wait, build_next_batch
+from bluesky_blocker.batches import (
+    Batch,
+    JobCompleted,
+    NothingToDo,
+    SizeLimits,
+    Wait,
+    build_next_batch,
+)
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, POINTS_PER_CREATE
 from bluesky_blocker.jobs import (
@@ -23,6 +30,7 @@ from bluesky_blocker.jobs import (
     cancel_job,
     list_items,
     preview_accounts,
+    resume_job,
     start_job,
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
@@ -64,9 +72,14 @@ SIGN_IN = "com.atproto.server.createSession"
 DEFAULT_CAPS = Caps(hourly=DEFAULT_HOURLY_CAP, daily=DEFAULT_DAILY_CAP)
 TWO_BLOCKS = 2 * POINTS_PER_CREATE
 
+# How a settled batch ended.
+APPLIED = Settled(outcome=BatchOutcome.APPLIED)
+RATE_LIMITED = Settled(outcome=BatchOutcome.RATE_LIMITED)
+REJECTED = Settled(outcome=BatchOutcome.REJECTED)
+
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
-# More steps than any batch in these tests needs.
+# More steps than any batch or job in these tests needs.
 MAXIMUM_STEPS = 50
 
 
@@ -81,10 +94,23 @@ class Worker:
         self.session = Session(
             client, clock, pds=pds.origin, did=pds.did, app_password=pds.app_password
         )
+        self.size_limits = SizeLimits()
         self.session.get_access_token()
 
+    def run(self) -> None:
+        """Send batches until there is nothing left to do."""
+        for _ in range(MAXIMUM_STEPS):
+            match build_next_batch(self.ledger, DEFAULT_CAPS, self.size_limits, self.clock):
+                case Batch() as batch:
+                    self.finish(batch)
+                case Wait(until=until):
+                    self.clock.time = until
+                case NothingToDo():
+                    return
+        pytest.fail("the jobs never ended")
+
     def build(self) -> Batch:
-        batch = build_next_batch(self.ledger, DEFAULT_CAPS, self.clock)
+        batch = build_next_batch(self.ledger, DEFAULT_CAPS, self.size_limits, self.clock)
         assert isinstance(batch, Batch)
         return batch
 
@@ -112,6 +138,7 @@ class Worker:
         for _ in range(MAXIMUM_STEPS):
             match settlement:
                 case Settled():
+                    self.size_limits.record(batch, settlement.outcome)
                     return settlement
                 case Unsettled():
                     settlement = self.recover(batch)
@@ -234,7 +261,7 @@ def test_expired_token_does_not_fail_items(
     batch = worker.build()
     pds.expire_tokens()
 
-    assert worker.finish(batch) == Settled()
+    assert worker.finish(batch) == APPLIED
 
     assert read_statuses(ledger, job_id) == {ALICE: "applied", BOB: "applied"}
     assert pds.blocks == read_keys(batch)
@@ -249,7 +276,7 @@ def test_repeated_token_errors_wait_between_sign_ins(
     job_id = start(ledger, ALICE)
     refuse_tokens(pds, write_count=5)
 
-    assert worker.finish(worker.build()) == Settled()
+    assert worker.finish(worker.build()) == APPLIED
 
     sign_in_times = [request.time for request in pds.requests if request.method == SIGN_IN]
     waits = [(later - earlier).total_seconds() for earlier, later in pairwise(sign_in_times)]
@@ -269,7 +296,7 @@ def test_rate_limited_batch_returns_to_pending(
     job_id = start(ledger, ALICE, BOB)
     refuse_tokens(limited_pds, refused_token_count)
 
-    assert worker.finish(worker.build()) == Settled()
+    assert worker.finish(worker.build()) == RATE_LIMITED
 
     assert read_statuses(ledger, job_id) == {ALICE: "pending", BOB: "pending"}
     assert ledger.execute("SELECT DISTINCT rkey, batch_id FROM items").fetchall() == [(None, None)]
@@ -296,13 +323,13 @@ def test_restart_preserves_pds_reset_at_wait(
     ledger.close()
 
     with closing(open_ledger(tmp_path / "state.db", clock.time)) as reopened_ledger:
-        result = build_next_batch(reopened_ledger, DEFAULT_CAPS, clock)
+        result = build_next_batch(reopened_ledger, DEFAULT_CAPS, SizeLimits(), clock)
         # The caps have room, so only the server's answer explains this wait.
         assert result == Wait(until=NOW + HOUR)
         clock.time = result.until
         restarted_worker = Worker(reopened_ledger, limited_pds, clock)
         batch = restarted_worker.build()
-        assert restarted_worker.finish(batch) == Settled()
+        assert restarted_worker.finish(batch) == APPLIED
 
     assert min(read_keys(batch)) > max(read_keys(refused_batch))
     assert read_keys(batch).items() <= limited_pds.blocks.items()
@@ -319,7 +346,7 @@ def test_limit_of_a_successful_reply_delays_the_next_batch(
     start(ledger, CAROL)
     worker.finish(batch)
 
-    results = [build_next_batch(ledger, DEFAULT_CAPS, clock) for _ in range(2)]
+    results = [build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock) for _ in range(2)]
 
     assert results == [JobCompleted(job_id=batch.job_id), Wait(until=NOW + HOUR)]
 
@@ -388,7 +415,9 @@ def test_resend_waits_for_room_in_the_caps(
     # An earlier batch uses the points, because a request with a refused token uses none.
     earlier_job = start(ledger, CAROL, DAVE)
     worker.finish(worker.build())
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == JobCompleted(job_id=earlier_job)
+    assert build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock) == JobCompleted(
+        job_id=earlier_job
+    )
     start(ledger, ALICE, BOB)
     batch = worker.build()
     pds.expire_tokens()
@@ -425,7 +454,9 @@ def test_refused_tokens_of_an_earlier_batch_cause_no_wait(
     first_job = start(ledger, ALICE)
     refuse_tokens(pds, write_count=3)
     worker.finish(worker.build())
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == JobCompleted(job_id=first_job)
+    assert build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock) == JobCompleted(
+        job_id=first_job
+    )
     start(ledger, BOB)
     refuse_tokens(pds, write_count=1)
 
@@ -433,10 +464,16 @@ def test_refused_tokens_of_an_earlier_batch_cause_no_wait(
 
 
 @pytest.mark.parametrize(
-    ("responses", "expected_status"),
+    ("responses", "settlement", "expected_status"),
     [
-        pytest.param([], "applied", id="written"),
-        pytest.param([httpx.Response(429)], "pending", id="rate-limited"),
+        pytest.param([], APPLIED, "applied", id="written"),
+        pytest.param([httpx.Response(429)], RATE_LIMITED, "pending", id="rate-limited"),
+        pytest.param(
+            [httpx.Response(400, json={"error": "InvalidRequest"})],
+            REJECTED,
+            "failed",
+            id="rejected",
+        ),
     ],
 )
 def test_cancelling_job_sends_nothing_after_its_batch_is_settled(
@@ -445,6 +482,7 @@ def test_cancelling_job_sends_nothing_after_its_batch_is_settled(
     clock: FakeClock,
     worker: Worker,
     responses: list[httpx.Response],
+    settlement: Settled,
     expected_status: str,
 ) -> None:
     job_id = start(ledger, ALICE)
@@ -457,13 +495,13 @@ def test_cancelling_job_sends_nothing_after_its_batch_is_settled(
     clock.time = NOW + MINUTE
     pds.fail_next(*responses)
 
-    assert worker.attempt(worker.build_resend(batch)) == Settled()
+    assert worker.finish(worker.build_resend(batch)) == settlement
 
     job = ledger.execute("SELECT status, finished_at FROM jobs").fetchone()
     assert job == ("cancelled", to_microseconds(NOW + MINUTE))
     assert read_statuses(ledger, job_id) == {ALICE: expected_status}
     clock.time = NOW + DAY
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == NothingToDo()
+    assert build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock) == NothingToDo()
 
 
 LIMIT_HEADERS = {
@@ -558,7 +596,7 @@ def test_create_found_after_timeout_is_applied(
     batch = worker.build()
     pds.fail_next(Fault.DROP_RESPONSE)
 
-    assert worker.finish(batch) == Settled()
+    assert worker.finish(batch) == APPLIED
 
     assert read_statuses(ledger, job_id) == {ALICE: "applied", BOB: "applied"}
     assert pds.blocks == read_keys(batch)
@@ -572,7 +610,7 @@ def test_uncertain_create_batch_is_resent_unchanged(
     batch = worker.build()
     pds.fail_next(Fault.DROP_REQUEST)
 
-    assert worker.finish(batch) == Settled()
+    assert worker.finish(batch) == APPLIED
 
     first_write, resend = read_writes(pds)
     assert resend.body == first_write.body
@@ -604,7 +642,7 @@ def test_late_first_attempt_creates_no_duplicates(
     if method is not None and number is not None:
         act_before(pds, method, number, pds.carry_out_held_request)
 
-    assert worker.finish(batch) == Settled()
+    assert worker.finish(batch) == APPLIED
     if pds.held_requests:
         assert pds.carry_out_held_request().status_code == 500
 
@@ -623,7 +661,7 @@ def test_rate_limited_resend_keeps_its_record_keys(
     refuse_tokens(limited_pds, refused_token_count)
     limited_pds.fail_next(Fault.DROP_REQUEST)
 
-    assert worker.finish(batch) == Settled()
+    assert worker.finish(batch) == APPLIED
 
     assert read_outcomes(ledger) == [
         "uncertain",
@@ -678,7 +716,7 @@ def test_manual_unblock_during_an_uncertain_batch_does_not_loop(
     pds.delete_record(BLOCK, alice_key)
 
     assert settlement == Unsettled()
-    assert worker.finish_after_restart() == Settled()
+    assert worker.finish_after_restart() == APPLIED
 
     assert len(read_writes(pds)) == 1
     assert read_statuses(ledger, job_id) == {
@@ -700,7 +738,7 @@ def test_restart_settles_the_batch_in_flight(
         send_batch(worker.repository, worker.session, batch, worker.session.get_access_token())
 
     # The ledger looks the same in both cases.
-    assert Worker(ledger, pds, clock).finish_after_restart() == Settled()
+    assert Worker(ledger, pds, clock).finish_after_restart() == APPLIED
 
     assert read_outcomes(ledger) == ([None] if was_sent else [None, "applied"])
     assert pds.blocks == read_keys(batch)
@@ -714,7 +752,7 @@ def test_unsettled_batch_is_loaded_as_it_was_built(
     start(ledger, DAVE, CAROL, BOB, ALICE)
     start(ledger, BOB)
     worker.finish(worker.build())
-    build_next_batch(ledger, DEFAULT_CAPS, clock)
+    build_next_batch(ledger, DEFAULT_CAPS, SizeLimits(), clock)
     batch = worker.build()
     assert load_unsettled_batch(ledger) == batch
 
@@ -750,7 +788,7 @@ def test_failed_read_does_not_count_as_a_missing_record(
         worker.recover(batch)
 
     assert read_statuses(ledger, job_id) == {ALICE: "in_flight", BOB: "in_flight"}
-    assert worker.recover(batch) == Settled()
+    assert worker.recover(batch) == APPLIED
     assert read_statuses(ledger, job_id) == {ALICE: "reverted", BOB: "applied"}
 
 
@@ -800,7 +838,7 @@ def test_failed_requests_in_a_row_wait_longer(
 
     pds.before_request = fail_write
 
-    assert worker.finish(worker.build()) == Settled()
+    assert worker.finish(worker.build()) == APPLIED
 
     times = [request.time for request in read_writes(pds)]
     waits = [(later - earlier).total_seconds() for earlier, later in pairwise(times)]
@@ -832,25 +870,190 @@ def test_cancelling_job_finishes_an_uncertain_batch(
 
     assert worker.attempt(batch) == Unsettled()
     assert read_job_status(ledger, job_id) == "cancelling"
-    assert worker.finish_after_restart() == Settled()
+    assert worker.finish_after_restart() == APPLIED
 
     assert read_job_status(ledger, job_id) == "cancelled"
     assert read_statuses(ledger, job_id) == {ALICE: "applied"}
 
 
-@pytest.mark.parametrize("is_written", [False, True])
-def test_rejected_batch_is_not_resent(
-    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker, is_written: bool
+# Rejected batches
+
+
+def reject_accounts(pds: FakePds, errors: Mapping[str, str]) -> None:
+    """Reject each batch that has one of these accounts, with the error of the first one."""
+
+    def reject_write(request: ReceivedRequest) -> None:
+        if request.method != WRITE:
+            return
+        subjects = [write["value"]["subject"] for write in request.body["writes"]]
+        names = [errors[did] for did in subjects if did in errors]
+        if names:
+            pds.fail_next(httpx.Response(400, json={"error": names[0]}))
+
+    pds.before_request = reject_write
+
+
+def make_dids(count: int) -> list[str]:
+    return [f"did:web:account-{number}.example" for number in range(count)]
+
+
+def read_requests(ledger: sqlite3.Connection) -> list[tuple[int, str]]:
+    """Return the size and the outcome of every request, in the order sent."""
+    rows = ledger.execute("SELECT points, outcome FROM batches ORDER BY id")
+    return [(points // POINTS_PER_CREATE, outcome) for points, outcome in rows]
+
+
+@pytest.mark.parametrize("bad_position", [0, 130, 199])
+def test_rejected_batch_isolates_the_bad_record(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker, bad_position: int
+) -> None:
+    dids = make_dids(500)
+    bad_did = dids[bad_position]
+    pds.refused_subjects.add(bad_did)
+    job_id = start(ledger, *dids)
+
+    worker.run()
+
+    assert read_statuses(ledger, job_id) == dict.fromkeys(dids, "applied") | {bad_did: "failed"}
+    errors = ledger.execute("SELECT error FROM items WHERE status = 'failed'").fetchall()
+    assert errors == [("InvalidRequest",)]
+    assert sorted(pds.blocks.values()) == sorted(set(dids) - {bad_did})
+    assert read_job_status(ledger, job_id) == "completed"
+    requests = read_requests(ledger)
+    after_the_bad_record = requests[requests.index((1, "rejected")) + 1 :]
+    assert after_the_bad_record[:2] == [(1, "applied"), (200, "applied")]
+
+
+@pytest.mark.parametrize(
+    ("is_cancelled", "expected_job"),
+    [
+        (False, ("failed", "InvalidRequest", to_microseconds(NOW + MINUTE))),
+        (True, ("cancelled", None, to_microseconds(NOW + MINUTE))),
+    ],
+)
+def test_repeated_rejections_fail_the_job(
+    ledger: sqlite3.Connection,
+    pds: FakePds,
+    clock: FakeClock,
+    worker: Worker,
+    is_cancelled: bool,
+    expected_job: tuple[str, str | None, int],
+) -> None:
+    dids = make_dids(8)
+    pds.refused_subjects.update(dids)
+    job_id = start(ledger, *dids)
+    while list(read_statuses(ledger, job_id).values()).count("failed") < 4:
+        worker.finish(worker.build())
+    assert read_job_status(ledger, job_id) == "running"
+
+    batch = worker.build()
+    if is_cancelled:
+        cancel_job(ledger, job_id, NOW)
+    clock.time = NOW + MINUTE
+    assert worker.finish(batch) == REJECTED
+
+    job = ledger.execute("SELECT status, error, finished_at FROM jobs").fetchone()
+    assert job == expected_job
+    assert list(read_statuses(ledger, job_id).values()) == ["failed"] * 5 + ["pending"] * 3
+    result = build_next_batch(ledger, DEFAULT_CAPS, worker.size_limits, clock)
+    assert result == NothingToDo()
+
+
+def test_resume_retries_failed_items(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    dids = make_dids(8)
+    pds.refused_subjects.update(dids)
+    job_id = start(ledger, *dids)
+    worker.run()
+    assert read_job_status(ledger, job_id) == "failed"
+    refused_keys = {key for (key,) in ledger.execute("SELECT rkey FROM items") if key is not None}
+    pds.refused_subjects.clear()
+
+    resume_job(ledger, job_id)
+    worker.run()
+
+    assert read_job_status(ledger, job_id) == "completed"
+    assert read_statuses(ledger, job_id) == dict.fromkeys(dids, "applied")
+    assert ledger.execute("SELECT DISTINCT error FROM items").fetchall() == [(None,)]
+    assert min(pds.blocks) > max(refused_keys)
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected_status"),
+    [
+        pytest.param(["Refused"] * 4, "completed", id="too-few"),
+        pytest.param(["Refused"] * 4 + [None] + ["Refused"] * 4, "completed", id="one-written"),
+        pytest.param(["Refused"] * 4 + ["Other"] + ["Refused"] * 4, "completed", id="other-error"),
+        pytest.param(["Refused"] * 4 + ["Other"] * 5, "failed", id="second-error-repeated"),
+    ],
+)
+def test_only_the_same_error_in_a_row_fails_the_job(
+    ledger: sqlite3.Connection,
+    pds: FakePds,
+    worker: Worker,
+    errors: list[str | None],
+    expected_status: str,
+) -> None:
+    dids = make_dids(len(errors))
+    reject_accounts(
+        pds, {did: name for did, name in zip(dids, errors, strict=True) if name is not None}
+    )
+    job_id = start(ledger, *dids)
+
+    worker.run()
+
+    assert read_job_status(ledger, job_id) == expected_status
+
+
+def test_rejections_before_a_restart_still_count(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    dids = make_dids(8)
+    pds.refused_subjects.update(dids)
+    job_id = start(ledger, *dids)
+    while list(read_statuses(ledger, job_id).values()).count("failed") < 3:
+        worker.finish(worker.build())
+    # This request is rejected, but the worker stops before it reads the records.
+    assert worker.attempt(worker.build()) == Unsettled()
+
+    restarted_worker = Worker(ledger, pds, clock)
+    assert restarted_worker.finish_after_restart() == REJECTED
+    restarted_worker.run()
+
+    assert read_job_status(ledger, job_id) == "failed"
+    assert list(read_statuses(ledger, job_id).values()) == ["failed"] * 5 + ["pending"] * 3
+    errors = ledger.execute("SELECT DISTINCT error FROM items WHERE status = 'failed'")
+    assert errors.fetchall() == [("InvalidRequest",)]
+
+
+def test_rejected_batch_returns_to_pending_and_waits_for_the_rate_limit(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    job_id = start(ledger, ALICE, BOB)
+    pds.refused_subjects.add(BOB)
+
+    assert worker.finish(worker.build()) == REJECTED
+
+    assert read_statuses(ledger, job_id) == {ALICE: "pending", BOB: "pending"}
+    assert ledger.execute("SELECT DISTINCT rkey, batch_id FROM items").fetchall() == [(None, None)]
+    caps = Caps(hourly=TWO_BLOCKS, daily=DEFAULT_DAILY_CAP)
+    result = build_next_batch(ledger, caps, worker.size_limits, clock)
+    assert result == Wait(until=NOW + HOUR)
+
+
+def test_rejected_batch_that_exists_is_applied(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
 ) -> None:
     job_id = start(ledger, ALICE)
     batch = worker.build()
     pds.fail_next(httpx.Response(400, json={"error": "InvalidRequest"}))
     worker.attempt(batch)
+
     # An earlier request can have written the batch, although this one was rejected.
-    existing_keys = frozenset(read_keys(batch) if is_written else ())
+    settlement = settle_from_records(
+        ledger, batch, frozenset(read_keys(batch)), DEFAULT_CAPS, clock
+    )
 
-    settlement = settle_from_records(ledger, batch, existing_keys, DEFAULT_CAPS, clock)
-
-    assert settlement == (Settled() if is_written else Unsettled())
-    expected_status = "applied" if is_written else "in_flight"
-    assert read_statuses(ledger, job_id) == {ALICE: expected_status}
+    assert settlement == APPLIED
+    assert read_statuses(ledger, job_id) == {ALICE: "applied"}

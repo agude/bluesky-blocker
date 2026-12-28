@@ -320,6 +320,21 @@ def test_blocked_account_that_is_followed_later_no_longer_waits_for_its_block(
     assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "already_blocked"}
 
 
+def test_failed_account_that_is_followed_later_is_not_retried(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB)
+    set_item_status(ledger, job_id, "failed", FIRST_KEY)
+    ledger.execute("UPDATE items SET error = 'InvalidRequest'")
+    set_job_status(ledger, job_id, "failed")
+
+    exclude_again(ledger, make_lists(followed={ALICE}))
+    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "failed"}
+    errors = ledger.execute("SELECT error FROM items ORDER BY id").fetchall()
+    assert errors == [(None,), ("InvalidRequest",)]
+
+    resume_job(ledger, job_id)
+    assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
+
+
 def test_followed_account_that_is_unfollowed_later_stays_excluded(
     ledger: sqlite3.Connection,
 ) -> None:
@@ -583,6 +598,30 @@ def test_resumed_job_is_queued_with_its_original_times(
 
     assert started_job["status"] == "queued"
     assert read_job(ledger, job_id) == started_job
+
+
+def test_resume_returns_only_the_failed_items_of_the_job(ledger: sqlite3.Connection) -> None:
+    jobs = [preview_dids(ledger, ALICE, BOB, CAROL, DAVE) for _ in range(2)]
+    for job_id in jobs:
+        set_item_status(ledger, job_id, "failed", FIRST_KEY)
+        ledger.execute("UPDATE items SET error = 'InvalidRequest' WHERE job_id = ?", (job_id,))
+        for did, status in ((BOB, "applied"), (CAROL, "reverted")):
+            ledger.execute(
+                "UPDATE items SET status = ?, error = NULL WHERE job_id = ? AND subject_did = ?",
+                (status, job_id, did),
+            )
+        set_job_status(ledger, job_id, "failed")
+    resumed_job, other_job = jobs
+
+    resume_job(ledger, resumed_job)
+
+    unchanged = {BOB: "applied", CAROL: "reverted"}
+    assert read_outcomes(ledger, resumed_job) == {ALICE: "pending", DAVE: "pending"} | unchanged
+    assert read_outcomes(ledger, other_job) == {ALICE: "failed", DAVE: "failed"} | unchanged
+    rows = ledger.execute(
+        "SELECT rkey, batch_id, error FROM items WHERE status = 'pending'"
+    ).fetchall()
+    assert rows == [(None, None, None)] * 2
 
 
 def test_resume_refuses_a_job_that_never_started(ledger: sqlite3.Connection) -> None:

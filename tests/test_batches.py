@@ -14,6 +14,7 @@ from bluesky_blocker.batches import (
     Batch,
     JobCompleted,
     NothingToDo,
+    SizeLimits,
     UnsettledBatchError,
     Wait,
     build_next_batch,
@@ -27,8 +28,8 @@ from bluesky_blocker.jobs import (
     preview_accounts,
     start_job,
 )
-from bluesky_blocker.ledger import bind_owner, open_ledger
-from bluesky_blocker.limits import Caps, LimitHeaders
+from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
+from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps, LimitHeaders
 from bluesky_blocker.repository import BlockCreate
 from bluesky_blocker.tid import next_record_key
 
@@ -48,6 +49,9 @@ FRANK = "did:plc:frank"
 DEFAULT_CAPS = Caps(hourly=DEFAULT_HOURLY_CAP, daily=DEFAULT_DAILY_CAP)
 # A batch has at most two accounts, and the next batch must wait for an hour.
 TWO_PER_HOUR = Caps(hourly=2 * POINTS_PER_CREATE, daily=DEFAULT_DAILY_CAP)
+
+# No batch was rejected, so every job can send full batches.
+NO_SIZE_LIMITS = SizeLimits()
 
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
@@ -134,7 +138,7 @@ def add_batch(
 
 def build(ledger: sqlite3.Connection, clock: FakeClock, caps: Caps = DEFAULT_CAPS) -> Batch:
     """Build a batch, and fail if there is a reason not to."""
-    result = build_next_batch(ledger, caps, clock)
+    result = build_next_batch(ledger, caps, NO_SIZE_LIMITS, clock)
     assert isinstance(result, Batch)
     return result
 
@@ -150,7 +154,7 @@ def run_jobs(
     """Run until there is nothing to do, and return every batch and completion in order."""
     results: list[Batch | JobCompleted] = []
     while True:
-        result = build_next_batch(ledger, caps, clock)
+        result = build_next_batch(ledger, caps, NO_SIZE_LIMITS, clock)
         match result:
             case Batch():
                 results.append(result)
@@ -237,7 +241,7 @@ def test_no_batch_is_built_while_one_is_unsettled(
     saved_tables = [read_table(ledger, table) for table in ("jobs", "items", "batches")]
 
     with pytest.raises(UnsettledBatchError, match=f"job {unsettled_job}"):
-        build_next_batch(ledger, DEFAULT_CAPS, clock)
+        build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock)
 
     assert [read_table(ledger, table) for table in ("jobs", "items", "batches")] == saved_tables
     apply_batch(ledger, unsettled_batch)
@@ -318,11 +322,13 @@ def test_job_whose_accounts_are_all_blocked_completes_without_a_batch(
     ledger.execute("UPDATE jobs SET status = 'completed' WHERE id = ?", (earlier_job,))
     clock.time = NOW + HOUR
 
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == JobCompleted(job_id=job_id)
+    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == JobCompleted(
+        job_id=job_id
+    )
 
     job = ledger.execute("SELECT status, finished_at FROM jobs WHERE id = ?", (job_id,)).fetchone()
     assert job == ("completed", to_microseconds(NOW + HOUR))
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == NothingToDo()
+    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == NothingToDo()
     assert read_table(ledger, "batches") == []
 
 
@@ -352,7 +358,7 @@ def test_only_a_queued_or_running_job_is_built(
     ledger.execute("UPDATE jobs SET status = ?, started_at = ?", (status, started_at))
     saved_jobs = read_table(ledger, "jobs")
 
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == NothingToDo()
+    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == NothingToDo()
 
     assert read_table(ledger, "jobs") == saved_jobs
 
@@ -366,7 +372,7 @@ def test_revert_jobs_are_left_alone(ledger: sqlite3.Connection, clock: FakeClock
     start_revert(ledger, target_job)
     saved_tables = [read_table(ledger, table) for table in ("jobs", "items")]
 
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == NothingToDo()
+    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == NothingToDo()
 
     assert [read_table(ledger, table) for table in ("jobs", "items")] == saved_tables
 
@@ -384,7 +390,7 @@ def test_requests_of_every_job_and_outcome_count_toward_the_cap(
     add_batch(ledger, earlier_job, NOW - 20 * MINUTE, outcome="uncertain")
     saved_batches = read_table(ledger, "batches")
 
-    result = build_next_batch(ledger, TWO_PER_HOUR, clock)
+    result = build_next_batch(ledger, TWO_PER_HOUR, NO_SIZE_LIMITS, clock)
 
     assert result == Wait(until=NOW + 30 * MINUTE)
     assert read_table(ledger, "batches") == saved_batches
@@ -403,7 +409,7 @@ def test_requests_of_the_last_day_count_toward_the_daily_cap(
     start(ledger, BOB)
     one_per_day = Caps(hourly=POINTS_PER_CREATE, daily=POINTS_PER_CREATE)
 
-    assert build_next_batch(ledger, one_per_day, clock) == Wait(until=NOW + HOUR)
+    assert build_next_batch(ledger, one_per_day, NO_SIZE_LIMITS, clock) == Wait(until=NOW + HOUR)
 
 
 def test_requests_with_a_refused_token_use_no_points(
@@ -426,7 +432,7 @@ def test_newest_response_decides_the_wait_for_a_reset(
     add_batch(ledger, job_id, NOW - 2 * MINUTE, limit=earlier_limit)
     add_batch(ledger, job_id, NOW - MINUTE, limit=newest_limit)
 
-    assert build_next_batch(ledger, DEFAULT_CAPS, clock) == Wait(until=reset_at)
+    assert build_next_batch(ledger, DEFAULT_CAPS, NO_SIZE_LIMITS, clock) == Wait(until=reset_at)
 
 
 def test_build_reads_the_job_status_and_time_after_it_waits_for_the_ledger(
@@ -451,3 +457,56 @@ def test_build_reads_the_job_status_and_time_after_it_waits_for_the_ledger(
     assert batch.job_id == longer_job
     sent_at = ledger.execute("SELECT sent_at FROM batches").fetchone()
     assert sent_at == (to_microseconds(NOW + MINUTE),)
+
+
+def make_batch(job_id: int, size: int) -> Batch:
+    write = BlockCreate(key="synthetic", subject_did=ALICE, created_at="synthetic")
+    return Batch(batch_id=1, job_id=job_id, writes=(write,) * size)
+
+
+def isolate(size_limits: SizeLimits, bad_position: int) -> list[int]:
+    """Send a full batch with one bad record until it is alone, and return the batch sizes."""
+    job_id = 1
+    sizes = []
+    first = 0
+    for _ in range(2 * MAXIMUM_BATCH_SIZE):
+        size = min(size_limits.get(job_id), MAXIMUM_BATCH_SIZE - first)
+        sizes.append(size)
+        is_rejected = first <= bad_position < first + size
+        outcome = BatchOutcome.REJECTED if is_rejected else BatchOutcome.APPLIED
+        size_limits.record(make_batch(job_id, size), outcome)
+        if is_rejected and size == 1:
+            return sizes
+        if not is_rejected:
+            first += size
+    pytest.fail("the bad record was never alone")
+
+
+def test_one_bad_record_is_isolated_in_few_requests() -> None:
+    request_counts = [
+        len(isolate(SizeLimits(), position)) for position in range(MAXIMUM_BATCH_SIZE)
+    ]
+
+    assert max(request_counts) == 10
+
+
+def test_size_limit_ends_with_the_first_batch_written_after_a_bad_record() -> None:
+    size_limits = SizeLimits()
+    isolate(size_limits, bad_position=0)
+
+    # The next record may be bad too, so it is sent alone.
+    assert size_limits.get(1) == 1
+    size_limits.record(make_batch(1, 1), BatchOutcome.APPLIED)
+
+    assert size_limits.get(1) == MAXIMUM_BATCH_SIZE
+
+
+def test_size_limit_changes_only_for_the_job_and_only_with_proof() -> None:
+    size_limits = SizeLimits()
+    size_limits.record(make_batch(1, 40), BatchOutcome.REJECTED)
+    assert (size_limits.get(1), size_limits.get(2)) == (20, MAXIMUM_BATCH_SIZE)
+
+    size_limits.record(make_batch(1, 20), BatchOutcome.RATE_LIMITED)
+    size_limits.record(make_batch(2, 40), BatchOutcome.APPLIED)
+
+    assert (size_limits.get(1), size_limits.get(2)) == (20, MAXIMUM_BATCH_SIZE)

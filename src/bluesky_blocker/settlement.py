@@ -32,6 +32,8 @@ from bluesky_blocker.xrpc import ExpiredTokenError, RateLimitedError, RejectedEr
 _WROTE_NOTHING = frozenset(
     {BatchOutcome.RATE_LIMITED, BatchOutcome.TOKEN_REFUSED, BatchOutcome.REJECTED}
 )
+# This many items rejected alone in a row, with the same error, show that the job is the problem.
+_MAXIMUM_REPEATED_REJECTIONS = 5
 # After these, the same request may work later. A rate limit has its own time to wait for.
 _FAILURES = frozenset({None, BatchOutcome.UNCERTAIN, BatchOutcome.TOKEN_REFUSED})
 
@@ -54,17 +56,25 @@ class Reply:
     """The result of one request to write a batch.
 
     `limit` is None if the response had no limit headers. `problem` describes a failure
-    without naming an account or a token, and is None if there was none.
+    without naming an account or a token, and is None if there was none. `error` is the XRPC
+    error name of a rejection, and is None for every other outcome.
     """
 
     outcome: BatchOutcome
     limit: LimitHeaders | None
     problem: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class Settled:
-    """No item of the batch is in flight any more. Another batch can be built."""
+    """No item of the batch is in flight any more. Another batch can be built.
+
+    The outcome is that of the whole batch: applied, rate limited, or rejected. Pass it to
+    `SizeLimits.record`, or a rejected batch would be built again as it was.
+    """
+
+    outcome: BatchOutcome
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -108,7 +118,12 @@ def send_batch(repository: Repository, session: Session, batch: Batch, token: st
         outcome = _classify_error(error)
         if outcome == BatchOutcome.TOKEN_REFUSED:
             session.discard_access_token()
-        return Reply(outcome=outcome, limit=error.limit, problem=str(error))
+        return Reply(
+            outcome=outcome,
+            limit=error.limit,
+            problem=str(error),
+            error=error.name if isinstance(error, RejectedError) else None,
+        )
     return Reply(outcome=BatchOutcome.APPLIED, limit=limit)
 
 
@@ -147,7 +162,7 @@ def settle_batch(
         else:
             _return_to_pending(connection, batch)
         finish_cancellation(connection, batch.job_id, now)
-        return Settled()
+        return Settled(outcome=reply.outcome)
 
 
 def load_unsettled_batch(connection: sqlite3.Connection) -> Batch | None:
@@ -200,8 +215,8 @@ def settle_from_records(
     """Settle a batch whose result was unknown, from the keys of its records that exist.
 
     If one record exists, the whole batch was written, and the user has removed the others. If
-    none exists, the batch must be sent again, unless the server rejected it. Then it stays
-    unsettled, because it would only be rejected again.
+    none exists, the batch must be sent again, unless the server rejected it. Then its items
+    return to pending for a smaller batch, or a single item fails.
 
     Raises StaleBatchError, and changes nothing, if the batch has changed since it was read.
     """
@@ -213,11 +228,16 @@ def settle_from_records(
             _mark_reverted(connection, {write.key for write in batch.writes} - existing_keys)
             _mark_applied(connection, batch)
             finish_cancellation(connection, batch.job_id, now)
-            return Settled()
+            return Settled(outcome=BatchOutcome.APPLIED)
 
         latest = _read_attempts(connection, batch)[0]
         if latest.outcome == BatchOutcome.REJECTED:
-            return Unsettled()
+            if len(batch.writes) == 1:
+                _fail_item(connection, batch, now)
+            else:
+                _return_to_pending(connection, batch)
+            finish_cancellation(connection, batch.job_id, now)
+            return Settled(outcome=BatchOutcome.REJECTED)
         return ResendNeeded(wait_until=_find_resend_time(connection, batch, caps, now))
 
 
@@ -269,10 +289,12 @@ def _record_reply(connection: sqlite3.Connection, batch: Batch, reply: Reply) ->
     limit = reply.limit
     connection.execute(
         """
-        UPDATE batches SET outcome = ?, limit_remaining = ?, limit_reset_at = ? WHERE id = ?
+        UPDATE batches SET outcome = ?, error = ?, limit_remaining = ?, limit_reset_at = ?
+        WHERE id = ?
         """,
         (
             reply.outcome,
+            reply.error,
             None if limit is None else limit.remaining,
             None if limit is None else to_microseconds(limit.reset_at),
             batch.batch_id,
@@ -365,3 +387,50 @@ def _return_to_pending(connection: sqlite3.Connection, batch: Batch) -> None:
         """,
         (batch.job_id,),
     )
+
+
+def _fail_item(connection: sqlite3.Connection, batch: Batch, now: datetime) -> None:
+    """Give up the only item of a rejected batch, and its job if this keeps happening.
+
+    A cancelling job does not fail, because it is about to be cancelled.
+    """
+    (error,) = connection.execute(
+        """
+        SELECT error FROM batches WHERE id = ?
+        """,
+        (batch.batch_id,),
+    ).fetchone()
+    connection.execute(
+        """
+        UPDATE items SET status = 'failed', error = ? WHERE job_id = ? AND status = 'in_flight'
+        """,
+        (error, batch.job_id),
+    )
+    if _count_repeated_rejections(connection, batch.job_id) >= _MAXIMUM_REPEATED_REJECTIONS:
+        connection.execute(
+            """
+            UPDATE jobs SET status = 'failed', error = ?, finished_at = ?
+            WHERE id = ? AND status = 'running'
+            """,
+            (error, to_microseconds(now), batch.job_id),
+        )
+
+
+def _count_repeated_rejections(connection: sqlite3.Connection, job_id: int) -> int:
+    """Count the latest failed items of a job with the same error, since its last written batch.
+
+    A written batch leaves items that are applied, or reverted if the user removed the block.
+    """
+    rows = connection.execute(
+        """
+        SELECT error FROM items
+        WHERE job_id = :job_id AND status = 'failed' AND batch_id > (
+            SELECT coalesce(max(batch_id), 0) FROM items
+            WHERE job_id = :job_id AND status IN ('applied', 'reverted')
+        )
+        ORDER BY batch_id DESC
+        """,
+        {"job_id": job_id},
+    )
+    errors = [error for (error,) in rows]
+    return len(list(takewhile(lambda error: error == errors[0], errors)))

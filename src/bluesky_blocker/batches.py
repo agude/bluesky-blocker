@@ -10,8 +10,9 @@ from datetime import datetime, timedelta
 
 from bluesky_blocker.clock import Clock, from_microseconds, to_microseconds
 from bluesky_blocker.config import POINTS_PER_CREATE
-from bluesky_blocker.ledger import transaction
+from bluesky_blocker.ledger import BatchOutcome, transaction
 from bluesky_blocker.limits import (
+    MAXIMUM_BATCH_SIZE,
     Caps,
     LimitHeaders,
     SentBatch,
@@ -60,10 +61,48 @@ class NothingToDo:
     """No block job is queued or running."""
 
 
+class SizeLimits:
+    """The largest batch that each job may send, to find a record that the server refuses.
+
+    A rejection does not say which record is the problem, so smaller batches must show it. The
+    items are always sent in the same order. The refused record is therefore among the first
+    items of the job, as many as the rejected batch had, less those written since. Half of
+    them go into the next batch.
+
+    An item rejected alone keeps the limit at 1, because the next record may be refused for
+    the same reason. The first batch written after it ends the limit.
+
+    The limits are only in memory. After a restart, a job starts with a full batch again and
+    repeats the search, which costs requests but changes no result.
+    """
+
+    def __init__(self) -> None:
+        self._suspect_counts: dict[int, int] = {}
+
+    def get(self, job_id: int) -> int:
+        """Return the most items that the next batch of a job may have."""
+        suspect_count = self._suspect_counts.get(job_id)
+        if suspect_count is None:
+            return MAXIMUM_BATCH_SIZE
+        return max(1, suspect_count // 2)
+
+    def record(self, batch: Batch, outcome: BatchOutcome) -> None:
+        """Take the result of every settled batch into account."""
+        size = len(batch.writes)
+        if outcome == BatchOutcome.REJECTED:
+            self._suspect_counts[batch.job_id] = size
+        elif outcome == BatchOutcome.APPLIED:
+            suspect_count = self._suspect_counts.pop(batch.job_id, 0) - size
+            if suspect_count > 0:
+                self._suspect_counts[batch.job_id] = suspect_count
+
+
 BuildResult = Batch | Wait | JobCompleted | NothingToDo
 
 
-def build_next_batch(connection: sqlite3.Connection, caps: Caps, clock: Clock) -> BuildResult:
+def build_next_batch(
+    connection: sqlite3.Connection, caps: Caps, size_limits: SizeLimits, clock: Clock
+) -> BuildResult:
     """Take the next items of the shortest block job, if the rate limit has room for them.
 
     Raises UnsettledBatchError, and changes nothing, if any job has items in flight.
@@ -82,7 +121,7 @@ def build_next_batch(connection: sqlite3.Connection, caps: Caps, clock: Clock) -
             _complete_job(connection, job_id, now)
             return JobCompleted(job_id=job_id)
 
-        size = choose_batch_size(items_left, POINTS_PER_CREATE, caps)
+        size = choose_batch_size(min(items_left, size_limits.get(job_id)), POINTS_PER_CREATE, caps)
         history = read_history(connection, now)
         send_time = find_next_send_time(history, size * POINTS_PER_CREATE, caps, now)
         if send_time > now:

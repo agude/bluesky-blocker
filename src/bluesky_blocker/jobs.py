@@ -129,7 +129,8 @@ def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) ->
 
     Call this in a transaction. It never returns an item to pending, so a job does not grow
     after the user confirmed its size. It includes cancelled and failed jobs, because
-    `resume_job` continues them without classifying their accounts.
+    `resume_job` continues them without classifying their accounts. For the same reason, it
+    includes failed items, which `resume_job` sends again.
 
     It also replaces already_blocked, in finished jobs too. A revert hands a shared block to
     an item with that reason, so an account that the user follows now must not keep it.
@@ -139,7 +140,7 @@ def apply_new_exclusions(connection: sqlite3.Connection, lists: AccountLists) ->
         SELECT id FROM jobs
         WHERE action = 'block' AND started_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM items WHERE job_id = jobs.id
-                AND (status = 'pending' OR exclusion = 'already_blocked')
+                AND (status IN ('pending', 'failed') OR exclusion = 'already_blocked')
         )
         """
     ).fetchall()
@@ -303,7 +304,7 @@ def finish_cancellation(connection: sqlite3.Connection, job_id: int, now: dateti
 
 
 def resume_job(connection: sqlite3.Connection, job_id: int) -> None:
-    """Queue a cancelled or failed job again, to continue with its pending items.
+    """Queue a cancelled or failed job again, to continue with its pending and failed items.
 
     The job keeps its start time and the `createdAt` of its records.
 
@@ -320,6 +321,13 @@ def resume_job(connection: sqlite3.Connection, job_id: int) -> None:
         connection.execute(
             "UPDATE jobs SET status = ?, finished_at = NULL, error = NULL WHERE id = ?",
             (JobStatus.QUEUED, job_id),
+        )
+        connection.execute(
+            """
+            UPDATE items SET status = 'pending', error = NULL, rkey = NULL, batch_id = NULL
+            WHERE job_id = ? AND status = 'failed'
+            """,
+            (job_id,),
         )
 
 
@@ -390,9 +398,11 @@ def _classify(
     *,
     can_return_to_pending: bool,
 ) -> None:
-    """Decide again about the items of a block job that are pending or skipped.
+    """Decide again about the items of a block job.
 
-    If items cannot return to pending, only pending and already_blocked items can change.
+    If items can return to pending, those that are pending or skipped can change. Otherwise
+    those that are pending, failed, or already_blocked can change, but only to a reason to
+    leave them out.
     """
     items = connection.execute(
         """
@@ -400,7 +410,7 @@ def _classify(
         WHERE job_id = :job_id AND operation = 'create'
             AND (
                 status = 'pending' OR exclusion = 'already_blocked'
-                OR (status = 'skipped' AND :can_return_to_pending)
+                OR status = iif(:can_return_to_pending, 'skipped', 'failed')
             )
         """,
         {"job_id": job_id, "can_return_to_pending": can_return_to_pending},
@@ -419,7 +429,9 @@ def _classify(
             continue
         if exclusion != old_exclusion:
             changes.append((_choose_status(exclusion), exclusion, item_id))
-    connection.executemany("UPDATE items SET status = ?, exclusion = ? WHERE id = ?", changes)
+    connection.executemany(
+        "UPDATE items SET status = ?, exclusion = ?, error = NULL WHERE id = ?", changes
+    )
 
 
 def _choose_status(exclusion: Exclusion | None) -> ItemStatus:

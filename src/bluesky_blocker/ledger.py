@@ -173,6 +173,7 @@ _SCHEMA = (
     # Each row is one request. A resend has its own row, which names the request before it.
     # A row without an outcome was sent, or was about to be, and its result is unknown.
     # Resends can leave several of these, so only items in flight show an unsettled batch.
+    # The error is the XRPC error name of a rejection.
     f"""
     CREATE TABLE batches (
         id INTEGER PRIMARY KEY,
@@ -181,8 +182,10 @@ _SCHEMA = (
         sent_at INTEGER NOT NULL,
         points INTEGER NOT NULL CHECK (points > 0),
         outcome TEXT CHECK (outcome IN ({_list_values(BatchOutcome)})),
+        error TEXT,
         limit_remaining INTEGER,
         limit_reset_at INTEGER,
+        CHECK ((outcome IS 'rejected') = (error IS NOT NULL)),
         CHECK ((limit_remaining IS NULL) = (limit_reset_at IS NULL))
     ) STRICT
     """,
