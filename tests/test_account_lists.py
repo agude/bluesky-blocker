@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FOLLOW, FakePds, ReceivedRequest
+from fake_pds import BLOCK, FOLLOW, FakePds, ReceivedRequest, give_up
 
 from bluesky_blocker.account_lists import reconcile_ledger, reconcile_started_jobs
 from bluesky_blocker.clock import from_microseconds
@@ -24,7 +24,7 @@ from bluesky_blocker.jobs import (
 from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.repository import Repository
 from bluesky_blocker.tid import next_record_key
-from bluesky_blocker.xrpc import UncertainError
+from bluesky_blocker.xrpc import UncertainError, XrpcError
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 # The worker's records are newer than those made by hand, so a listing returns them first.
@@ -71,14 +71,16 @@ def start(ledger: sqlite3.Connection, *dids: str) -> int:
     return job_id
 
 
-def apply_items(ledger: sqlite3.Connection, pds: FakePds, job_id: int) -> dict[str, str]:
+def apply_items(
+    ledger: sqlite3.Connection, pds: FakePds, job_id: int, now: datetime = LATER
+) -> dict[str, str]:
     """Write a job's pending items as the worker would, and return the key for each DID."""
     dids = [item.did for item in list_items(ledger, job_id) if item.status == "pending"]
     keys: dict[str, str] = {}
     (last_key,) = ledger.execute("SELECT max(rkey) FROM items").fetchone()
     for did in dids:
         assert did is not None
-        last_key = keys[did] = next_record_key(LATER, last_key)
+        last_key = keys[did] = next_record_key(now, last_key)
         pds.add_record(BLOCK, last_key, {"$type": BLOCK, "subject": did})
         ledger.execute(
             "UPDATE items SET status = 'applied', rkey = ? WHERE job_id = ? AND subject_did = ?",
@@ -118,7 +120,7 @@ def test_reload_marks_externally_unblocked_items_reverted(
     keys = apply_items(ledger, pds, job_id)
     pds.delete_record(BLOCK, keys[ALICE])
 
-    lists = reconcile_ledger(ledger, open_repository(pds))
+    lists = reconcile_ledger(ledger, open_repository(pds), give_up)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "reverted", BOB: "applied"}
     rows = ledger.execute("SELECT subject_did, rkey, note FROM items").fetchall()
@@ -137,7 +139,7 @@ def test_blocks_written_during_a_listing_are_not_marked_reverted(
     job_id = start(ledger, ALICE)
     act_before_page(pds, BLOCK, 2, lambda: apply_items(ledger, pds, job_id))
 
-    lists = reconcile_ledger(ledger, open_repository(pds))
+    lists = reconcile_ledger(ledger, open_repository(pds), give_up)
 
     assert ALICE not in lists.block_records.values()
     assert read_outcomes(ledger, job_id) == {ALICE: "applied"}
@@ -157,7 +159,7 @@ def test_deleted_record_in_an_old_page_does_not_count_as_blocked(
 
     act_before_page(pds, BLOCK, 2, revert)
 
-    lists = reconcile_ledger(ledger, open_repository(pds))
+    lists = reconcile_ledger(ledger, open_repository(pds), give_up)
 
     assert lists.block_records[key] == ALICE
     assert read_outcomes(ledger, preview(ledger, ALICE, lists=lists)) == {ALICE: "pending"}
@@ -170,7 +172,7 @@ def test_reload_excludes_a_newly_followed_account_from_a_cancelled_job(
     cancel_job(ledger, job_id, NOW)
     pds.follow(ALICE)
 
-    reconcile_started_jobs(ledger, open_repository(pds), NOW)
+    reconcile_started_jobs(ledger, open_repository(pds), NOW, give_up)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
 
@@ -183,10 +185,10 @@ def test_block_removed_after_its_page_was_read_is_found_by_the_next_listing(
     key = apply_items(ledger, pds, job_id)[ALICE]
     act_before_page(pds, BLOCK, 2, lambda: pds.delete_record(BLOCK, key))
 
-    reconcile_ledger(ledger, open_repository(pds))
+    reconcile_ledger(ledger, open_repository(pds), give_up)
     assert read_outcomes(ledger, job_id) == {ALICE: "applied"}
 
-    reconcile_ledger(ledger, open_repository(pds))
+    reconcile_ledger(ledger, open_repository(pds), give_up)
     assert read_outcomes(ledger, job_id) == {ALICE: "reverted"}
 
 
@@ -200,7 +202,7 @@ def test_applied_keys_are_saved_after_the_follows_are_listed(
 
     act_before_page(pds, FOLLOW, 1, block_and_unblock)
 
-    reconcile_ledger(ledger, open_repository(pds))
+    reconcile_ledger(ledger, open_repository(pds), give_up)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "reverted"}
 
@@ -214,7 +216,7 @@ def test_record_without_a_readable_subject_is_still_a_live_key(
         pds.delete_record(BLOCK, keys[did])
         pds.add_record(BLOCK, keys[did], value)
 
-    lists = reconcile_ledger(ledger, open_repository(pds))
+    lists = reconcile_ledger(ledger, open_repository(pds), give_up)
 
     assert lists.block_records == {}
     assert read_outcomes(ledger, job_id) == {ALICE: "applied", BOB: "applied"}
@@ -243,22 +245,59 @@ def test_revert_during_a_listing_keeps_its_own_results(
     # The keys are already saved, but the listing does not have the record.
     act_before_page(pds, BLOCK, 1, revert)
 
-    reconcile_ledger(ledger, open_repository(pds))
+    reconcile_ledger(ledger, open_repository(pds), give_up)
 
     rows = ledger.execute("SELECT operation, status, note FROM items ORDER BY id").fetchall()
     assert rows == [("create", "reverted", "synthetic revert"), ("delete", "applied", None)]
 
 
+def test_changes_before_a_failed_page_is_read_again_are_found(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock
+) -> None:
+    old_job = start(ledger, ALICE, CAROL)
+    old_keys = apply_items(ledger, pds, old_job)
+    # These fill the first page, so that the records of the job are on the second one.
+    clock.time = LATER + timedelta(hours=1)
+    last_key_of_page, *_ = block_other_accounts(pds, PAGE_SIZE)
+    new_job = start(ledger, BOB)
+    act_before_page(pds, BLOCK, 2, lambda: pds.fail_next(httpx.Response(500)))
+    failure_counts: list[int] = []
+
+    def change_records(error: XrpcError, failure_count: int) -> None:
+        failure_counts.append(failure_count)
+        apply_items(ledger, pds, new_job, clock.time + timedelta(minutes=1))
+        pds.delete_record(BLOCK, old_keys[ALICE])
+        # The next page still begins after this key.
+        pds.delete_record(BLOCK, last_key_of_page)
+
+    lists = reconcile_ledger(ledger, open_repository(pds), change_records)
+
+    assert failure_counts == [1]
+    assert lists.block_records.keys() >= {last_key_of_page, old_keys[CAROL]}
+    assert set(lists.block_records.values()).isdisjoint({ALICE, BOB})
+    assert read_outcomes(ledger, old_job) == {ALICE: "reverted", CAROL: "applied"}
+    assert read_outcomes(ledger, new_job) == {BOB: "applied"}
+    assert read_outcomes(ledger, preview(ledger, ALICE, BOB, CAROL, lists=lists)) == {
+        ALICE: "pending",
+        BOB: "already_blocked",
+        CAROL: "already_blocked",
+    }
+
+
+def reconcile_as_command(ledger: sqlite3.Connection, repository: Repository) -> None:
+    reconcile_ledger(ledger, repository, give_up)
+
+
 def reconcile_as_worker(ledger: sqlite3.Connection, repository: Repository) -> None:
-    reconcile_started_jobs(ledger, repository, NOW)
+    reconcile_started_jobs(ledger, repository, NOW, give_up)
 
 
-@pytest.mark.parametrize("reconcile", [reconcile_ledger, reconcile_as_worker])
+@pytest.mark.parametrize("reconcile", [reconcile_as_command, reconcile_as_worker])
 @pytest.mark.parametrize(("collection", "page"), [(FOLLOW, 1), (BLOCK, 1), (BLOCK, 2)])
 def test_failed_listing_changes_nothing(
     ledger: sqlite3.Connection,
     pds: FakePds,
-    reconcile: Callable[[sqlite3.Connection, Repository], object],
+    reconcile: Callable[[sqlite3.Connection, Repository], None],
     collection: str,
     page: int,
 ) -> None:
@@ -282,11 +321,11 @@ def test_only_the_worker_records_when_the_listing_began(
     block_other_accounts(pds, 1)
     repository = open_repository(pds)
 
-    reconcile_ledger(ledger, repository)
+    reconcile_ledger(ledger, repository, give_up)
     assert ledger.execute("SELECT listed_at FROM ledger_meta").fetchone() == (None,)
 
     began_at = clock.time
-    reconcile_started_jobs(ledger, repository, began_at)
+    reconcile_started_jobs(ledger, repository, began_at, give_up)
     assert clock.time > began_at
     (listed_at,) = ledger.execute("SELECT listed_at FROM ledger_meta").fetchone()
     assert from_microseconds(listed_at) == began_at
@@ -297,7 +336,7 @@ def test_each_page_is_reported(ledger: sqlite3.Connection, pds: FakePds) -> None
     pds.follow(CAROL)
     counts: list[int] = []
 
-    reconcile_ledger(ledger, open_repository(pds), counts.append)
-    reconcile_started_jobs(ledger, open_repository(pds), NOW, counts.append)
+    reconcile_ledger(ledger, open_repository(pds), give_up, counts.append)
+    reconcile_started_jobs(ledger, open_repository(pds), NOW, give_up, counts.append)
 
     assert counts == [1, PAGE_SIZE, PAGE_SIZE + 1] * 2

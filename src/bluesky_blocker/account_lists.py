@@ -13,6 +13,7 @@ from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.jobs import AccountLists, apply_new_exclusions
 from bluesky_blocker.ledger import transaction
 from bluesky_blocker.repository import BLOCK_COLLECTION, Record, Repository
+from bluesky_blocker.xrpc import XrpcError
 
 _FOLLOW_COLLECTION = "app.bsky.graph.follow"
 
@@ -20,20 +21,21 @@ _FOLLOW_COLLECTION = "app.bsky.graph.follow"
 def reconcile_ledger(
     connection: sqlite3.Connection,
     repository: Repository,
+    wait_to_retry: Callable[[XrpcError, int], None],
     on_page: Callable[[int], None] | None = None,
 ) -> AccountLists:
     """List the account's follows and blocks, and mark the blocks that are gone.
 
     An item whose block was removed outside the ledger becomes reverted. Pass the result to a
-    function that classifies a job. `on_page` works as in `Repository.list_records`, first
-    for the follows and then for the blocks.
+    function that classifies a job. `wait_to_retry` and `on_page` work as in
+    `Repository.list_records`, first for the follows and then for the blocks.
 
     Raises XrpcError, and changes nothing, if a listing fails.
     """
-    follows = repository.list_records(_FOLLOW_COLLECTION, on_page)
+    follows = repository.list_records(_FOLLOW_COLLECTION, wait_to_retry, on_page)
     # Before the blocks are listed, because the listing misses a block that is written later.
     applied_keys = _read_applied_keys(connection)
-    blocks = repository.list_records(BLOCK_COLLECTION, on_page)
+    blocks = repository.list_records(BLOCK_COLLECTION, wait_to_retry, on_page)
     with transaction(connection):
         _mark_reverted(connection, applied_keys - {block.key for block in blocks})
     return AccountLists(
@@ -46,6 +48,7 @@ def reconcile_started_jobs(
     connection: sqlite3.Connection,
     repository: Repository,
     now: datetime,
+    wait_to_retry: Callable[[XrpcError, int], None],
     on_page: Callable[[int], None] | None = None,
 ) -> None:
     """Reconcile the ledger, and leave out more accounts of every started block job.
@@ -56,7 +59,7 @@ def reconcile_started_jobs(
 
     Raises XrpcError, and changes nothing, if a listing fails.
     """
-    lists = reconcile_ledger(connection, repository, on_page)
+    lists = reconcile_ledger(connection, repository, wait_to_retry, on_page)
     with transaction(connection):
         apply_new_exclusions(connection, lists)
         connection.execute("UPDATE ledger_meta SET listed_at = ?", (to_microseconds(now),))

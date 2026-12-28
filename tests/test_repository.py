@@ -2,15 +2,22 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from typing import Any
 
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FOLLOW, FakePds, Fault, ReceivedRequest
+from fake_pds import BLOCK, FOLLOW, FakePds, Fault, ReceivedRequest, give_up
 
 from bluesky_blocker.limits import LimitHeaders
-from bluesky_blocker.repository import BlockCreate, BlockDelete, Record, Repository
+from bluesky_blocker.repository import (
+    MAXIMUM_PAGE_FAILURES,
+    BlockCreate,
+    BlockDelete,
+    Record,
+    Repository,
+)
 from bluesky_blocker.tid import next_record_key
 from bluesky_blocker.xrpc import (
     ExpiredTokenError,
@@ -96,7 +103,7 @@ def send_writes(
 def test_listing_returns_every_record_newest_first(pds: FakePds, count: int) -> None:
     keys = block_accounts(pds, count)
 
-    records = open_repository(pds).list_records(BLOCK)
+    records = open_repository(pds).list_records(BLOCK, give_up)
 
     assert [record.key for record in records] == keys[::-1]
     assert {record.key: record.value["subject"] for record in records} == pds.blocks
@@ -108,14 +115,10 @@ def test_listing_ends_only_on_an_empty_page(pds: FakePds) -> None:
     pds.add_record(BLOCK, THIRD_KEY, make_block(CAROL))
     pds.fail_next(httpx.Response(200, json=make_page(THIRD_KEY)))
 
-    records = open_repository(pds).list_records(BLOCK)
+    records = open_repository(pds).list_records(BLOCK, give_up)
 
     assert [record.key for record in records] == [THIRD_KEY, SECOND_KEY, FIRST_KEY]
-    assert [request.parameters.get("cursor") for request in pds.requests] == [
-        None,
-        THIRD_KEY,
-        FIRST_KEY,
-    ]
+    assert read_cursors(pds) == [None, THIRD_KEY, FIRST_KEY]
 
 
 @pytest.mark.parametrize("failed_page", [1, 2, 3])
@@ -129,7 +132,7 @@ def test_listing_ends_only_on_an_empty_page(pds: FakePds) -> None:
         pytest.param(lambda: httpx.Response(403), RejectedError, id="rejected"),
     ],
 )
-def test_failed_page_discards_the_listing(
+def test_listing_ends_at_a_failed_page_if_the_caller_gives_up(
     pds: FakePds,
     failed_page: int,
     make_fault: Callable[[], Fault | httpx.Response],
@@ -145,11 +148,50 @@ def test_failed_page_discards_the_listing(
     pds.before_request = fail_one_page
 
     with pytest.raises(expected_error):
-        repository.list_records(BLOCK)
+        repository.list_records(BLOCK, give_up)
 
     assert len(pds.requests) == failed_page
     # The next listing begins again at the newest record.
-    assert len(repository.list_records(BLOCK)) == PAGE_SIZE + 1
+    assert len(repository.list_records(BLOCK, give_up)) == PAGE_SIZE + 1
+
+
+def test_failed_page_is_read_again_until_it_fails_too_often(pds: FakePds) -> None:
+    keys = block_accounts(pds, PAGE_SIZE + 1)
+    failures: list[tuple[type[XrpcError], int]] = []
+
+    def try_again(error: XrpcError, failure_count: int) -> None:
+        failures.append((type(error), failure_count))
+
+    # Every page fails as often as it may.
+    allowed_failures = MAXIMUM_PAGE_FAILURES - 1
+    failures_left = dict.fromkeys([None, keys[1], keys[0]], allowed_failures)
+
+    def fail_page(request: ReceivedRequest) -> None:
+        cursor = request.parameters.get("cursor")
+        if failures_left[cursor] > 0:
+            failures_left[cursor] -= 1
+            pds.fail_next(Fault.DROP_REQUEST)
+
+    pds.before_request = fail_page
+    repository = open_repository(pds)
+
+    records = repository.list_records(BLOCK, try_again)
+
+    assert [record.key for record in records] == keys[::-1]
+    assert [cursor for cursor, _ in groupby(read_cursors(pds))] == [None, keys[1], keys[0]]
+    counts = list(range(1, MAXIMUM_PAGE_FAILURES))
+    assert failures == [(UncertainError, count) for count in counts * 3]
+
+    failures.clear()
+    failures_left[keys[1]] = MAXIMUM_PAGE_FAILURES
+    with pytest.raises(UncertainError):
+        repository.list_records(BLOCK, try_again)
+    assert failures == [(UncertainError, count) for count in counts]
+
+
+def read_cursors(pds: FakePds) -> list[str | None]:
+    """Return where each page began that was requested."""
+    return [request.parameters.get("cursor") for request in pds.requests]
 
 
 def make_page(*keys: str, **changes: object) -> dict[str, object]:
@@ -190,7 +232,7 @@ def test_malformed_page_is_an_error(pds: FakePds, page: dict[str, object]) -> No
     pds.fail_next(httpx.Response(200, json=page))
 
     with pytest.raises(UncertainError):
-        open_repository(pds).list_records(BLOCK)
+        open_repository(pds).list_records(BLOCK, give_up)
 
 
 @pytest.mark.parametrize(
@@ -206,14 +248,14 @@ def test_repeated_page_is_an_error(pds: FakePds, keys: list[str]) -> None:
     pds.fail_next(httpx.Response(200, json=page), httpx.Response(200, json=page))
 
     with pytest.raises(UncertainError, match="repeats"):
-        open_repository(pds).list_records(BLOCK)
+        open_repository(pds).list_records(BLOCK, give_up)
 
 
 def test_listing_reports_each_page(pds: FakePds) -> None:
     block_accounts(pds, 2 * PAGE_SIZE + 1)
     counts: list[int] = []
 
-    open_repository(pds).list_records(BLOCK, on_page=counts.append)
+    open_repository(pds).list_records(BLOCK, give_up, on_page=counts.append)
 
     assert counts == [PAGE_SIZE, 2 * PAGE_SIZE, 2 * PAGE_SIZE + 1]
 
@@ -229,7 +271,7 @@ def test_listing_sees_each_page_as_it_is_when_requested(pds: FakePds, clock: Fak
 
     pds.before_request = change_records
 
-    listed_keys = {record.key for record in open_repository(pds).list_records(BLOCK)}
+    listed_keys = {record.key for record in open_repository(pds).list_records(BLOCK, give_up)}
 
     assert newest in listed_keys - pds.blocks.keys()
     assert oldest not in listed_keys
@@ -240,7 +282,7 @@ def test_collections_are_listed_separately(pds: FakePds) -> None:
     pds.block(ALICE)
     pds.follow(BOB)
 
-    [follow] = open_repository(pds).list_records(FOLLOW)
+    [follow] = open_repository(pds).list_records(FOLLOW, give_up)
 
     assert follow.value["subject"] == BOB
 
@@ -308,7 +350,7 @@ def test_reads_send_no_token(pds: FakePds) -> None:
     pds.issue_token()
     repository = open_repository(pds)
 
-    repository.list_records(BLOCK)
+    repository.list_records(BLOCK, give_up)
     repository.get_record(BLOCK, FIRST_KEY)
 
     assert [request.token for request in pds.requests] == [None, None]

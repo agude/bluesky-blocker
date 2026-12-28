@@ -19,7 +19,7 @@ import httpx
 from fake_clock import FakeClock
 
 from bluesky_blocker.tid import next_record_key
-from bluesky_blocker.xrpc import XrpcClient
+from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
 BLOCK = "app.bsky.graph.block"
 FOLLOW = "app.bsky.graph.follow"
@@ -35,6 +35,8 @@ _ACCESS_TOKEN_LIFETIME = timedelta(hours=2)
 _REFRESH_TOKEN_LIFETIME = timedelta(days=90)
 _SIGN_INS_PER_FIVE_MINUTES = 30
 _SIGN_INS_PER_DAY = 300
+
+_HANDLE_RESOLVER = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle"
 
 # Any DID method is valid here, because the server accepts more than the service does.
 _DID_PATTERN = re.compile(r"did:[a-z]+:[A-Za-z0-9._:%-]*[A-Za-z0-9._-]")
@@ -73,6 +75,11 @@ def make_token(claims: object) -> str:
         for part in ({"typ": "JWT"}, claims)
     ]
     return ".".join([*parts, "synthetic-signature"])
+
+
+def give_up(error: XrpcError, failure_count: int) -> None:
+    """End a listing at its first failed page, instead of waiting to read the page again."""
+    raise error
 
 
 class FakePds:
@@ -391,6 +398,45 @@ class FakePds:
 
     def _make_uri(self, collection: str, key: str) -> str:
         return f"at://{self.did}/{collection}/{key}"
+
+
+class FakeBluesky(FakePds):
+    """The PDS, and the public services that lead from the account's handle to it."""
+
+    handle = "owner.example"
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        # The account that the handle belongs to, or None if it belongs to nobody.
+        self.handle_did: str | None = self.did
+        self.lookup_times: list[datetime] = []
+        # The answers to the next lookups, in place of the right ones.
+        self.lookup_answers: deque[httpx.Response] = deque()
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        address = str(request.url)
+        if address.startswith(self.origin):
+            return super()._handle(request)
+        self.lookup_times.append(self._clock.now())
+        right_answers = {
+            f"{_HANDLE_RESOLVER}?handle={self.handle}": self._resolve_handle(),
+            f"https://plc.directory/{self.did}": self._describe_account(),
+        }
+        right_answer = right_answers[address]
+        return self.lookup_answers.popleft() if self.lookup_answers else right_answer
+
+    def _resolve_handle(self) -> httpx.Response:
+        if self.handle_did is None:
+            return _make_error(400, "InvalidRequest", "Unable to resolve handle")
+        return httpx.Response(200, json={"did": self.handle_did})
+
+    def _describe_account(self) -> httpx.Response:
+        service = {
+            "id": "#atproto_pds",
+            "type": "AtprotoPersonalDataServer",
+            "serviceEndpoint": self.origin,
+        }
+        return httpx.Response(200, json={"id": self.did, "service": [service]})
 
 
 class _Collection:

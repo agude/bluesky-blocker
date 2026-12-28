@@ -11,9 +11,12 @@ from itertools import pairwise
 from typing import Any
 
 from bluesky_blocker.limits import LimitHeaders
-from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient
+from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient, XrpcError
 
 BLOCK_COLLECTION = "app.bsky.graph.block"
+
+# This many failures in a row on the same page end a listing.
+MAXIMUM_PAGE_FAILURES = 5
 
 # The most that the PDS allows.
 _PAGE_SIZE = 100
@@ -75,34 +78,38 @@ class Repository:
         return record
 
     def list_records(
-        self, collection: str, on_page: Callable[[int], None] | None = None
+        self,
+        collection: str,
+        wait_to_retry: Callable[[XrpcError, int], None],
+        on_page: Callable[[int], None] | None = None,
     ) -> list[Record]:
         """Return every record in a collection, newest first.
 
-        After each page that has records, `on_page` receives the number of records so far. If
-        a request fails or `on_page` raises, the listing stops and returns nothing.
+        After a failed page, `wait_to_retry` receives the error and the number of failures in a
+        row. It waits, and then the same page is read again. The listing ends and returns
+        nothing if a page fails `MAXIMUM_PAGE_FAILURES` times in a row, or if `wait_to_retry`
+        raises the error to give up earlier.
+
+        After each page that has records, `on_page` receives the number of records so far. It
+        can raise to end the listing.
         """
-        method = "com.atproto.repo.listRecords"
-        parameters: dict[str, str | int] = {
-            "repo": self._did,
-            "collection": collection,
-            "limit": _PAGE_SIZE,
-        }
         records: list[Record] = []
+        cursor: str | None = None
+        failure_count = 0
         while True:
-            result = self._client.query(self._pds, method, parameters)
             try:
-                page = self._parse_page(result.body, collection)
-                # Keys that only ever decrease also prove that the listing ends.
-                if any(newer.key <= older.key for newer, older in pairwise(records[-1:] + page)):
-                    raise ValueError("the page repeats records or has them out of order")
-            except ValueError as error:
-                raise UncertainError(f"{method}: {error}", result.limit) from error
+                page, cursor = self._read_page(collection, cursor, records[-1:])
+            except XrpcError as error:
+                failure_count += 1
+                if failure_count == MAXIMUM_PAGE_FAILURES:
+                    raise
+                wait_to_retry(error, failure_count)
+                continue
+            failure_count = 0
             # Neither a short page nor a cursor shows whether more records follow.
             if not page:
                 return records
             records += page
-            parameters["cursor"] = result.body["cursor"]
             if on_page is not None:
                 on_page(len(records))
 
@@ -135,6 +142,31 @@ class Repository:
         is_create = isinstance(write, BlockCreate)
         uri = f"at://{self._did}/{BLOCK_COLLECTION}/{write.key}" if is_create else None
         return bool(result.get("uri") == uri)
+
+    def _read_page(
+        self, collection: str, cursor: str | None, last_records: list[Record]
+    ) -> tuple[list[Record], str | None]:
+        """Return the page that begins after a cursor, and the cursor for the next one.
+
+        `last_records` has the last record before the page, or none for the first page.
+        """
+        method = "com.atproto.repo.listRecords"
+        parameters: dict[str, str | int] = {
+            "repo": self._did,
+            "collection": collection,
+            "limit": _PAGE_SIZE,
+        }
+        if cursor is not None:
+            parameters["cursor"] = cursor
+        result = self._client.query(self._pds, method, parameters)
+        try:
+            page = self._parse_page(result.body, collection)
+            # Keys that only ever decrease also prove that the listing ends.
+            if any(newer.key <= older.key for newer, older in pairwise(last_records + page)):
+                raise ValueError("the page repeats records or has them out of order")
+        except ValueError as error:
+            raise UncertainError(f"{method}: {error}", result.limit) from error
+        return page, result.body.get("cursor")
 
     def _parse_page(self, body: dict[str, Any], collection: str) -> list[Record]:
         """Read the records of a page, and check that only an empty page has no cursor."""
