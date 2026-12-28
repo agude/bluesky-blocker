@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fake_clock import FakeClock
 
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.xrpc import (
@@ -15,6 +16,8 @@ from bluesky_blocker.xrpc import (
     XrpcClient,
     XrpcError,
 )
+
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 ALICE = "did:plc:alice"
 DAVE = "did:web:dave.example"
@@ -31,18 +34,8 @@ OTHER_SERVICE = {
 }
 
 
-class StoppedClock:
-    """A clock that never moves, so nothing waits."""
-
-    def now(self) -> datetime:
-        return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-
-    def sleep(self, seconds: float) -> None:
-        pass
-
-
 def make_client(handler: Callable[[httpx.Request], httpx.Response]) -> XrpcClient:
-    return XrpcClient(StoppedClock(), httpx.MockTransport(handler))
+    return XrpcClient(FakeClock(NOW), httpx.MockTransport(handler))
 
 
 def answer(status: int, body: object) -> XrpcClient:

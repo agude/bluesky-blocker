@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from fake_clock import FakeClock
 
 import bluesky_blocker
 from bluesky_blocker.limits import LimitHeaders
@@ -42,20 +43,6 @@ LIMIT_HEADERS = {
 Handler = Callable[[httpx.Request], httpx.Response]
 
 
-class FakeClock:
-    """A clock that moves only when something sleeps or a test sets it."""
-
-    def __init__(self) -> None:
-        self.time = NOW
-
-    def now(self) -> datetime:
-        return self.time
-
-    def sleep(self, seconds: float) -> None:
-        assert seconds >= 0
-        self.time += timedelta(seconds=seconds)
-
-
 class DroppedBody(httpx.SyncByteStream):
     """A response body whose connection fails after the first bytes."""
 
@@ -65,7 +52,7 @@ class DroppedBody(httpx.SyncByteStream):
 
 
 def make_client(handler: Handler, clock: FakeClock | None = None) -> XrpcClient:
-    return XrpcClient(clock or FakeClock(), httpx.MockTransport(handler))
+    return XrpcClient(clock or FakeClock(NOW), httpx.MockTransport(handler))
 
 
 def answer(response: httpx.Response) -> XrpcClient:
@@ -411,7 +398,7 @@ def test_rate_limited_response_waits_at_least_a_minute(
 
 
 def test_reads_are_paced() -> None:
-    clock = FakeClock()
+    clock = FakeClock(NOW)
     read_times: list[datetime] = []
 
     def record_time(request: httpx.Request) -> httpx.Response:
@@ -431,7 +418,7 @@ def test_reads_are_paced() -> None:
 
 
 def test_failed_reads_are_paced() -> None:
-    clock = FakeClock()
+    clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(500), clock)
 
     for _ in range(MAXIMUM_READS_PER_SECOND + 1):
@@ -442,7 +429,7 @@ def test_failed_reads_are_paced() -> None:
 
 
 def test_slow_reads_do_not_wait() -> None:
-    clock = FakeClock()
+    clock = FakeClock(NOW)
 
     def respond_slowly(request: httpx.Request) -> httpx.Response:
         clock.time += SECOND
@@ -456,7 +443,7 @@ def test_slow_reads_do_not_wait() -> None:
 
 
 def test_clock_set_back_does_not_delay_reads() -> None:
-    clock = FakeClock()
+    clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(200, json={}), clock)
     read(client)
     clock.time = NOW - HOUR
@@ -467,7 +454,7 @@ def test_clock_set_back_does_not_delay_reads() -> None:
 
 
 def test_writes_are_not_paced() -> None:
-    clock = FakeClock()
+    clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(200, json={}), clock)
 
     read(client)
