@@ -40,7 +40,9 @@ from bluesky_blocker.jobs import (
     summarize_job,
 )
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError, open_ledger
+from bluesky_blocker.limits import Caps
 from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
+from bluesky_blocker.status import count_words, describe_job, describe_report, read_report
 from bluesky_blocker.worker import LEDGER_FILE
 from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
@@ -78,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     _add_preview_command(commands)
     _add_items_command(commands)
+    _add_status_command(commands)
     _add_choice_command(commands, "select", Choice.SELECTED)
     _add_choice_command(commands, "deselect", Choice.DESELECTED)
     _add_start_command(commands)
@@ -152,7 +155,7 @@ def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
 
 def describe_preview(summary: JobSummary) -> str:
     """Describe a preview job: what it would block, why accounts are left out, and how to start it."""
-    accounts = _count_words(summary.accounts_to_block, "account", "accounts")
+    accounts = count_words(summary.accounts_to_block, "account", "accounts")
     sections = [f"Job {summary.job_id} would block {accounts}."]
 
     left_out_lines = [
@@ -187,13 +190,13 @@ def _describe_followed(item: JobItem) -> str:
 
 def describe_revert(target_job_id: int, summary: RevertSummary) -> str:
     """Describe a revert preview: what it would delete, what other jobs keep, and how to start it."""
-    deletes = _count_words(summary.records_to_delete, "block", "blocks")
+    deletes = count_words(summary.records_to_delete, "block", "blocks")
     sections = [f"Job {summary.job_id} would delete {deletes} to revert job {target_job_id}."]
 
     if summary.records_of_other_jobs > 0:
         sections.append(f"Other jobs own {summary.records_of_other_jobs:,} of these blocks.")
     if summary.records_to_hand_over > 0:
-        kept = _count_words(summary.records_to_hand_over, "more block", "more blocks")
+        kept = count_words(summary.records_to_hand_over, "more block", "more blocks")
         sections.append(f"{kept} would stay, because other jobs block the same accounts.")
 
     sections.append(
@@ -223,6 +226,26 @@ def _run_items(arguments: argparse.Namespace, session: _Session) -> int:
     return 0
 
 
+def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    status = commands.add_parser(
+        "status", help="show every job, the rate limit, and any worker problem"
+    )
+    status.add_argument(
+        "job", metavar="JOB", type=int, nargs="?", help="show one job in detail instead"
+    )
+    status.set_defaults(handle_command=_run_status)
+
+
+def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
+    caps = Caps(hourly=session.settings.hourly_cap, daily=session.settings.daily_cap)
+    report = read_report(session.connection, caps, session.clock.now())
+    if arguments.job is None:
+        print(describe_report(report))
+    else:
+        print(describe_job(report, arguments.job))
+    return 0
+
+
 def _add_choice_command(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", name: str, choice: Choice
 ) -> None:
@@ -238,7 +261,7 @@ def _run_choice(arguments: argparse.Namespace, session: _Session) -> int:
     set_choice(connection, arguments.job, did, arguments.choice)
     # The count depends on the exclusions only, not on the followed accounts.
     count = summarize_job(connection, arguments.job, frozenset()).accounts_to_block
-    print(f"Job {arguments.job} would now block {_count_words(count, 'account', 'accounts')}.")
+    print(f"Job {arguments.job} would now block {count_words(count, 'account', 'accounts')}.")
     return 0
 
 
@@ -276,7 +299,7 @@ def _run_start(arguments: argparse.Namespace, session: _Session) -> int:
     now = session.clock.now()
     if action == JobAction.BLOCK:
         start_job(connection, job_id, current.lists, now, expected_count=arguments.expect)
-        accounts = _count_words(arguments.expect, "account", "accounts")
+        accounts = count_words(arguments.expect, "account", "accounts")
         print(f"Job {job_id} is queued to block {accounts}.")
     else:
         start_revert(
@@ -287,7 +310,7 @@ def _run_start(arguments: argparse.Namespace, session: _Session) -> int:
             listing_began_at=current.began_at,
             expected_count=arguments.expect,
         )
-        blocks = _count_words(arguments.expect, "block", "blocks")
+        blocks = count_words(arguments.expect, "block", "blocks")
         print(f"Job {job_id} is queued to delete {blocks}.")
     return 0
 
@@ -371,11 +394,6 @@ def _run_revert(arguments: argparse.Namespace, session: _Session) -> int:
 
 def _account_access(session: _Session) -> AccountAccess:
     return AccountAccess(session.connection, session.settings, session.client, session.clock, _show)
-
-
-def _count_words(count: int, singular: str, plural: str) -> str:
-    """Return a count with its noun, such as `1 account` or `1,234 accounts`."""
-    return f"{count:,} {singular if count == 1 else plural}"
 
 
 def _or_dash(value: str | None) -> str:

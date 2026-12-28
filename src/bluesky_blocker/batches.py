@@ -24,7 +24,7 @@ from bluesky_blocker.reverts import drop_unneeded_deletes
 from bluesky_blocker.tid import next_record_key
 
 # A job has only one kind of write.
-_POINTS_PER_WRITE = {JobAction.BLOCK: POINTS_PER_CREATE, JobAction.REVERT: POINTS_PER_DELETE}
+POINTS_PER_WRITE = {JobAction.BLOCK: POINTS_PER_CREATE, JobAction.REVERT: POINTS_PER_DELETE}
 
 # The longest window that `find_next_send_time` checks.
 _HISTORY_LENGTH = timedelta(hours=24)
@@ -58,7 +58,7 @@ class Batch:
     @property
     def points(self) -> int:
         """What the server charges for each request to carry out the batch."""
-        return len(self.writes) * _POINTS_PER_WRITE[self.action]
+        return len(self.writes) * POINTS_PER_WRITE[self.action]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,7 +151,7 @@ def build_next_batch(
             _complete_job(connection, job_id, now)
             return JobCompleted(job_id=job_id)
 
-        points_per_write = _POINTS_PER_WRITE[action]
+        points_per_write = POINTS_PER_WRITE[action]
         size = choose_batch_size(min(items_left, size_limits.get(job_id)), points_per_write, caps)
         history = read_history(connection, now)
         send_time = find_next_send_time(history, size * points_per_write, caps, now)
@@ -263,7 +263,7 @@ def _add_batch(
 
     batch_id = connection.execute(
         "INSERT INTO batches (job_id, sent_at, points) VALUES (?, ?, ?)",
-        (job_id, to_microseconds(now), len(writes) * _POINTS_PER_WRITE[action]),
+        (job_id, to_microseconds(now), len(writes) * POINTS_PER_WRITE[action]),
     ).lastrowid
     assert batch_id is not None
     connection.executemany(

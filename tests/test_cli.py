@@ -721,6 +721,34 @@ def test_cancelled_revert_can_be_resumed(
     assert bluesky.blocks == {}
 
 
+def test_status_prints_every_job(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    _preview_dids(tmp_path, bluesky, clock, CAROL)
+    capsys.readouterr()
+
+    assert _requests_of(bluesky, clock, tmp_path, "status") == []
+
+    assert capsys.readouterr().out == (
+        "Job 1 (block): preview, would block 2 accounts\n"
+        "Job 2 (block): preview, would block 1 account\n"
+    )
+
+
+def test_status_of_one_job(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    capsys.readouterr()
+
+    assert _requests_of(bluesky, clock, tmp_path, "status", "1") == []
+
+    assert capsys.readouterr().out == (
+        "Job 1 (block): preview, would block 2 accounts\n\nAccounts:\n  pending: 2\n"
+    )
+
+
 def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
     environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
     list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\n{BOB}\n")
@@ -730,8 +758,11 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
         assert run(list(arguments), environment, bluesky.make_client(), clock) == 0
         return [request.method for request in bluesky.requests[first_index:]]
 
+    preview_methods = command_requests("preview", "--dids", str(list_path))
+    status_methods = [*command_requests("status"), *command_requests("status", "1")]
+    assert status_methods == []
     methods = [
-        *command_requests("preview", "--dids", str(list_path)),
+        *preview_methods,
         *command_requests("items", "1"),
         *command_requests("deselect", "1", ALICE),
         *command_requests("select", "1", ALICE),
