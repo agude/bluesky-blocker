@@ -91,6 +91,16 @@ branch = true
 
 [tool.mutmut]
 source_paths = ["src/bluesky_blocker"]
-only_mutate = ["src/bluesky_blocker/exclusions.py", "src/bluesky_blocker/limits.py"]
+only_mutate = [
+    "src/bluesky_blocker/exclusions.py",
+    "src/bluesky_blocker/limits.py",
+    "src/bluesky_blocker/reverts.py",
+    "src/bluesky_blocker/settlement.py",
+]
 pytest_add_cli_args = ["-o", "addopts=", "--hypothesis-profile=ci"]
-pytest_add_cli_args_test_selection = ["tests/test_exclusions.py", "tests/test_limits.py"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_exclusions.py",
+    "tests/test_limits.py",
+    "tests/test_reverts.py",
+    "tests/test_settlement.py",
+]

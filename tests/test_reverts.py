@@ -1222,6 +1222,20 @@ def test_preview_counts_the_records_of_other_jobs(ledger: sqlite3.Connection) ->
     assert [read_items(ledger, job_id) for job_id in jobs] == saved_items
 
 
+def test_blocks_of_other_jobs_stay_unless_the_user_includes_them(
+    ledger: sqlite3.Connection, pds: FakePds
+) -> None:
+    other_job = block(ledger, ALICE, pds=pds)
+    target_job = block(ledger, ALICE, BOB, pds=pds)
+
+    summary = preview_revert(ledger, target_job, make_lists(), NOW, listing_began_at=NOW)
+    start_saved_revert(ledger, summary.job_id, expected_count=1)
+    run_jobs(ledger, pds)
+
+    assert list(pds.blocks.values()) == [ALICE]
+    assert read_outcomes(ledger, other_job) == {ALICE: "applied"}
+
+
 @pytest.mark.parametrize("exclusion", ["deselected", "following", "target_author"])
 def test_block_of_an_account_that_the_target_left_out_stays(
     ledger: sqlite3.Connection, pds: FakePds, exclusion: str
@@ -1294,9 +1308,10 @@ def test_revert_include_overlapping_refuses_a_block_in_flight(
     save_revert(ledger, unrelated_job, include_overlapping=True)
     saved_ledger = dump(ledger)
 
-    with pytest.raises(JobStateError, match=f"job {active_job} is blocking"):
+    message = f"job {active_job} is blocking .* wait until the result of its batch is known$"
+    with pytest.raises(JobStateError, match=message):
         save_revert(ledger, target_job, include_overlapping=True)
-    with pytest.raises(JobStateError, match=f"job {active_job} is blocking"):
+    with pytest.raises(JobStateError, match=message):
         start_saved_revert(ledger, waiting_revert, expected_count=0, followed={BOB})
 
     assert dump(ledger) == saved_ledger

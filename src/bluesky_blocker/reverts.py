@@ -10,6 +10,9 @@ these accounts in all other jobs that have started. The options are saved with t
 
 This module makes no requests. Its callers pass in the account's follows and blocks, and the
 time when they began to list them. See `apply_new_exclusions` for why that time matters.
+
+The SQL is in triple quotes, even when it is short, because `just mutate` does not change such
+strings. SQL ignores case, so a mutant with other case would survive every test.
 """
 
 import sqlite3
@@ -138,10 +141,10 @@ def preview_revert(
             connection, target_job_id, now, post_id=post_id, include_overlapping=include_overlapping
         )
         # Make the changes of `start_revert` that decide the count, and then undo them.
-        connection.execute("SAVEPOINT before_changes")
+        connection.execute("""SAVEPOINT before_changes""")
         apply_new_exclusions(connection, lists, listing_began_at)
         records = _give_up_accounts(connection, job_id)
-        connection.execute("ROLLBACK TO before_changes")
+        connection.execute("""ROLLBACK TO before_changes""")
     records_to_delete = [record for record in records if record.receiver is None]
     return RevertSummary(
         job_id=job_id,
@@ -178,17 +181,17 @@ def start_revert(
         require_action(connection, job_id, JobAction.REVERT)
         _require_revertible(connection, _read_target(connection, job_id))
         apply_new_exclusions(connection, lists, listing_began_at)
-        connection.execute("SAVEPOINT after_exclusions")
+        connection.execute("""SAVEPOINT after_exclusions""")
         records = _give_up_accounts(connection, job_id)
         records_to_delete = [record for record in records if record.receiver is None]
         count = len(records_to_delete)
         if count != expected_count:
-            connection.execute("ROLLBACK TO after_exclusions")
+            connection.execute("""ROLLBACK TO after_exclusions""")
         else:
             _hand_over(connection, records)
             _add_deletes(connection, job_id, records_to_delete)
             connection.execute(
-                "UPDATE jobs SET status = ?, started_at = ? WHERE id = ?",
+                """UPDATE jobs SET status = ?, started_at = ? WHERE id = ?""",
                 (JobStatus.QUEUED, to_microseconds(now), job_id),
             )
     # After the transaction, because an error inside it would discard the exclusions.
@@ -255,6 +258,9 @@ def give_up_deleted_records(connection: sqlite3.Connection, revert_job_id: int) 
     existed. Its item returns to pending. That job is never completed. It started or resumed, or
     was already cancelled or failed, while the batch was in flight, and the worker completes no
     job then. An item that a completed job has left out received the record before the batch.
+
+    Accepted: if the user has also blocked such an account by hand, that job blocks it a second
+    time, unless a new listing comes first. The ledger does not say whose block it left out.
     """
     connection.execute(
         """
@@ -290,7 +296,7 @@ def _require_revertible(connection: sqlite3.Connection, target_job_id: int) -> N
 def _find_post(connection: sqlite3.Connection, job_id: int, url: str) -> int:
     """Return the ID of a post of a block job, or raise UnknownPostError."""
     row = connection.execute(
-        "SELECT id FROM posts WHERE job_id = ? AND url = ?", (job_id, url)
+        """SELECT id FROM posts WHERE job_id = ? AND url = ?""", (job_id, url)
     ).fetchone()
     if row is None:
         raise UnknownPostError(f"job {job_id} has no post {url}")
@@ -328,7 +334,7 @@ def _add_job(
 def _read_target(connection: sqlite3.Connection, job_id: int) -> int:
     target_job_id: int
     (target_job_id,) = connection.execute(
-        "SELECT reverts_job_id FROM jobs WHERE id = ?", (job_id,)
+        """SELECT reverts_job_id FROM jobs WHERE id = ?""", (job_id,)
     ).fetchone()
     return target_job_id
 
@@ -343,7 +349,7 @@ def _give_up_accounts(connection: sqlite3.Connection, revert_job_id: int) -> lis
     """
     parameters = {"revert_job_id": revert_job_id}
     blocking_job = connection.execute(
-        f"SELECT job_id FROM items WHERE status = 'in_flight' AND id IN ({_COVERED_ITEMS})",
+        f"""SELECT job_id FROM items WHERE status = 'in_flight' AND id IN ({_COVERED_ITEMS})""",
         parameters,
     ).fetchone()
     if blocking_job is not None:
@@ -418,11 +424,11 @@ def _hand_over(connection: sqlite3.Connection, records: Iterable[_OwnedRecord]) 
     """
     handovers = [(record, record.receiver) for record in records if record.receiver is not None]
     connection.executemany(
-        "UPDATE items SET status = 'reverted', rkey = NULL WHERE id = ?",
+        """UPDATE items SET status = 'reverted', rkey = NULL WHERE id = ?""",
         ((record.owner_item_id,) for record, _ in handovers),
     )
     connection.executemany(
-        "UPDATE items SET status = 'applied', exclusion = NULL, rkey = ? WHERE id = ?",
+        """UPDATE items SET status = 'applied', exclusion = NULL, rkey = ? WHERE id = ?""",
         ((record.key, receiver.item_id) for record, receiver in handovers),
     )
     # The key finds the deletes through an index. The source tells them from the deletes of an

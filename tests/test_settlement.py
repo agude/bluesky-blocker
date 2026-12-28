@@ -1129,6 +1129,19 @@ def test_delete_found_after_timeout_is_resent(
     assert read_outcomes(ledger) == ["applied", "uncertain", "applied"]
 
 
+def test_delete_batch_that_did_nothing_is_read_once(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    """A second look is needed only if a record is missing. It takes 40 seconds for 200 records."""
+    target_job = block(worker, ALICE, BOB)
+    revert(ledger, target_job)
+    batch = worker.build()
+
+    assert find_existing_records(worker.repository, batch) == batch.keys
+
+    assert [request.method for request in pds.requests].count(READ) == 2
+
+
 def test_delete_carried_out_before_a_timeout_is_not_sent_again(
     ledger: sqlite3.Connection, pds: FakePds, worker: Worker
 ) -> None:
