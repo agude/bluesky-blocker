@@ -381,7 +381,7 @@ def test_requests_of_every_job_and_outcome_count_toward_the_cap(
     ledger.execute("UPDATE jobs SET status = 'cancelled' WHERE id <> ?", (job_id,))
     # Together these leave no room for one more block. Without either, there is room.
     add_batch(ledger, revert_job, NOW - 30 * MINUTE, outcome=None)
-    add_batch(ledger, earlier_job, NOW - 20 * MINUTE, outcome="any outcome")
+    add_batch(ledger, earlier_job, NOW - 20 * MINUTE, outcome="uncertain")
     saved_batches = read_table(ledger, "batches")
 
     result = build_next_batch(ledger, TWO_PER_HOUR, clock)
@@ -404,6 +404,16 @@ def test_requests_of_the_last_day_count_toward_the_daily_cap(
     one_per_day = Caps(hourly=POINTS_PER_CREATE, daily=POINTS_PER_CREATE)
 
     assert build_next_batch(ledger, one_per_day, clock) == Wait(until=NOW + HOUR)
+
+
+def test_requests_with_a_refused_token_use_no_points(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
+    job_id = start(ledger, ALICE)
+    for _ in range(5):
+        add_batch(ledger, job_id, NOW - MINUTE, outcome="token_refused")
+
+    assert build(ledger, clock, TWO_PER_HOUR).job_id == job_id
 
 
 def test_newest_response_decides_the_wait_for_a_reset(

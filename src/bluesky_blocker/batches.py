@@ -83,7 +83,7 @@ def build_next_batch(connection: sqlite3.Connection, caps: Caps, clock: Clock) -
             return JobCompleted(job_id=job_id)
 
         size = choose_batch_size(items_left, POINTS_PER_CREATE, caps)
-        history = _read_history(connection, now)
+        history = read_history(connection, now)
         send_time = find_next_send_time(history, size * POINTS_PER_CREATE, caps, now)
         if send_time > now:
             return Wait(until=send_time)
@@ -146,12 +146,16 @@ def _complete_job(connection: sqlite3.Connection, job_id: int, now: datetime) ->
     )
 
 
-def _read_history(connection: sqlite3.Connection, now: datetime) -> list[SentBatch]:
-    """Return every request of the last 24 hours in the order sent, whatever its result."""
+def read_history(connection: sqlite3.Connection, now: datetime) -> list[SentBatch]:
+    """Return every request of the last 24 hours that used points, in the order sent.
+
+    Bluesky charges for a request before it tries the writes, but only after it accepts the
+    token.
+    """
     rows = connection.execute(
         """
         SELECT sent_at, points, limit_remaining, limit_reset_at FROM batches
-        WHERE sent_at > ? ORDER BY id
+        WHERE sent_at > ? AND outcome IS NOT 'token_refused' ORDER BY id
         """,
         (to_microseconds(now - _HISTORY_LENGTH),),
     )

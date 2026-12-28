@@ -300,6 +300,7 @@ def test_connection_is_durable_and_shared(
         pytest.param("item_sources", SOURCE_ROW, id="repeated-source"),
         pytest.param("item_sources", SOURCE_ROW | {"kind": "mention"}, id="unknown-source-kind"),
         pytest.param("batches", BATCH_ROW | {"points": 0}, id="free-batch"),
+        pytest.param("batches", BATCH_ROW | {"outcome": "lost"}, id="unknown-outcome"),
         pytest.param("batches", BATCH_ROW | {"limit_remaining": 0}, id="limit-without-a-reset"),
     ],
 )
@@ -360,7 +361,8 @@ def test_impossible_row_is_refused(
         pytest.param("batches", BATCH_ROW | {"resend_of": BATCH}, id="resend-of-an-unknown-result"),
         pytest.param(
             "batches",
-            BATCH_ROW | {"limit_remaining": 0, "limit_reset_at": SENT_AT},
+            BATCH_ROW
+            | {"outcome": "rate_limited", "limit_remaining": 0, "limit_reset_at": SENT_AT},
             id="rate-limited-batch",
         ),
     ],

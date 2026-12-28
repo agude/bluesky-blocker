@@ -72,6 +72,21 @@ class ItemStatus(StrEnum):
     REVERTED = "reverted"
 
 
+class BatchOutcome(StrEnum):
+    """What the result of one request proved. The values are stored in the ledger.
+
+    An applied request wrote the whole batch. A request that was rate limited, refused with
+    its token, or rejected wrote nothing, although an earlier request for the same batch may
+    have. An uncertain request may have written the batch, or may still do so.
+    """
+
+    APPLIED = "applied"
+    RATE_LIMITED = "rate_limited"
+    TOKEN_REFUSED = "token_refused"
+    REJECTED = "rejected"
+    UNCERTAIN = "uncertain"
+
+
 def _list_values(values: type[StrEnum]) -> str:
     """Write the values of an enum as a list for the SQL operator IN."""
     return ", ".join(f"'{value}'" for value in values)
@@ -155,16 +170,17 @@ _SCHEMA = (
         PRIMARY KEY (item_id, post_id, kind)
     ) STRICT, WITHOUT ROWID
     """,
-    # A batch without an outcome was sent, or was about to be, and its result is unknown.
+    # Each row is one request. A resend has its own row, which names the request before it.
+    # A row without an outcome was sent, or was about to be, and its result is unknown.
     # Resends can leave several of these, so only items in flight show an unsettled batch.
-    """
+    f"""
     CREATE TABLE batches (
         id INTEGER PRIMARY KEY,
         job_id INTEGER NOT NULL REFERENCES jobs (id),
         resend_of INTEGER REFERENCES batches (id),
         sent_at INTEGER NOT NULL,
         points INTEGER NOT NULL CHECK (points > 0),
-        outcome TEXT,
+        outcome TEXT CHECK (outcome IN ({_list_values(BatchOutcome)})),
         limit_remaining INTEGER,
         limit_reset_at INTEGER,
         CHECK ((limit_remaining IS NULL) = (limit_reset_at IS NULL))
