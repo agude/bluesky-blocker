@@ -18,11 +18,13 @@ from bluesky_blocker.oauth import (
     Account,
     OAuthSession,
     PendingSignIn,
+    SessionEndedError,
     SignInError,
     WrongAddressError,
     end_session,
     finish_sign_in,
     read_code,
+    refresh_session,
     start_sign_in,
 )
 from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient
@@ -66,7 +68,7 @@ def test_sign_in_gives_a_session_of_two_weeks(
 
     assert session.account == OWNER
     assert session.issuer == server.issuer
-    assert list(server.live_refresh_tokens) == [session.refresh_token]
+    assert server.live_refresh_tokens == [session.refresh_token]
     assert session.access_expires_at == exchanged_at + timedelta(seconds=3_599)
     assert session.ends_at == exchanged_at + timedelta(weeks=2)
 
@@ -214,7 +216,7 @@ def test_wrong_session_is_ended_at_once(
 
     with pytest.raises(SignInError, match=message):
         sign_in(server, client, clock)
-    assert server.live_refresh_tokens == {}
+    assert server.live_refresh_tokens == []
     assert server.forms[-1][0] == "revoke"
 
 
@@ -285,13 +287,38 @@ def test_server_with_wrong_metadata_gets_no_request(
     assert server.forms == []
 
 
+def test_renewed_session_must_still_be_the_right_one(
+    server: FakeOAuthServer, client: XrpcClient, clock: FakeClock
+) -> None:
+    session = sign_in(server, client, clock)
+    server.token_changes = {"scope": "atproto"}
+
+    with pytest.raises(SignInError, match="permission") as error_info:
+        refresh_session(client, clock, session)
+    assert not isinstance(error_info.value, SessionEndedError)
+
+
+def test_only_a_refused_refresh_token_ends_the_session(
+    server: FakeOAuthServer, client: XrpcClient, clock: FakeClock
+) -> None:
+    session = sign_in(server, client, clock)
+    server.answers["token"] = httpx.Response(400, json={"error": "invalid_client"})
+    with pytest.raises(RejectedError, match="invalid_client"):
+        refresh_session(client, clock, session)
+
+    renewed_session = refresh_session(client, clock, session)
+    assert renewed_session.refresh_token != session.refresh_token
+    with pytest.raises(SessionEndedError):
+        refresh_session(client, clock, session)
+
+
 def test_ended_session_is_of_no_use(
     server: FakeOAuthServer, client: XrpcClient, clock: FakeClock
 ) -> None:
     session = sign_in(server, client, clock)
 
     end_session(client, clock, session)
-    assert server.live_refresh_tokens == {}
+    assert server.live_refresh_tokens == []
 
 
 def test_secrets_are_not_in_the_text_of_an_object(

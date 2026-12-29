@@ -6,7 +6,9 @@ that the fake does not model raises an ordinary exception.
 
 import json
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
@@ -25,7 +27,15 @@ from fake_pds import FakeBluesky
 
 from bluesky_blocker.xrpc import XrpcClient
 
-_KNOWN_PERMISSIONS = {"atproto", "repo:app.bsky.graph.block"}
+
+@dataclass(kw_only=True)
+class _Session:
+    """The tokens of one sign-in. Only the newest ones work."""
+
+    key: str
+    access_token: str = ""
+    access_expires_at: datetime | None = None
+    refresh_token: str = ""
 
 
 @dataclass(kw_only=True)
@@ -51,13 +61,27 @@ class FakeOAuthServer:
         self.resource: dict[str, object] = {"authorization_servers": [self.issuer]}
         # Answers to the next forms by the last part of the address, in place of the right ones.
         self.answers: dict[str, httpx.Response] = {}
-        self.live_refresh_tokens: dict[str, str] = {}
+        # Runs before each form is carried out, with the last part of its address.
+        self.before_form: Callable[[str], object] = lambda name: None
+        # The last parts of the addresses whose next answer is lost, after the form was carried out.
+        self.lost_answers: set[str] = set()
 
         self._clock = clock
         self._nonce = "nonce-1"
         self._used_proofs: set[str] = set()
         self._sign_ins: list[_SignIn] = []
         self._token_count = 0
+        self._sessions: list[_Session] = []
+        self._used_refresh_tokens: dict[str, _Session] = {}
+
+    @property
+    def live_refresh_tokens(self) -> list[str]:
+        """The refresh token of each session that has not ended."""
+        return [session.refresh_token for session in self._sessions]
+
+    def end_all_sessions(self) -> None:
+        """Do what happens when the user removes the program in Bluesky's settings."""
+        self._sessions.clear()
 
     def make_client(self) -> XrpcClient:
         """Return a new client, as after a restart."""
@@ -91,13 +115,64 @@ class FakeOAuthServer:
         address = str(request.url)
         if address == f"{self.bluesky.origin}/.well-known/oauth-protected-resource":
             return httpx.Response(200, json=self.resource)
+        if request.headers.get("Authorization", "").startswith("DPoP "):
+            response = self._answer_write(request)
+            response.headers["DPoP-Nonce"] = self._nonce
+            return response
         if not address.startswith(f"{self.issuer}/"):
             return self.bluesky._handle(request)
         if address == f"{self.issuer}/.well-known/oauth-authorization-server":
             return httpx.Response(200, json=self._describe())
         response = self._answer_form(request)
+        name = request.url.path.removeprefix("/")
+        if name in self.lost_answers and response.is_success:
+            self.lost_answers.remove(name)
+            raise httpx.ReadTimeout("synthetic timeout")
         response.headers["DPoP-Nonce"] = self._nonce
         return response
+
+    def _answer_write(self, request: httpx.Request) -> httpx.Response:
+        """Check the token and its proof, and let the PDS carry out the request."""
+        assert str(request.url).startswith(self.bluesky.origin)
+        token = request.headers["Authorization"].removeprefix("DPoP ")
+        claims, key = _read_proof(request.headers["DPoP"])
+        if claims.get("nonce") != self._nonce:
+            challenge = {"WWW-Authenticate": 'DPoP error="use_dpop_nonce"'}
+            return httpx.Response(401, json={"error": "AuthMissing"}, headers=challenge)
+        self._check_proof(claims, request)
+        assert claims["ath"] == urlsafe_b64encode(sha256(token.encode()).digest()).decode().rstrip(
+            "="
+        )
+        now = self._clock.now()
+        if not any(
+            session.access_token == token
+            and session.key == key
+            and session.access_expires_at is not None
+            and session.access_expires_at > now
+            for session in self._sessions
+        ):
+            return httpx.Response(401, json={"error": "invalid_token"})
+        headers = {
+            name: value
+            for name, value in request.headers.items()
+            if name.lower() not in ("authorization", "dpop")
+        }
+        return self.bluesky._handle(
+            httpx.Request(
+                request.method,
+                request.url,
+                headers={**headers, "Authorization": f"Bearer {self.bluesky.issue_token()}"},
+                content=request.content,
+                extensions=request.extensions,
+            )
+        )
+
+    def _check_proof(self, claims: dict[str, Any], request: httpx.Request) -> None:
+        assert claims["htm"] == "POST"
+        assert claims["htu"] == str(request.url)
+        assert claims["iat"] == int(self._clock.now().timestamp())
+        assert claims["jti"] not in self._used_proofs
+        self._used_proofs.add(claims["jti"])
 
     def _describe(self) -> dict[str, object]:
         return _change(
@@ -119,22 +194,24 @@ class FakeOAuthServer:
         claims, key = _read_proof(request.headers["DPoP"])
         if claims.get("nonce") != self._nonce:
             return _refuse("use_dpop_nonce")
-        assert claims["htm"] == "POST"
-        assert claims["htu"] == str(request.url)
-        assert claims["iat"] == int(self._clock.now().timestamp())
-        assert claims["jti"] not in self._used_proofs
-        self._used_proofs.add(claims["jti"])
+        self._check_proof(claims, request)
 
+        self.before_form(name)
         form = dict(parse_qsl(request.content.decode(), strict_parsing=True))
         self.forms.append((name, form))
         match name:
             case "par":
                 return self._accept_request(form, key)
             case "token":
+                if form["grant_type"] == "refresh_token":
+                    return self._refresh(form, key)
                 return self._exchange_code(form, key)
             case "revoke":
-                if self.live_refresh_tokens.get(form["token"]) == key:
-                    del self.live_refresh_tokens[form["token"]]
+                self._sessions = [
+                    session
+                    for session in self._sessions
+                    if (session.refresh_token, session.key) != (form["token"], key)
+                ]
                 return httpx.Response(200)
         raise AssertionError(f"the fake does not serve {request.url}")
 
@@ -171,17 +248,35 @@ class FakeOAuthServer:
             return _refuse("invalid_grant")
         sign_in.is_code_used = True
 
+        session = _Session(key=key)
+        self._sessions.append(session)
+        return self._issue_tokens(session)
+
+    def _refresh(self, form: dict[str, str], key: str) -> httpx.Response:
+        """Renew a session, or end it if its refresh token was used before."""
+        token = form["refresh_token"]
+        if token in self._used_refresh_tokens:
+            replayed_session = self._used_refresh_tokens[token]
+            self._sessions = [item for item in self._sessions if item is not replayed_session]
+            return _refuse("invalid_grant")
+        for session in self._sessions:
+            if (session.refresh_token, session.key) == (token, key):
+                self._used_refresh_tokens[token] = session
+                return self._issue_tokens(session)
+        return _refuse("invalid_grant")
+
+    def _issue_tokens(self, session: _Session) -> httpx.Response:
         self._token_count += 1
-        refresh_token = f"synthetic-refresh-{self._token_count}"
-        self.live_refresh_tokens[refresh_token] = key
-        granted = [part for part in sign_in.form["scope"].split() if part in _KNOWN_PERMISSIONS]
+        session.access_token = f"synthetic-access-{self._token_count}"
+        session.access_expires_at = self._clock.now() + timedelta(seconds=3_599)
+        session.refresh_token = f"synthetic-refresh-{self._token_count}"
         tokens = {
-            "access_token": f"synthetic-access-{self._token_count}",
-            "refresh_token": refresh_token,
+            "access_token": session.access_token,
+            "refresh_token": session.refresh_token,
             "token_type": "DPoP",
             "expires_in": 3_599,
             "sub": self.bluesky.did,
-            "scope": " ".join(granted),
+            "scope": "atproto repo:app.bsky.graph.block",
         }
         return httpx.Response(200, json=_change(tokens, self.token_changes))
 

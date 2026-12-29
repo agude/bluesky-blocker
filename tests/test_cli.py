@@ -31,17 +31,17 @@ from bluesky_blocker.cli import (
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import (
     APP_PASSWORD_VARIABLE,
+    DAILY_CAP_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
     DEFAULT_DAILY_CAP,
     DEFAULT_HOURLY_CAP,
-    HANDLE_VARIABLE,
     Settings,
     read_settings,
 )
 from bluesky_blocker.exclusions import Exclusion
 from bluesky_blocker.health import LONGEST_SILENCE
 from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize_job
-from bluesky_blocker.ledger import open_ledger
+from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
@@ -71,7 +71,10 @@ def bluesky(clock: FakeClock) -> FakeBluesky:
 
 
 def _environment(data_directory: Path) -> dict[str, str]:
-    return {HANDLE_VARIABLE: FakeBluesky.handle, DATA_DIRECTORY_VARIABLE: str(data_directory)}
+    """Return the settings for a ledger that has its account, as after the first sign-in."""
+    with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
+        bind_owner(connection, FakeBluesky.did)
+    return {DATA_DIRECTORY_VARIABLE: str(data_directory)}
 
 
 def _preview(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock, *arguments: str) -> int:
@@ -159,21 +162,6 @@ def test_preview_saves_a_candidates_file(
     with closing(open_ledger(tmp_path / LEDGER_FILE, START)) as connection:
         saved_posts = connection.execute("SELECT url, reason FROM posts ORDER BY id").fetchall()
     assert saved_posts == [(post.url, post.reason) for post in candidates.posts]
-
-
-def test_handle_that_nobody_has_is_reported(
-    tmp_path: Path,
-    bluesky: FakeBluesky,
-    clock: FakeClock,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    bluesky.handle_did = None
-
-    assert _preview(tmp_path, bluesky, clock, str(CANDIDATES_FILE)) == 1
-
-    assert capsys.readouterr().err == (
-        f"bluesky-blocker: no account has the handle {FakeBluesky.handle}\n"
-    )
 
 
 def test_preview_rejects_one_account_named_twice(
@@ -307,7 +295,7 @@ def test_invalid_file_is_rejected_before_any_request(
     assert capsys.readouterr().err.startswith("bluesky-blocker: ")
 
 
-def test_missing_handle_setting_has_no_traceback(
+def test_command_before_the_first_sign_in_has_no_traceback(
     tmp_path: Path,
     bluesky: FakeBluesky,
     clock: FakeClock,
@@ -319,7 +307,10 @@ def test_missing_handle_setting_has_no_traceback(
     status = run(["preview", "--dids", str(list_path)], environment, bluesky.make_client(), clock)
 
     assert status == 1
-    assert capsys.readouterr().err == "bluesky-blocker: BSKY_HANDLE is not set\n"
+    assert capsys.readouterr().err == (
+        "bluesky-blocker: the ledger has no account yet. "
+        "Run `bluesky-blocker sign-in HANDLE` first\n"
+    )
 
 
 def test_unexpected_error_is_not_hidden(
@@ -855,15 +846,19 @@ def test_status_of_one_job(
 def test_healthcheck_follows_the_heartbeat(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _command(tmp_path, bluesky, clock, "healthcheck") == 1
+    def check_health() -> int:
+        environment = {DATA_DIRECTORY_VARIABLE: str(tmp_path)}
+        return run(["healthcheck"], environment, bluesky.make_client(), clock)
+
+    assert check_health() == 1
     assert capsys.readouterr().err == "bluesky-blocker: The worker has never run.\n"
 
     _check_in(tmp_path, clock)
-    assert _command(tmp_path, bluesky, clock, "healthcheck") == 0
+    assert check_health() == 0
     assert capsys.readouterr() == ("", "")
 
     clock.time += LONGEST_SILENCE + timedelta(seconds=1)
-    assert _command(tmp_path, bluesky, clock, "healthcheck") == 1
+    assert check_health() == 1
     assert capsys.readouterr().err == (
         "bluesky-blocker: The worker is not running. It last checked in at 2026-12-28 12:00 UTC.\n"
     )
@@ -1091,7 +1086,9 @@ def test_json_errors_have_names_and_numbers(
     assert fail("preview", "--dids", str(tmp_path / "missing")) == {
         "error": {"name": "file_unavailable"}
     }
-    assert fail("status", settings={HANDLE_VARIABLE: ""}) == {"error": {"name": "invalid_settings"}}
+    assert fail("status", settings={DAILY_CAP_VARIABLE: "many"}) == {
+        "error": {"name": "invalid_settings"}
+    }
 
 
 def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
@@ -1167,12 +1164,14 @@ def test_worker_command_runs_the_worker_and_shows_only_its_messages(
 
 
 @pytest.mark.usefixtures("package_logger")
-def test_worker_without_a_password_does_not_start(
+def test_worker_with_a_wrong_setting_does_not_start(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _command(tmp_path, bluesky, clock, "worker") == 1
+    environment = {**_environment(tmp_path), DAILY_CAP_VARIABLE: "many"}
 
-    assert capsys.readouterr().err == f"bluesky-blocker: {APP_PASSWORD_VARIABLE} is not set\n"
+    assert run(["worker"], environment, bluesky.make_client(), clock) == 1
+
+    assert DAILY_CAP_VARIABLE in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("package_logger")

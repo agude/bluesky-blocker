@@ -17,10 +17,9 @@ from bluesky_blocker.cli import run
 from bluesky_blocker.config import (
     APP_PASSWORD_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
-    HANDLE_VARIABLE,
     read_settings,
 )
-from bluesky_blocker.ledger import open_ledger
+from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.rebuild import (
     RebuildError,
     RebuiltJob,
@@ -71,7 +70,10 @@ class _StopWhenIdle:
 
 
 def _environment(data_directory: Path) -> dict[str, str]:
-    return {HANDLE_VARIABLE: FakeBluesky.handle, DATA_DIRECTORY_VARIABLE: str(data_directory)}
+    """Return the settings for a ledger that has its account, as after the first sign-in."""
+    with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
+        bind_owner(connection, FakeBluesky.did)
+    return {DATA_DIRECTORY_VARIABLE: str(data_directory)}
 
 
 def _command(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock, *arguments: str) -> int:

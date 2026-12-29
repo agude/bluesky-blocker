@@ -14,13 +14,10 @@ from bluesky_blocker.config import (
     read_settings,
 )
 
-HANDLE = "alice.example"
-
 
 def test_supplied_values_are_read() -> None:
     settings = read_settings(
         {
-            "BSKY_HANDLE": HANDLE,
             "BSKY_APP_PASSWORD": "synthetic-password",
             "BLUESKY_BLOCKER_HOURLY_CAP": "120",
             "BLUESKY_BLOCKER_DAILY_CAP": "900",
@@ -29,7 +26,6 @@ def test_supplied_values_are_read() -> None:
         }
     )
 
-    assert settings.handle == HANDLE
     assert settings.app_password == "synthetic-password"
     assert settings.hourly_cap == 120
     assert settings.daily_cap == 900
@@ -53,23 +49,14 @@ def test_supplied_values_are_read() -> None:
         ),
     ],
 )
-def test_only_the_handle_is_required(optional_variables: dict[str, str]) -> None:
-    settings = read_settings({"BSKY_HANDLE": HANDLE, **optional_variables})
+def test_every_setting_has_a_default(optional_variables: dict[str, str]) -> None:
+    settings = read_settings(optional_variables)
 
     assert settings.app_password is None
     assert settings.hourly_cap == DEFAULT_HOURLY_CAP
     assert settings.daily_cap == DEFAULT_DAILY_CAP
     assert settings.data_directory == DEFAULT_DATA_DIRECTORY
     assert settings.maximum_job_size == DEFAULT_MAXIMUM_JOB_SIZE
-
-
-@pytest.mark.parametrize(
-    "environment",
-    [pytest.param({}, id="unset"), pytest.param({"BSKY_HANDLE": ""}, id="empty")],
-)
-def test_missing_handle_is_rejected(environment: dict[str, str]) -> None:
-    with pytest.raises(SettingsError, match="BSKY_HANDLE"):
-        read_settings(environment)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +84,6 @@ def test_invalid_caps_rejected_at_startup(
     with pytest.raises(SettingsError, match=rejected_variable):
         read_settings(
             {
-                "BSKY_HANDLE": HANDLE,
                 "BLUESKY_BLOCKER_HOURLY_CAP": hourly_cap,
                 "BLUESKY_BLOCKER_DAILY_CAP": daily_cap,
             }
@@ -107,13 +93,12 @@ def test_invalid_caps_rejected_at_startup(
 @pytest.mark.parametrize("size", ["0", "many"])
 def test_invalid_maximum_job_size_is_rejected(size: str) -> None:
     with pytest.raises(SettingsError, match="BLUESKY_BLOCKER_MAX_JOB_SIZE"):
-        read_settings({"BSKY_HANDLE": HANDLE, "BLUESKY_BLOCKER_MAX_JOB_SIZE": size})
+        read_settings({"BLUESKY_BLOCKER_MAX_JOB_SIZE": size})
 
 
 def test_smallest_valid_caps_are_accepted() -> None:
     settings = read_settings(
         {
-            "BSKY_HANDLE": HANDLE,
             "BLUESKY_BLOCKER_HOURLY_CAP": str(POINTS_PER_CREATE),
             "BLUESKY_BLOCKER_DAILY_CAP": str(POINTS_PER_CREATE),
         }
@@ -125,7 +110,7 @@ def test_smallest_valid_caps_are_accepted() -> None:
 def test_password_is_absent_from_repr() -> None:
     password = "synthetic-password"
 
-    settings = read_settings({"BSKY_HANDLE": HANDLE, "BSKY_APP_PASSWORD": password})
+    settings = read_settings({"BSKY_APP_PASSWORD": password})
 
     assert settings.app_password == password
     assert password not in repr(settings)

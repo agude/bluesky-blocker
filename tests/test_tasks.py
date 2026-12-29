@@ -92,7 +92,6 @@ def run_worker(
     maximum_job_size: int = 10_000,
 ) -> None:
     settings = Settings(
-        handle=FakeBluesky.handle,
         app_password=bluesky.app_password,
         hourly_cap=hourly_cap,
         daily_cap=DEFAULT_DAILY_CAP,

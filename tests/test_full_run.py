@@ -5,6 +5,7 @@ the job ends when expected, and a revert leaves nothing behind.
 """
 
 from collections import deque
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,14 +19,14 @@ from bluesky_blocker.config import (
     DATA_DIRECTORY_VARIABLE,
     DEFAULT_DAILY_CAP,
     DEFAULT_HOURLY_CAP,
-    HANDLE_VARIABLE,
     MAXIMUM_JOB_SIZE_VARIABLE,
     POINTS_PER_CREATE,
     POINTS_PER_DELETE,
     read_settings,
 )
+from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE
-from bluesky_blocker.worker import Worker
+from bluesky_blocker.worker import LEDGER_FILE, Worker
 
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -92,7 +93,6 @@ def test_full_run_stays_within_the_limits_and_can_be_undone(
     bluesky = FakeBluesky(clock)
     client = bluesky.make_client()
     environment = {
-        HANDLE_VARIABLE: FakeBluesky.handle,
         APP_PASSWORD_VARIABLE: bluesky.app_password,
         DATA_DIRECTORY_VARIABLE: str(tmp_path),
         MAXIMUM_JOB_SIZE_VARIABLE: str(ACCOUNT_COUNT),
@@ -103,6 +103,8 @@ def test_full_run_stays_within_the_limits_and_can_be_undone(
         encoding="utf-8",
     )
     bluesky.block("did:plc:manual")
+    with closing(open_ledger(tmp_path / LEDGER_FILE, START)) as connection:
+        bind_owner(connection, bluesky.did)
 
     def command(*arguments: str) -> None:
         assert run(arguments, environment, client, clock) == 0, capsys.readouterr().err

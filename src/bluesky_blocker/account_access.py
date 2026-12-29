@@ -10,9 +10,9 @@ from typing import TypeVar
 
 from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.clock import Clock
-from bluesky_blocker.config import Settings
-from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
-from bluesky_blocker.ledger import bind_owner
+from bluesky_blocker.identity import find_pds, resolve_handle
+from bluesky_blocker.ledger import read_owner
+from bluesky_blocker.oauth import NotSignedInError
 from bluesky_blocker.operations import CurrentLists
 from bluesky_blocker.repository import (
     BLOCK_COLLECTION,
@@ -35,13 +35,11 @@ class AccountAccess:
     def __init__(
         self,
         connection: sqlite3.Connection,
-        settings: Settings,
         client: XrpcClient,
         clock: Clock,
         show: Callable[[str], None],
     ) -> None:
         self._connection = connection
-        self._settings = settings
         self._client = client
         self._clock = clock
         self._show = show
@@ -54,8 +52,8 @@ class AccountAccess:
     def list_current(self) -> CurrentLists:
         """List the follows and blocks of the ledger's account, and mark the blocks that are gone.
 
-        Raises IdentityError if the handle has no account, LedgerError if the ledger belongs to
-        another account, RateLimitedError at once, and XrpcError if a listing keeps failing.
+        Raises NotSignedInError before the first sign-in, IdentityError if the account has no
+        PDS, RateLimitedError at once, and XrpcError if a listing keeps failing.
         """
         repository, began_at = self._find_repository()
         lists = reconcile_ledger(
@@ -73,12 +71,11 @@ class AccountAccess:
 
     def _find_repository(self) -> tuple[Repository, datetime]:
         """Return the repository of the ledger's account, and the time before its first request."""
-        handle = self._settings.handle
-        did = self.find_did(handle)
+        did = read_owner(self._connection)
         if did is None:
-            raise IdentityError(f"no account has the handle {handle}")
-        bind_owner(self._connection, did)
-
+            raise NotSignedInError(
+                "the ledger has no account yet. Run `bluesky-blocker sign-in HANDLE` first"
+            )
         pds = self._retry_lookup(lambda: find_pds(self._client, did))
         # Read the time before the first request. A record written during the listing may be
         # missed, so the time must not be later than the listing.

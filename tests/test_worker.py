@@ -33,7 +33,6 @@ from bluesky_blocker.config import (
     DEFAULT_HOURLY_CAP,
     POINTS_PER_CREATE,
     Settings,
-    SettingsError,
 )
 from bluesky_blocker.jobs import (
     AccountLists,
@@ -44,7 +43,7 @@ from bluesky_blocker.jobs import (
     resume_job,
     start_job,
 )
-from bluesky_blocker.ledger import LedgerError, bind_owner, open_ledger
+from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, BlockCreate, Repository
 from bluesky_blocker.reverts import preview_revert, start_revert
@@ -73,7 +72,6 @@ WRITE = "com.atproto.repo.applyWrites"
 SIGN_IN = "com.atproto.server.createSession"
 
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
-UNKNOWN_HANDLE = {"error": "InvalidRequest", "message": "Unable to resolve handle"}
 
 LONGEST_SLICE = 5 * SECOND
 LONGEST_RETRY_DELAY = 10 * MINUTE
@@ -151,7 +149,6 @@ def make_settings(
     app_password: str | None = "synthetic-app-password",
 ) -> Settings:
     return Settings(
-        handle=FakeBluesky.handle,
         app_password=app_password,
         hourly_cap=hourly_cap,
         daily_cap=daily_cap,
@@ -268,11 +265,19 @@ def answer_writes(pds: FakePds, answers: list[Fault | httpx.Response]) -> None:
     pds.before_request = answer_write
 
 
-def build_unsent_batch(ledger: sqlite3.Connection, clock: FakeClock) -> Batch:
-    """Leave a batch in flight, as a worker does that is killed before it sends one."""
+def build_unsent_batch(
+    ledger: sqlite3.Connection, clock: FakeClock, age: timedelta = timedelta(0)
+) -> Batch:
+    """Leave a batch in flight, as a worker does that is killed before it sends one.
+
+    That worker had just listed the account. `age` is the time since then.
+    """
+    built_at = (to_microseconds(clock.now() - age),)
+    ledger.execute("UPDATE ledger_meta SET listed_at = ?", built_at)
     caps = Caps(hourly=DEFAULT_HOURLY_CAP, daily=DEFAULT_DAILY_CAP)
     batch = build_next_batch(ledger, caps, SizeLimits(), clock)
     assert isinstance(batch, Batch)
+    ledger.execute("UPDATE batches SET sent_at = ?", built_at)
     return batch
 
 
@@ -304,6 +309,7 @@ def test_second_worker_is_refused(
     run_until(second_worker, clock, NOW + 4 * MINUTE)
 
 
+@pytest.mark.usefixtures("ledger")
 def test_killed_worker_leaves_no_lock(
     bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker, tmp_path: Path
 ) -> None:
@@ -330,36 +336,14 @@ with hold_worker_lock(Path(sys.argv[1])):
     assert bluesky.lookup_times
 
 
-def test_worker_without_a_password_is_refused(tmp_path: Path, bluesky: FakeBluesky) -> None:
-    settings = make_settings(tmp_path, app_password=None)
-
-    with pytest.raises(SettingsError, match="BSKY_APP_PASSWORD"):
-        Worker(settings, bluesky.make_client(), ScriptedClock(NOW))
-
-
 # Start
-
-
-def test_ledger_of_another_account_is_refused_before_a_sign_in(
-    ledger: sqlite3.Connection, bluesky: FakeBluesky, worker: Worker
-) -> None:
-    start(ledger, ALICE)
-    bluesky.handle_did = "did:plc:other"
-
-    with pytest.raises(LedgerError, match="belongs to"):
-        worker.run()
-
-    assert bluesky.requests == []
 
 
 @pytest.mark.parametrize(
     "answers",
     [
         pytest.param([httpx.Response(503)] * 3, id="outage"),
-        pytest.param([httpx.Response(400, json=UNKNOWN_HANDLE)] * 3, id="unknown-handle"),
-        pytest.param(
-            [httpx.Response(200, json={"did": FakePds.did}), httpx.Response(404)], id="pds"
-        ),
+        pytest.param([httpx.Response(404)] * 3, id="unknown-account"),
     ],
 )
 def test_failed_lookup_at_the_start_is_repeated(
@@ -442,7 +426,7 @@ def test_heartbeat_continues_while_slow_requests_are_answered(
 ) -> None:
     dids = make_dids(20)
     job_id = start(ledger, *dids)
-    build_unsent_batch(ledger, clock)
+    build_unsent_batch(ledger, clock, age=7 * HOUR)
     start(ledger, ALICE)
     for index in range(2_000):
         bluesky.block(f"did:web:other-{index}.example")
@@ -720,7 +704,7 @@ def test_failed_reads_wait_longer_until_one_is_complete(
     ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker
 ) -> None:
     start(ledger, ALICE, BOB)
-    build_unsent_batch(ledger, clock)
+    build_unsent_batch(ledger, clock, age=7 * HOUR)
     start(ledger, CAROL)
     read_numbers = count(1)
     list_numbers = count(1)
@@ -1274,10 +1258,8 @@ def test_messages_name_jobs_but_no_accounts_or_tokens(
 ) -> None:
     caplog.set_level(logging.INFO, logger="bluesky_blocker")
     job_id = start(ledger, ALICE, BOB)
-    # The address of the second lookup has the DID of the account.
-    bluesky.lookup_answers.extend(
-        [httpx.Response(200, json={"did": bluesky.did}), httpx.Response(503)]
-    )
+    # The address of the first lookup has the DID of the account.
+    bluesky.lookup_answers.append(httpx.Response(503))
     errors = watch_worker_error(clock, ledger, NOW + 5 * SECOND)
     act_before(bluesky, WRITE, 1, lambda: bluesky.fail_next(httpx.Response(502)))
 

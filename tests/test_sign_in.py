@@ -16,7 +16,7 @@ from fake_oauth import FakeOAuthServer
 from fake_pds import FakeBluesky
 
 from bluesky_blocker.cli import run
-from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE, HANDLE_VARIABLE
+from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE
 from bluesky_blocker.ledger import bind_owner, open_ledger, read_owner
 from bluesky_blocker.oauth import OAuthSession
 from bluesky_blocker.session_file import SESSION_DIRECTORY, SESSION_FILE, SessionFile
@@ -61,7 +61,7 @@ class Computer:
     def run(self, *arguments: str, stdin: Terminal | None = None) -> tuple[int, str, str]:
         """Run a command, and return its exit status, output, and messages."""
         self._monkeypatch.setattr("sys.stdin", io.StringIO() if stdin is None else stdin)
-        environment = {HANDLE_VARIABLE: HANDLE, DATA_DIRECTORY_VARIABLE: str(self.directory)}
+        environment = {DATA_DIRECTORY_VARIABLE: str(self.directory)}
         status = run(arguments, environment, self.server.make_client(), self.clock)
         captured = self._capsys.readouterr()
         return status, captured.out, captured.err
@@ -110,7 +110,7 @@ def test_first_sign_in_connects_the_ledger(computer: Computer) -> None:
     assert "That is expected." in terminal.shown
     assert computer.owner == FakeBluesky.did
     assert computer.session is not None
-    assert list(computer.server.live_refresh_tokens) == [computer.session.refresh_token]
+    assert computer.server.live_refresh_tokens == [computer.session.refresh_token]
 
 
 def test_later_sign_in_needs_no_handle_and_ends_the_earlier_session(computer: Computer) -> None:
@@ -121,7 +121,7 @@ def test_later_sign_in_needs_no_handle_and_ends_the_earlier_session(computer: Co
     assert first_session is not None
     assert computer.session is not None
     assert computer.session.account == first_session.account
-    assert list(computer.server.live_refresh_tokens) == [computer.session.refresh_token]
+    assert computer.server.live_refresh_tokens == [computer.session.refresh_token]
 
 
 def test_account_can_be_named_by_its_did(computer: Computer) -> None:
@@ -200,7 +200,7 @@ def test_failed_sign_in_keeps_the_earlier_session(computer: Computer) -> None:
     assert first_session is not None
     assert computer.session is not None
     assert computer.session.refresh_token == first_session.refresh_token
-    assert list(computer.server.live_refresh_tokens) == [first_session.refresh_token]
+    assert computer.server.live_refresh_tokens == [first_session.refresh_token]
 
 
 def test_session_that_cannot_be_saved_is_ended(computer: Computer) -> None:
@@ -208,7 +208,7 @@ def test_session_that_cannot_be_saved_is_ended(computer: Computer) -> None:
 
     assert error_name(computer.sign_in(HANDLE, "--json")[1]) == "file_unavailable"
     assert [name for name, _ in computer.server.forms] == ["par", "token", "revoke"]
-    assert computer.server.live_refresh_tokens == {}
+    assert computer.server.live_refresh_tokens == []
 
 
 def test_program_without_a_terminal_is_refused_at_once(computer: Computer) -> None:
@@ -235,7 +235,7 @@ def test_sign_out_ends_and_deletes_the_session(computer: Computer) -> None:
 
     assert computer.run("sign-out") == (0, f"Signed out {HANDLE}.\n", "")
     assert computer.session is None
-    assert computer.server.live_refresh_tokens == {}
+    assert computer.server.live_refresh_tokens == []
     assert computer.owner == FakeBluesky.did
     assert error_name(computer.run("sign-out", "--json")[1]) == "not_signed_in"
 

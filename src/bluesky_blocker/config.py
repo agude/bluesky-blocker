@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HANDLE_VARIABLE = "BSKY_HANDLE"
 APP_PASSWORD_VARIABLE = "BSKY_APP_PASSWORD"
 HOURLY_CAP_VARIABLE = "BLUESKY_BLOCKER_HOURLY_CAP"
 DAILY_CAP_VARIABLE = "BLUESKY_BLOCKER_DAILY_CAP"
@@ -30,7 +29,7 @@ class SettingsError(ValueError):
 
 @dataclass(frozen=True, kw_only=True)
 class Settings:
-    """The account, rate-limit caps, and storage location for one ledger.
+    """The rate-limit caps and the storage location for one ledger.
 
     Caps are in rate-limit points. The maximum job size is the most accounts that one job may
     block. It protects the account from a program that starts whatever it previewed.
@@ -39,8 +38,7 @@ class Settings:
     the maximum job size is less than 1.
     """
 
-    handle: str
-    # Only the worker signs in, so only the worker requires a password.
+    # Only the worker uses this, and only while there is no sign-in with OAuth.
     app_password: str | None = field(default=None, repr=False)
     hourly_cap: int
     daily_cap: int
@@ -67,14 +65,9 @@ class Settings:
 def read_settings(environment: Mapping[str, str]) -> Settings:
     """Read settings from environment variables, treating an empty value as unset.
 
-    Raises SettingsError if the handle is missing or a number is invalid.
+    Raises SettingsError if a number is invalid.
     """
-    handle = environment.get(HANDLE_VARIABLE)
-    if not handle:
-        raise SettingsError(f"{HANDLE_VARIABLE} is not set")
-
     return Settings(
-        handle=handle,
         app_password=environment.get(APP_PASSWORD_VARIABLE) or None,
         hourly_cap=_read_number(environment, HOURLY_CAP_VARIABLE, default=DEFAULT_HOURLY_CAP),
         daily_cap=_read_number(environment, DAILY_CAP_VARIABLE, default=DEFAULT_DAILY_CAP),

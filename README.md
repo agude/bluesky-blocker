@@ -14,12 +14,11 @@ any time.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `BSKY_HANDLE` | The handle of your account | Required |
-| `BSKY_APP_PASSWORD` | An app password for this account. Only `worker` needs it | |
 | `BLUESKY_BLOCKER_DATA_DIR` | An existing directory for the ledger | `/data` |
 | `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
 | `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block | 10,000 |
+| `BSKY_APP_PASSWORD` | Deprecated. The worker uses this app password while nobody has signed in | |
 
 A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
 refuses a block job above the maximum size, but a revert can have any size.
@@ -33,6 +32,9 @@ The directory holds the ledger, `state.db`, which records every block that this 
 bluesky-blocker sign-in alice.example   # Later, `sign-in` alone is enough.
 ```
 
+The first sign-in gives the ledger its account, so it comes before everything else. No other
+account can use that ledger later.
+
 The command prints a link. Open it on any device, and approve on Bluesky's own page. The browser
 then shows an error page, because nothing answers at the address that Bluesky sends it to. Copy the
 whole address of that page, and paste it into the terminal.
@@ -45,7 +47,10 @@ The tokens are in the `oauth` directory of the data directory, which only the us
 can read. They let their holder block and unblock from your account, so do not copy them, and do
 not share them with another container.
 
-The worker does not use this sign-in yet. It still needs `BSKY_APP_PASSWORD`.
+The worker renews the tokens by itself until the sign-in ends. Then the jobs pause, and `status`
+says so. Sign in again, and they go on by themselves. The worker first reads your follows again,
+so an account that you followed in the meantime is not blocked. If the sign-in ends while the
+result of a batch is unknown, the jobs go on after two hours at the earliest.
 
 ### Block accounts
 
@@ -104,7 +109,8 @@ lost some.
 ### Get a lost job back
 
 Every block of a job has the same creation time, down to the millisecond. If the ledger is lost or
-was restored from an older copy, this time finds the blocks of a job again:
+was restored from an older copy, this time finds the blocks of a job again. A new ledger needs a
+`sign-in` first.
 
 ```sh
 bluesky-blocker rebuild                                         # List the times, and what is lost.
@@ -170,8 +176,8 @@ Decide by the `name`, because the wording of the message can change:
 | `rebuild_refused`, `job_refused` | The job cannot be rebuilt or used this way |
 | `invalid_input`, `file_unavailable` | The list is not valid, or cannot be read |
 | `invalid_settings`, `wrong_ledger` | A setting is wrong, or the ledger is not for this account or version |
-| `unknown_handle` | A handle, such as `BSKY_HANDLE`, has no usable account |
-| `not_signed_in` | There is no sign-in, or the first `sign-in` has no handle |
+| `unknown_handle` | A handle has no usable account |
+| `not_signed_in` | The ledger has no account yet, or there is no sign-in to end |
 | `sign_in_failed` | Bluesky or the user refused the sign-in, or it was for another account |
 | `sign_in_unreadable` | The saved sign-in is damaged. A new `sign-in` replaces it |
 | `terminal_required` | `sign-in` needs a person at a terminal |

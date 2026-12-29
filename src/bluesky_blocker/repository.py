@@ -11,7 +11,13 @@ from itertools import pairwise
 from typing import Any
 
 from bluesky_blocker.limits import LimitHeaders
-from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient, XrpcError
+from bluesky_blocker.xrpc import (
+    AccessToken,
+    RejectedError,
+    UncertainError,
+    XrpcClient,
+    XrpcError,
+)
 
 BLOCK_COLLECTION = "app.bsky.graph.block"
 
@@ -114,7 +120,7 @@ class Repository:
                 on_page(len(records))
 
     def apply_writes(
-        self, writes: Sequence[BlockCreate | BlockDelete], token: str
+        self, writes: Sequence[BlockCreate | BlockDelete], token: AccessToken
     ) -> LimitHeaders | None:
         """Carry out a whole batch of at most 200 writes, or none of it.
 

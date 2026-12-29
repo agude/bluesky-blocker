@@ -3,9 +3,11 @@
 The worker runs for days without attention, so what it does about a problem depends on who can
 solve it:
 
-- An outage, a refused sign-in, or a wrong clock can end by itself. The worker shows the
+- An outage, a refused app password, or a wrong clock can end by itself. The worker shows the
   problem in `ledger_meta.worker_error`, waits, and tries again without a limit.
-- With another worker, another account's ledger, or no password, it refuses to start.
+- Without a sign-in, or after it has ended, only the user can help. The worker shows this and
+  waits for a new sign-in. The jobs keep their place.
+- With another worker, it refuses to start.
 - Any other error is a mistake in the program or a ledger that cannot be used. It ends the
   process with a traceback. The next start finds an unsettled batch in the ledger.
 
@@ -23,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from bluesky_blocker.access import SignInNeededError, WriteAccess
 from bluesky_blocker.account_lists import reconcile_started_jobs
 from bluesky_blocker.backup import SnapshotSchedule
 from bluesky_blocker.batches import (
@@ -35,16 +38,19 @@ from bluesky_blocker.batches import (
 )
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.clock import Clock, SystemClock, from_microseconds, to_microseconds
-from bluesky_blocker.config import APP_PASSWORD_VARIABLE, Settings, SettingsError
+from bluesky_blocker.config import Settings
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
-from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
+from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
+from bluesky_blocker.oauth import SignInError
 from bluesky_blocker.operations import CurrentLists, resolve_accounts
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session, WrongAccountError
+from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.settlement import (
+    LateRequestPossible,
     ResendNeeded,
     Settled,
     Settlement,
@@ -62,7 +68,7 @@ from bluesky_blocker.tasks import (
     has_pending_tasks,
     read_pending_tasks,
 )
-from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
+from bluesky_blocker.xrpc import AccessToken, RateLimitedError, XrpcClient, XrpcError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,8 +99,8 @@ class _StopRequested(Exception):
 def run_worker(settings: Settings) -> None:
     """Run jobs until the process receives SIGTERM.
 
-    Raises SettingsError if there is no app password, WorkerRunningError if another worker
-    runs, or LedgerError if the ledger belongs to another account.
+    Raises WorkerRunningError if another worker runs, or LedgerError if the ledger cannot be
+    used.
     """
     clock = SystemClock()
     worker = Worker(settings, XrpcClient(clock), clock)
@@ -126,11 +132,7 @@ class Worker:
     """The one process that signs in and writes blocks for a ledger."""
 
     def __init__(self, settings: Settings, client: XrpcClient, clock: Clock) -> None:
-        """Raise SettingsError if the settings have no app password."""
-        if settings.app_password is None:
-            raise SettingsError(f"{APP_PASSWORD_VARIABLE} is not set")
         self._settings = settings
-        self._app_password = settings.app_password
         self._client = client
         self._clock = clock
         self._lifecycle = _Lifecycle(settings.data_directory / HEARTBEAT_FILE, clock)
@@ -142,7 +144,7 @@ class Worker:
     def run(self) -> None:
         """Run jobs, and wait for more, until `request_stop` is called.
 
-        Raises the same errors as `run_worker`, except SettingsError.
+        Raises the same errors as `run_worker`.
         """
         directory = self._settings.data_directory
         with (
@@ -161,13 +163,20 @@ class Worker:
         """Find the ledger's account, however long that takes."""
         waits = _Waits(connection, self._clock, self._lifecycle)
         waits.wait_for_clock()
-        did, pds = self._find_account(connection, waits)
+        did = self._wait_for_owner(connection, waits)
+        pds = self._find_pds(did, waits)
+        session_file = SessionFile(self._settings.data_directory)
+        app_password = self._settings.app_password
+        password_session = (
+            None
+            if app_password is None
+            else Session(self._client, self._clock, pds=pds, did=did, app_password=app_password)
+        )
         return _JobLoop(
             connection=connection,
             repository=_WatchedRepository(self._client, pds, did, self._lifecycle),
-            session=Session(
-                self._client, self._clock, pds=pds, did=did, app_password=self._app_password
-            ),
+            access=WriteAccess(session_file, self._client, self._clock, did, password_session),
+            session_file=session_file,
             caps=Caps(hourly=self._settings.hourly_cap, daily=self._settings.daily_cap),
             clock=self._clock,
             lifecycle=self._lifecycle,
@@ -177,22 +186,20 @@ class Worker:
             snapshots=SnapshotSchedule(connection, self._settings.data_directory, self._clock),
         )
 
-    def _find_account(self, connection: sqlite3.Connection, waits: "_Waits") -> tuple[str, str]:
-        """Return the DID and the PDS of the ledger's account.
+    def _wait_for_owner(self, connection: sqlite3.Connection, waits: "_Waits") -> str:
+        """Return the DID of the ledger's account, which the first sign-in sets."""
+        while (did := read_owner(connection)) is None:
+            problem = "The ledger has no account. Run `bluesky-blocker sign-in HANDLE`"
+            _LOGGER.warning("%s", problem)
+            waits.wait(_NEVER, problem=problem, is_over=lambda: read_owner(connection) is not None)
+        return did
 
-        Raises LedgerError if the handle belongs to another account.
-        """
-        handle = self._settings.handle
+    def _find_pds(self, did: str, waits: "_Waits") -> str:
         failure_count = 0
         while True:
             self._lifecycle.check_in()
             try:
-                did = resolve_handle(self._client, handle)
-                if did is None:
-                    raise IdentityError(f"no account has the handle {handle}")
-                bind_owner(connection, did)
-                self._lifecycle.check_in()
-                return did, find_pds(self._client, did)
+                return find_pds(self._client, did)
             except (XrpcError, IdentityError) as error:
                 failure_count += 1
                 waits.wait_to_retry(error, failure_count)
@@ -340,7 +347,8 @@ class _JobLoop:
 
     connection: sqlite3.Connection
     repository: Repository
-    session: Session
+    access: WriteAccess
+    session_file: SessionFile
     caps: Caps
     clock: Clock
     lifecycle: _Lifecycle
@@ -373,7 +381,7 @@ class _JobLoop:
 
         batch = load_unsettled_batch(self.connection)
         if batch is not None:
-            if batch == self.batch_to_resend:
+            if batch == self.batch_to_resend and not self._is_listing_due():
                 self._resend(batch)
             else:
                 self._recover(batch)
@@ -382,6 +390,8 @@ class _JobLoop:
         active_jobs = self._read_active_jobs()
         if not active_jobs:
             self._wait_for_job(ledger_version)
+        elif any(active_jobs) and not self._is_signed_in(ledger_version):
+            return
         elif any(active_jobs) and self._is_listing_due():
             self._list_accounts()
         else:
@@ -534,9 +544,9 @@ class _JobLoop:
             case Wait(until=until):
                 self._wait_to_resend(batch, until)
 
-    def _send(self, batch: Batch, token: str) -> None:
+    def _send(self, batch: Batch, token: AccessToken) -> None:
         """Send a batch that was built just now, and record its result."""
-        reply = send_batch(self.repository, self.session, batch, token)
+        reply = send_batch(self.repository, self.access, batch, token)
         settlement = settle_batch(self.connection, batch, reply, self.caps, self.clock)
         description = f"Job {batch.job_id}: batch of {len(batch.writes)} {reply.outcome}"
         if reply.problem is not None:
@@ -559,7 +569,12 @@ class _JobLoop:
         self.read_failures = 0
         try:
             settlement = settle_from_records(
-                self.connection, batch, existing_keys, self.caps, self.clock
+                self.connection,
+                batch,
+                existing_keys,
+                self.caps,
+                self.clock,
+                may_resend=not self._is_listing_due(),
             )
         except StaleBatchError as error:
             _LOGGER.warning("Job %d: %s", batch.job_id, error)
@@ -579,6 +594,21 @@ class _JobLoop:
                 self.size_limits.record(batch, outcome)
             case ResendNeeded(wait_until=until):
                 self._wait_to_resend(batch, until)
+            case LateRequestPossible(wait_until=until):
+                self._wait_for_late_request(batch, until)
+
+    def _wait_for_late_request(self, batch: Batch, until: datetime) -> None:
+        _LOGGER.info(
+            "Job %d: waiting until %s, because a batch of %d can still arrive",
+            batch.job_id,
+            _format_time(until),
+            len(batch.writes),
+        )
+        self.waits.wait(
+            until,
+            problem=self.write_problem,
+            is_over=lambda: has_pending_tasks(self.connection),
+        )
 
     def _wait_to_resend(self, batch: Batch, until: datetime) -> None:
         """Wait even if a job is new, because no other batch can be sent before this one.
@@ -598,13 +628,51 @@ class _JobLoop:
             is_over=lambda: has_pending_tasks(self.connection),
         )
 
+    # Sign-in
+
+    def _is_signed_in(self, ledger_version: int) -> bool:
+        """Return whether a batch can be sent. If only the user can help, wait first."""
+        file_version = self.session_file.read_version()
+        try:
+            self.access.require_sign_in()
+        except SignInNeededError as error:
+            self._require_listing()
+            _LOGGER.warning("%s", error)
+            self.waits.wait(
+                _NEVER,
+                problem=str(error),
+                is_over=lambda: (
+                    self.session_file.read_version() != file_version
+                    or self._read_ledger_version() != ledger_version
+                    or has_pending_tasks(self.connection)
+                ),
+            )
+            return False
+        return True
+
+    def _require_listing(self) -> None:
+        """List the account again before the next batch, also after a restart.
+
+        The user can follow accounts during a pause of days.
+        """
+        self.connection.execute(
+            "UPDATE ledger_meta SET listed_at = NULL WHERE listed_at IS NOT NULL"
+        )
+
     # Failures
 
-    def _get_access_token(self) -> str | None:
-        """Return a token for one write, or None after a wait if there is none now."""
+    def _get_access_token(self) -> AccessToken | None:
+        """Return a token for one write, or None if there is none now.
+
+        This waits after a failure that can end by itself. If only the user can help, the next
+        round gives up any batch in flight, and then waits.
+        """
         try:
-            return self.session.get_access_token()
-        except (XrpcError, WrongAccountError) as error:
+            return self.access.get_access_token()
+        except SignInNeededError:
+            self._require_listing()
+            return None
+        except (XrpcError, SignInError, WrongAccountError) as error:
             # Only a write that gets past the token check ends this count, because a server that
             # refuses its own tokens would otherwise cause one sign-in after another.
             self.sign_in_failures += 1

@@ -14,9 +14,10 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum, auto
 from itertools import takewhile
+from typing import Protocol
 
 from bluesky_blocker.batches import Batch, Wait, read_history
 from bluesky_blocker.clock import Clock, from_microseconds, to_microseconds
@@ -26,8 +27,13 @@ from bluesky_blocker.limits import Caps, LimitHeaders, find_next_send_time
 from bluesky_blocker.repository import BLOCK_COLLECTION, BlockCreate, BlockDelete, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.reverts import give_up_deleted_records
-from bluesky_blocker.session import Session
-from bluesky_blocker.xrpc import ExpiredTokenError, RateLimitedError, RejectedError, XrpcError
+from bluesky_blocker.xrpc import (
+    AccessToken,
+    ExpiredTokenError,
+    RateLimitedError,
+    RejectedError,
+    XrpcError,
+)
 
 _WROTE_NOTHING = frozenset(
     {BatchOutcome.RATE_LIMITED, BatchOutcome.TOKEN_REFUSED, BatchOutcome.REJECTED}
@@ -36,6 +42,8 @@ _WROTE_NOTHING = frozenset(
 _MAXIMUM_REPEATED_REJECTIONS = 5
 # After these, the same request may work later. A rate limit has its own time to wait for.
 _FAILURES = frozenset({None, BatchOutcome.UNCERTAIN, BatchOutcome.TOKEN_REFUSED})
+# No token lasts longer, so the server refuses a request that arrives later than this.
+_LONGEST_DELIVERY = timedelta(hours=2)
 
 
 class StaleBatchError(Exception):
@@ -73,8 +81,9 @@ class Settled:
     The outcome is that of the whole batch: applied, rate limited, or rejected. Pass it to
     `SizeLimits.record`, or a rejected batch would be built again as it was.
 
-    It is None if the user removed some of the records of a delete batch before the server could.
-    The server then refuses the whole batch, so all of its deletes are pending again.
+    It is None if the batch was given up, and its items are pending again. Either nothing may be
+    sent before a new listing, or the user removed some of the records of a delete batch before
+    the server could, and the server then refuses the whole batch.
     """
 
     outcome: BatchOutcome | None
@@ -98,7 +107,17 @@ class Unsettled:
     """
 
 
-Settlement = Settled | ResendNeeded | Unsettled
+@dataclass(frozen=True, kw_only=True)
+class LateRequestPossible:
+    """The batch may not be sent again, but an earlier request for it can still arrive.
+
+    Read the records again at this time.
+    """
+
+    wait_until: datetime
+
+
+Settlement = Settled | ResendNeeded | Unsettled | LateRequestPossible
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -109,8 +128,18 @@ class _Attempt:
     outcome: BatchOutcome | None
 
 
-def send_batch(repository: Repository, session: Session, batch: Batch, token: str) -> Reply:
-    """Send a batch once, and tell the session if the server refuses the token.
+class TokenSource(Protocol):
+    """Where the token for a write comes from."""
+
+    def discard_access_token(self) -> None:
+        """Do not give out the last token again, because the server refused it."""
+        ...
+
+
+def send_batch(
+    repository: Repository, source: TokenSource, batch: Batch, token: AccessToken
+) -> Reply:
+    """Send a batch once, and tell the source if the server refuses the token.
 
     Get the token before the batch is built. A sign-in that fails then leaves nothing in
     flight, and its rate limit cannot be mistaken for the one on writes.
@@ -120,7 +149,7 @@ def send_batch(repository: Repository, session: Session, batch: Batch, token: st
     except XrpcError as error:
         outcome = _classify_error(error)
         if outcome == BatchOutcome.TOKEN_REFUSED:
-            session.discard_access_token()
+            source.discard_access_token()
         return Reply(
             outcome=outcome,
             limit=error.limit,
@@ -217,6 +246,8 @@ def settle_from_records(
     existing_keys: AbstractSet[str],
     caps: Caps,
     clock: Clock,
+    *,
+    may_resend: bool = True,
 ) -> Settlement:
     """Settle a batch whose result was unknown, from the keys of its records that exist.
 
@@ -228,6 +259,10 @@ def settle_from_records(
 
     Otherwise nothing has happened, and the batch must be sent again, unless the server rejected
     it. Then its items return to pending for a smaller batch, or a single item fails.
+
+    Without `may_resend`, the items return to pending as soon as no earlier request can arrive any
+    more. The user may have followed one of the accounts since the last listing, and a batch that
+    is sent again must not change.
 
     Raises StaleBatchError, and changes nothing, if the batch has changed since it was read.
     """
@@ -251,15 +286,23 @@ def settle_from_records(
             finish_cancellation(connection, batch.job_id, now)
             return Settled(outcome=None)
 
-        latest = _read_attempts(connection, batch)[0]
-        if latest.outcome == BatchOutcome.REJECTED:
+        attempts = _read_attempts(connection, batch)
+        if attempts[0].outcome == BatchOutcome.REJECTED:
             if len(batch.writes) == 1:
                 _fail_item(connection, batch, now)
             else:
                 _return_to_pending(connection, batch)
             finish_cancellation(connection, batch.job_id, now)
             return Settled(outcome=BatchOutcome.REJECTED)
-        return ResendNeeded(wait_until=_find_resend_time(connection, batch, caps, now))
+        if may_resend:
+            return ResendNeeded(wait_until=_find_resend_time(connection, batch, caps, now))
+
+        latest_arrival = _find_latest_arrival(attempts)
+        if latest_arrival is not None and latest_arrival > now:
+            return LateRequestPossible(wait_until=latest_arrival)
+        _return_to_pending(connection, batch)
+        finish_cancellation(connection, batch.job_id, now)
+        return Settled(outcome=None)
 
 
 def build_resend(
@@ -355,6 +398,12 @@ def _find_resend_time(
     raised_caps = Caps(hourly=max(caps.hourly, batch.points), daily=max(caps.daily, batch.points))
     limit_time = find_next_send_time(read_history(connection, now), batch.points, raised_caps, now)
     return max(limit_time, _find_retry_time(_read_attempts(connection, batch)))
+
+
+def _find_latest_arrival(attempts: Sequence[_Attempt]) -> datetime | None:
+    """Return when the last request without a known result is refused, or None if all are known."""
+    times = [attempt.sent_at for attempt in attempts if attempt.outcome not in _WROTE_NOTHING]
+    return max(times) + _LONGEST_DELIVERY if times else None
 
 
 def _find_retry_time(attempts: Sequence[_Attempt]) -> datetime:

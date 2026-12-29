@@ -14,6 +14,7 @@ import bluesky_blocker
 from bluesky_blocker.limits import LimitHeaders
 from bluesky_blocker.xrpc import (
     ExpiredTokenError,
+    ProvenToken,
     RateLimitedError,
     RejectedError,
     UncertainError,
@@ -633,3 +634,40 @@ def test_failed_form_is_not_sent_again() -> None:
 def test_form_needs_a_plain_https_address(url: str) -> None:
     with pytest.raises(ValueError, match="not an https address"):
         answer(httpx.Response(200)).post_form(url, {}, prove=make_proof)
+
+
+def test_write_with_a_proven_token_uses_the_nonce_in_the_challenge() -> None:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            challenge = 'DPoP algs="ES256", error="use_dpop_nonce", error_description="synthetic"'
+            headers = {"WWW-Authenticate": challenge, "DPoP-Nonce": "nonce-1"}
+            return httpx.Response(401, headers=headers)
+        return httpx.Response(200, json={"results": []})
+
+    token = ProvenToken(text=TOKEN, prove=lambda url, nonce: f"{url}-{nonce}")
+    client = make_client(handle)
+    client.call_procedure(PDS, WRITE_METHOD, body={"repo": "a"}, token=token)
+
+    url = f"{PDS}/xrpc/{WRITE_METHOD}"
+    assert [request.headers["DPoP"] for request in requests] == [f"{url}-None", f"{url}-nonce-1"]
+    assert {request.headers["Authorization"] for request in requests} == {f"DPoP {TOKEN}"}
+    assert {request.content for request in requests} == {b'{"repo": "a"}'}
+    assert TOKEN not in repr(token)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_write_with_another_problem_is_sent_once(status: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        challenge = 'DPoP error="invalid_token"' if status == 401 else 'error="use_dpop_nonce"'
+        return httpx.Response(status, headers={"WWW-Authenticate": challenge})
+
+    token = ProvenToken(text=TOKEN, prove=lambda url, nonce: "proof")
+    with pytest.raises(ExpiredTokenError if status == 401 else UncertainError):
+        make_client(handle).call_procedure(PDS, WRITE_METHOD, token=token)
+    assert len(requests) == 1

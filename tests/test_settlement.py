@@ -47,6 +47,7 @@ from bluesky_blocker.reverts import preview_revert, resume_revert, start_revert
 from bluesky_blocker.session import Session
 from bluesky_blocker.settlement import (
     Action,
+    LateRequestPossible,
     ResendNeeded,
     Settled,
     Settlement,
@@ -133,6 +134,13 @@ class Worker:
         """Read the records of a batch, and settle it by those that exist."""
         existing_keys = find_existing_records(self.repository, batch)
         return settle_from_records(self.ledger, batch, existing_keys, caps, self.clock)
+
+    def give_up(self, batch: Batch) -> Settlement:
+        """Do the same when the batch may not be sent again."""
+        existing_keys = find_existing_records(self.repository, batch)
+        return settle_from_records(
+            self.ledger, batch, existing_keys, DEFAULT_CAPS, self.clock, may_resend=False
+        )
 
     def finish(self, batch: Batch) -> Settlement:
         """Send a new batch, and do whatever each result asks until the batch is settled."""
@@ -1637,3 +1645,118 @@ def test_unfinished_delete_batch_leaves_the_size_limit_as_it_was(worker: Worker)
     size_limits.record(replace(batch, writes=deletes[:limit]), None)
 
     assert size_limits.get(1) == limit
+
+
+# Batches that may not be sent again
+
+
+def test_batch_is_given_up_when_no_request_for_it_can_arrive(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    job_id = start(ledger, ALICE, BOB)
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_REQUEST)
+    assert worker.attempt(batch) == Unsettled()
+    last_arrival = NOW + 2 * HOUR
+
+    def give_up() -> Settlement:
+        # Reading the records would move the clock.
+        return settle_from_records(
+            ledger, batch, frozenset(), DEFAULT_CAPS, clock, may_resend=False
+        )
+
+    clock.time = last_arrival - timedelta(microseconds=1)
+    assert give_up() == LateRequestPossible(wait_until=last_arrival)
+    assert load_unsettled_batch(ledger) == batch
+
+    clock.time = last_arrival
+    assert give_up() == Settled(outcome=None)
+    assert load_unsettled_batch(ledger) is None
+    assert read_statuses(ledger, job_id) == {ALICE: "pending", BOB: "pending"}
+
+    worker.run()
+    assert sorted(pds.blocks.values()) == [ALICE, BOB]
+    assert not batch.keys & pds.blocks.keys()
+
+
+def test_wait_for_a_late_request_counts_from_the_last_one_without_a_result(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    start(ledger, ALICE)
+    batch = worker.build()
+    sent_at = [NOW]
+    pds.fail_next(Fault.DROP_REQUEST)
+    worker.attempt(batch)
+    clock.sleep(600)
+    batch = worker.build_resend(batch)
+    sent_at.append(clock.time)
+    pds.fail_next(Fault.DROP_REQUEST)
+    worker.attempt(batch)
+    clock.sleep(600)
+    batch = worker.build_resend(batch)
+    # The last request has a result, which proves that this one wrote nothing.
+    pds.expire_tokens()
+    pds.expire_refresh_tokens()
+    token = pds.issue_token()
+    pds.expire_tokens()
+    reply = send_batch(worker.repository, worker.session, batch, token)
+    settle_batch(ledger, batch, reply, DEFAULT_CAPS, clock)
+    assert read_outcomes(ledger) == ["uncertain", "uncertain", "token_refused"]
+
+    assert worker.give_up(batch) == LateRequestPossible(wait_until=sent_at[1] + 2 * HOUR)
+
+
+def test_batch_whose_requests_wrote_nothing_is_given_up_at_once(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    job_id = start(ledger, ALICE)
+    batch = worker.build()
+    refuse_tokens(pds, write_count=1)
+    assert isinstance(worker.attempt(batch), ResendNeeded)
+
+    assert worker.give_up(batch) == Settled(outcome=None)
+    assert read_statuses(ledger, job_id) == {ALICE: "pending"}
+
+
+def test_written_batch_is_not_given_up(
+    ledger: sqlite3.Connection, pds: FakePds, worker: Worker
+) -> None:
+    job_id = start(ledger, ALICE)
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_RESPONSE)
+    assert worker.attempt(batch) == Unsettled()
+
+    assert worker.give_up(batch) == APPLIED
+    assert read_statuses(ledger, job_id) == {ALICE: "applied"}
+
+
+def test_cancelling_job_ends_when_its_batch_is_given_up(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    job_id = start(ledger, ALICE)
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_REQUEST)
+    worker.attempt(batch)
+    assert cancel_job(ledger, job_id, clock.time) == "cancelling"
+    clock.sleep(2 * HOUR.total_seconds())
+
+    assert worker.give_up(batch) == Settled(outcome=None)
+    assert read_job_status(ledger, job_id) == "cancelled"
+    finished_at = ledger.execute("SELECT finished_at FROM jobs").fetchone()
+    assert finished_at == (to_microseconds(clock.time),)
+
+
+def test_delete_batch_that_is_given_up_keeps_its_keys(
+    ledger: sqlite3.Connection, pds: FakePds, clock: FakeClock, worker: Worker
+) -> None:
+    target_job = block(worker, ALICE, BOB)
+    revert_job = revert(ledger, target_job)
+    batch = worker.build()
+    pds.fail_next(Fault.DROP_REQUEST)
+    worker.attempt(batch)
+    clock.sleep(2 * HOUR.total_seconds())
+
+    assert worker.give_up(batch) == Settled(outcome=None)
+    worker.run()
+    assert pds.blocks == {}
+    assert read_job_status(ledger, revert_job) == "completed"

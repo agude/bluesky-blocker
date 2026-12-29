@@ -12,9 +12,9 @@ from fake_pds import BLOCK, FakeBluesky, Fault
 
 from bluesky_blocker import account_access
 from bluesky_blocker.account_access import AccountAccess
-from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE, HANDLE_VARIABLE, read_settings
 from bluesky_blocker.jobs import AccountLists
-from bluesky_blocker.ledger import LedgerError, bind_owner, open_ledger
+from bluesky_blocker.ledger import bind_owner, open_ledger
+from bluesky_blocker.oauth import NotSignedInError
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES
 from bluesky_blocker.xrpc import RateLimitedError, XrpcError
 
@@ -41,11 +41,9 @@ def messages() -> list[str]:
 def access(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, messages: list[str]
 ) -> Iterator[AccountAccess]:
-    settings = read_settings(
-        {HANDLE_VARIABLE: FakeBluesky.handle, DATA_DIRECTORY_VARIABLE: str(tmp_path)}
-    )
     with closing(open_ledger(tmp_path / "state.db", clock.now())) as connection:
-        yield AccountAccess(connection, settings, bluesky.make_client(), clock, messages.append)
+        bind_owner(connection, FakeBluesky.did)
+        yield AccountAccess(connection, bluesky.make_client(), clock, messages.append)
 
 
 def _server_error() -> httpx.Response:
@@ -119,7 +117,7 @@ def test_listing_time_is_from_before_the_first_page(
     assert clock.now() - current.began_at >= timedelta(seconds=60)
 
 
-def test_failed_lookup_of_a_handle_is_repeated(
+def test_failed_lookup_of_the_account_is_repeated(
     access: AccountAccess,
     bluesky: FakeBluesky,
     clock: FakeClock,
@@ -129,8 +127,7 @@ def test_failed_lookup_of_a_handle_is_repeated(
 
     access.list_current()
 
-    # The failed lookup, its repeat, and the lookup of the PDS.
-    assert len(bluesky.lookup_times) == 3
+    assert len(bluesky.lookup_times) == 2
     assert clock.now() - START >= timedelta(seconds=10)
     assert any("Trying again in 10 seconds" in message for message in messages)
 
@@ -148,14 +145,13 @@ def test_lookup_gives_up_after_five_failures(
     assert len(messages) == MAXIMUM_PAGE_FAILURES - 1
 
 
-def test_ledger_of_another_account_is_refused(
-    tmp_path: Path, access: AccountAccess, bluesky: FakeBluesky, clock: FakeClock
+def test_ledger_without_an_account_is_refused(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, messages: list[str]
 ) -> None:
-    with closing(open_ledger(tmp_path / "state.db", clock.now())) as other_connection:
-        bind_owner(other_connection, "did:plc:alice")
-
-    with pytest.raises(LedgerError):
-        access.list_current()
+    with closing(open_ledger(tmp_path / "new.db", clock.now())) as connection:
+        access = AccountAccess(connection, bluesky.make_client(), clock, messages.append)
+        with pytest.raises(NotSignedInError, match="sign-in HANDLE"):
+            access.list_current()
 
     assert bluesky.requests == []
 

@@ -16,6 +16,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from functools import partial
 from http import HTTPStatus
 from typing import Any, TypeGuard
 from urllib.parse import urlsplit
@@ -113,6 +114,22 @@ class XrpcResult:
     limit: LimitHeaders | None
 
 
+@dataclass(frozen=True, kw_only=True)
+class ProvenToken:
+    """An access token that works only with a proof for each request (DPoP).
+
+    `prove` returns the proof for the address of a POST request and the server's last nonce,
+    which is None before the first one.
+    """
+
+    text: str = field(repr=False)
+    prove: Callable[[str, str | None], str] = field(repr=False)
+
+
+# A plain token works for whoever has it.
+AccessToken = str | ProvenToken
+
+
 class XrpcClient:
     """Sends one request at a time, and spaces out the reads.
 
@@ -148,28 +165,36 @@ class XrpcClient:
         method: str,
         *,
         body: Mapping[str, object] | None = None,
-        token: str | None = None,
+        token: AccessToken | None = None,
     ) -> XrpcResult:
         """Call an XRPC method that can change something. Procedures are not spaced out.
 
         Raises ValueError, without the token, if the token is not visible ASCII.
         """
         _check_origin(origin)
+        url = f"{origin}/xrpc/{method}"
         headers = {}
         if token is not None:
-            if not _TOKEN_PATTERN.fullmatch(token):
+            text = token.text if isinstance(token, ProvenToken) else token
+            if not is_token(text):
                 raise ValueError("the token is empty or has a character other than visible ASCII")
-            headers["Authorization"] = f"Bearer {token}"
+            scheme = "DPoP" if isinstance(token, ProvenToken) else "Bearer"
+            headers["Authorization"] = f"{scheme} {text}"
         content = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             # httpx would write the body as UTF-8. If that failed, its error would hold the body.
             content = json.dumps(body).encode("ascii")
-        return self._send(
-            self._http.build_request(
-                "POST", f"{origin}/xrpc/{method}", headers=headers, content=content
+
+        def build_request(proof: Mapping[str, str]) -> httpx.Request:
+            return self._http.build_request(
+                "POST", url, headers={**headers, **proof}, content=content
             )
-        )
+
+        if isinstance(token, ProvenToken):
+            answer = self._exchange_with_proof(url, partial(token.prove, url), build_request)
+            return _interpret_response(answer.response, answer.target, answer.limit)
+        return self._send(build_request({}))
 
     def post_form(
         self, url: str, form: Mapping[str, str], *, prove: Callable[[str | None], str]
@@ -177,30 +202,42 @@ class XrpcClient:
         """Send a form to an OAuth server, which can answer without a body.
 
         `prove` returns the DPoP header for the server's last nonce, or for None if there was
-        none. A request that is refused only because of its nonce is sent once more.
+        none.
         """
         if not is_https_url(url):
             raise ValueError(f"{url!r} is not an https address without a query")
-        answer = self._post_proven_form(url, form, prove)
-        if answer.is_nonce_refused:
-            answer = self._post_proven_form(url, form, prove)
+        answer = self._exchange_with_proof(
+            url,
+            prove,
+            lambda proof: self._http.build_request("POST", url, headers=proof, data=form),
+        )
         if answer.response.status_code in (HTTPStatus.OK, HTTPStatus.CREATED):
             return XrpcResult(body=_parse_object(answer.response.content) or {}, limit=answer.limit)
         return _interpret_response(answer.response, answer.target, answer.limit)
 
-    def _post_proven_form(
-        self, url: str, form: Mapping[str, str], prove: Callable[[str | None], str]
+    def _exchange_with_proof(
+        self,
+        url: str,
+        prove: Callable[[str | None], str],
+        build_request: Callable[[Mapping[str, str]], httpx.Request],
     ) -> "_Answer":
+        """Send a request with a proof, and once more if the server refused only its nonce.
+
+        The server checks the nonce before it does anything or charges any points. Each server
+        changes its nonce every few minutes, so this happens often.
+        """
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
-        proof = prove(self._nonces.get(origin))
-        answer = self._exchange(
-            self._http.build_request("POST", url, headers={"DPoP": proof}, data=form)
-        )
-        nonce = answer.response.headers.get("DPoP-Nonce")
-        if is_token(nonce):
-            self._nonces[origin] = nonce
-        return answer
+
+        def exchange() -> "_Answer":
+            answer = self._exchange(build_request({"DPoP": prove(self._nonces.get(origin))}))
+            nonce = answer.response.headers.get("DPoP-Nonce")
+            if is_token(nonce):
+                self._nonces[origin] = nonce
+            return answer
+
+        answer = exchange()
+        return exchange() if answer.is_nonce_refused else answer
 
     def _read(
         self, origin: str, path: str, parameters: Mapping[str, str | int] | None
@@ -255,8 +292,12 @@ class _Answer:
     @property
     def is_nonce_refused(self) -> bool:
         """Whether the server refused only the nonce, and so did nothing."""
+        if not 400 <= self.response.status_code < 500:
+            return False
+        # An OAuth server gives the reason in the body, and a PDS can give it in this header.
+        challenge = self.response.headers.get("WWW-Authenticate", "")
         name = _read_error_name(_parse_object(self.response.content))
-        return 400 <= self.response.status_code < 500 and name == _NONCE_ERROR_NAME
+        return name == _NONCE_ERROR_NAME or f'error="{_NONCE_ERROR_NAME}"' in challenge
 
 
 def is_token(value: object) -> TypeGuard[str]:

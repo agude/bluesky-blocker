@@ -59,6 +59,14 @@ class SessionFile:
             raise SessionFileError(f"{self._directory / SESSION_FILE} is damaged. Sign in again")
         return session
 
+    def read_version(self) -> tuple[int, int] | None:
+        """Return a value that changes when the file is replaced, or None if there is no file."""
+        try:
+            status = (self._directory / SESSION_FILE).stat()
+        except FileNotFoundError:
+            return None
+        return status.st_ino, status.st_mtime_ns
+
     def write(self, session: OAuthSession) -> None:
         """Save the session, and return only when a power failure cannot lose it."""
         temporary_path = self._directory / _TEMPORARY_FILE
@@ -96,6 +104,7 @@ def _describe_session(session: OAuthSession) -> dict[str, object]:
         "refresh_token": session.refresh_token,
         "access_expires_at": to_microseconds(session.access_expires_at),
         "started_at": to_microseconds(session.started_at),
+        "ended_at": None if session.ended_at is None else to_microseconds(session.ended_at),
     }
 
 
@@ -105,6 +114,7 @@ def _parse_session(text: str) -> OAuthSession | None:
         values = json.loads(text)
         if values["version"] != _FORMAT_VERSION:
             return None
+        ended_at = values["ended_at"]
         return OAuthSession(
             account=Account(did=values["did"], handle=values["handle"]),
             issuer=values["issuer"],
@@ -113,6 +123,7 @@ def _parse_session(text: str) -> OAuthSession | None:
             refresh_token=values["refresh_token"],
             access_expires_at=from_microseconds(values["access_expires_at"]),
             started_at=from_microseconds(values["started_at"]),
+            ended_at=None if ended_at is None else from_microseconds(ended_at),
         )
     except (ValueError, LookupError, TypeError, AttributeError, OverflowError):
         return None

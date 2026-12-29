@@ -9,10 +9,10 @@ A client with this ID needs no public file, but its sessions last two weeks at m
 """
 
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from bluesky_blocker.clock import Clock
@@ -49,6 +49,10 @@ class WrongAddressError(SignInError):
     """The text is not the address of this sign-in. The right address can still follow."""
 
 
+class SessionEndedError(SignInError):
+    """Bluesky does not renew the session any more. Only a new sign-in helps."""
+
+
 class NotSignedInError(SignInError):
     """There is no sign-in."""
 
@@ -73,11 +77,13 @@ class OAuthSession:
     refresh_token: str = field(repr=False)
     access_expires_at: datetime
     started_at: datetime
+    # Set if Bluesky refused to renew the session, for example because the user ended it there.
+    ended_at: datetime | None = None
 
     @property
     def ends_at(self) -> datetime:
-        """The time after which the user has to sign in again, whatever the program does."""
-        return self.started_at + _SESSION_LIFETIME
+        """The time from which the user has to sign in again, whatever the program does."""
+        return self.ended_at or self.started_at + _SESSION_LIFETIME
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -189,12 +195,46 @@ def finish_sign_in(
             raise
         raise SignInError("Bluesky refused the code, because it is too old or was used") from error
 
-    session = _read_session(pending, answer, now)
+    session = OAuthSession(
+        account=pending.account,
+        issuer=pending.server.issuer,
+        key=pending.key,
+        started_at=now,
+        **_read_tokens(answer, now),
+    )
     problem = _find_problem(pending.account, answer)
     if problem is not None:
         _revoke(client, clock, pending.server, session)
         raise SignInError(problem)
     return session
+
+
+def refresh_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> OAuthSession:
+    """Get new tokens for a session. The old ones must not be used again, whatever happens.
+
+    Save the result before anything else, because the refresh token of `session` works once.
+
+    Raises SessionEndedError if Bluesky has ended the session. Raises XrpcError or SignInError
+    if the tokens cannot be renewed now. If Bluesky did carry out that request, the next one
+    raises SessionEndedError.
+    """
+    server = _fetch_server(client, session.issuer)
+    now = clock.now()
+    request = {
+        "client_id": _CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": session.refresh_token,
+    }
+    try:
+        answer = _post(client, clock, server.token_url, request, session.key).body
+    except RejectedError as error:
+        if error.name != "invalid_grant":
+            raise
+        raise SessionEndedError("Bluesky does not renew the sign-in") from error
+    problem = _find_problem(session.account, answer)
+    if problem is not None:
+        raise SignInError(problem)
+    return replace(session, **_read_tokens(answer, now))
 
 
 def end_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> None:
@@ -216,9 +256,15 @@ def _find_problem(account: Account, answer: dict[str, Any]) -> str | None:
     return None
 
 
-def _read_session(
-    pending: PendingSignIn, answer: dict[str, Any], started_at: datetime
-) -> OAuthSession:
+class _Tokens(TypedDict):
+    """The members of a session that change when it is renewed."""
+
+    access_token: str
+    refresh_token: str
+    access_expires_at: datetime
+
+
+def _read_tokens(answer: dict[str, Any], requested_at: datetime) -> _Tokens:
     access_token, refresh_token = answer.get("access_token"), answer.get("refresh_token")
     lifetime = answer.get("expires_in")
     if (
@@ -228,15 +274,11 @@ def _read_session(
         or answer.get("token_type") != "DPoP"
     ):
         raise SignInError("Bluesky's answer has no usable tokens")
-    return OAuthSession(
-        account=pending.account,
-        issuer=pending.server.issuer,
-        key=pending.key,
-        access_token=access_token,
-        refresh_token=refresh_token,
-        access_expires_at=started_at + timedelta(seconds=lifetime),
-        started_at=started_at,
-    )
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "access_expires_at": requested_at + timedelta(seconds=lifetime),
+    }
 
 
 def _revoke(client: XrpcClient, clock: Clock, server: _Server, session: OAuthSession) -> None:

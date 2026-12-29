@@ -949,7 +949,6 @@ class BlockJobs(RuleBasedStateMachine):
     def start_worker(self, caps: Caps) -> None:
         self.caps = caps
         settings = Settings(
-            handle=FakeBluesky.handle,
             app_password=self.pds.app_password,
             hourly_cap=caps.hourly,
             daily_cap=caps.daily,

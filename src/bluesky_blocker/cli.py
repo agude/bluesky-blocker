@@ -670,7 +670,7 @@ def describe_task(task: Task) -> str:
 
 
 def _account_access(session: _Session) -> AccountAccess:
-    return AccountAccess(session.connection, session.settings, session.client, session.clock, _show)
+    return AccountAccess(session.connection, session.client, session.clock, _show)
 
 
 def _or_dash(value: str | None) -> str:
