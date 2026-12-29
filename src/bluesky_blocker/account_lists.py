@@ -50,12 +50,14 @@ def reconcile_started_jobs(
     now: datetime,
     wait_to_retry: Callable[[XrpcError, int], None],
     on_page: Callable[[int], None] | None = None,
-) -> None:
+) -> AccountLists:
     """Reconcile the ledger, and leave out more accounts of every block job started before.
 
     Only the worker calls this. It records the current time as the start of the listing, to
     show when the next one is due. A command must not do so, because it classifies only one
     job.
+
+    Return the lists, for the tasks that wait.
 
     Raises XrpcError, and changes nothing, if a listing fails.
     """
@@ -63,6 +65,7 @@ def reconcile_started_jobs(
     with transaction(connection):
         apply_new_exclusions(connection, lists, listing_began_at=now)
         connection.execute("UPDATE ledger_meta SET listed_at = ?", (to_microseconds(now),))
+    return lists
 
 
 def _read_applied_keys(connection: sqlite3.Connection) -> AbstractSet[str]:

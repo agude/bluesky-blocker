@@ -1,0 +1,421 @@
+"""Tests for the operations that a caller leaves to the worker."""
+
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fake_clock import FakeClock
+from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
+
+from bluesky_blocker import worker as worker_module
+from bluesky_blocker.candidates import CandidatesError
+from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, Settings
+from bluesky_blocker.jobs import AccountLists, JobStateError, cancel_job, start_job
+from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger
+from bluesky_blocker.operations import (
+    PreviewRequest,
+    Request,
+    ResumeRequest,
+    RevertRequest,
+    StartRequest,
+)
+from bluesky_blocker.tasks import Task, add_task, carry_out_task, read_task
+from bluesky_blocker.worker import LEDGER_FILE, Worker
+
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+MINUTE = timedelta(minutes=1)
+HOUR = timedelta(hours=1)
+ALICE = "did:plc:alice"
+BOB = "did:plc:bob"
+CAROL = "did:plc:carol"
+CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
+LIST = "com.atproto.repo.listRecords"
+WRITE = "com.atproto.repo.applyWrites"
+UNAVAILABLE = httpx.Response(503)
+NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
+
+
+class Killed(BaseException):
+    """The process ends here, as if by `kill -9`."""
+
+
+class ActingClock(FakeClock):
+    """A clock that acts at set times during a sleep."""
+
+    def __init__(self, time: datetime) -> None:
+        super().__init__(time)
+        self._actions: list[tuple[datetime, Callable[[], object]]] = []
+
+    def at(self, time: datetime, action: Callable[[], object]) -> None:
+        self._actions.append((time, action))
+        self._actions.sort(key=lambda timed: timed[0])
+
+    def sleep(self, seconds: float) -> None:
+        end = self.time + timedelta(seconds=seconds)
+        while self._actions and self._actions[0][0] <= end:
+            time, action = self._actions.pop(0)
+            self.time = max(self.time, time)
+            action()
+        self.time = max(self.time, end)
+
+
+@pytest.fixture
+def clock() -> ActingClock:
+    return ActingClock(NOW)
+
+
+@pytest.fixture
+def bluesky(clock: ActingClock) -> FakeBluesky:
+    return FakeBluesky(clock)
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(open_ledger(tmp_path / LEDGER_FILE, NOW)) as connection:
+        bind_owner(connection, FakePds.did)
+        yield connection
+
+
+def run_worker(
+    directory: Path,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    *,
+    until: datetime,
+    hourly_cap: int = DEFAULT_HOURLY_CAP,
+    maximum_job_size: int = 10_000,
+) -> None:
+    settings = Settings(
+        handle=FakeBluesky.handle,
+        app_password=bluesky.app_password,
+        hourly_cap=hourly_cap,
+        daily_cap=DEFAULT_DAILY_CAP,
+        data_directory=directory,
+        maximum_job_size=maximum_job_size,
+    )
+    worker = Worker(settings, bluesky.make_client(), clock)
+    clock.at(until, worker.request_stop)
+    worker.run()
+
+
+def preview(*entries: str) -> PreviewRequest:
+    return PreviewRequest(text="\n".join(entries), is_plain_list=True)
+
+
+def count_listings(bluesky: FakeBluesky) -> int:
+    return sum(
+        request.method == LIST
+        and request.parameters["collection"].endswith("follow")
+        and "cursor" not in request.parameters
+        for request in bluesky.requests
+    )
+
+
+def read_result(ledger: sqlite3.Connection, task_id: int) -> Any:
+    task = read_task(ledger, task_id)
+    assert task.status == "done", task.error
+    return task.result
+
+
+def read_error_name(ledger: sqlite3.Connection, task_id: int) -> Any:
+    task = read_task(ledger, task_id)
+    assert task.status == "failed"
+    assert task.error is not None
+    return task.error["name"]
+
+
+def test_every_operation_can_be_left_to_the_worker(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """A caller previews, starts, cancels, resumes, and reverts, and only reads the ledger."""
+    bluesky.other_handles["bob.example"] = BOB
+    bluesky.follow(CAROL)
+    task_ids: list[int] = []
+
+    def add(request: Request) -> Callable[[], None]:
+        return lambda: task_ids.append(add_task(ledger, request, clock.time))
+
+    clock.at(NOW + 1 * MINUTE, add(preview(ALICE, "bob.example", CAROL)))
+    clock.at(NOW + 2 * MINUTE, add(StartRequest(job_id=1, expected_count=2)))
+    clock.at(NOW + 3 * MINUTE, add(RevertRequest(job_id=1)))
+    clock.at(NOW + 4 * MINUTE, add(StartRequest(job_id=2, expected_count=2)))
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 5 * MINUTE)
+
+    previewed, started, reverted, revert_started = (
+        read_result(ledger, task_id) for task_id in task_ids
+    )
+    assert (previewed["job_id"], previewed["accounts_to_block"]) == (1, 2)
+    assert [item["did"] for item in previewed["followed"]] == [CAROL]
+    assert started == {"job_id": 1, "action": "block", "status": "queued"}
+    assert (reverted["target_job_id"], reverted["blocks_to_delete"]) == (1, 2)
+    assert revert_started == {"job_id": 2, "action": "revert", "status": "queued"}
+    written = [request.body["writes"] for request in bluesky.requests if request.method == WRITE]
+    assert [len(writes) for writes in written] == [2, 2]
+    assert bluesky.blocks == {}
+
+
+def test_cancelled_job_is_resumed_by_the_worker(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    start_job(ledger, 1, NO_LISTS, clock.time, expected_count=1)
+    cancel_job(ledger, 1, clock.time)
+
+    task_id = add_task(ledger, ResumeRequest(job_id=1), clock.time)
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+
+    assert read_result(ledger, task_id)["status"] == "queued"
+    assert list(bluesky.blocks.values()) == [ALICE]
+
+
+def test_candidates_file_is_previewed_with_its_options(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.follow(ALICE)
+    text = CANDIDATES_FILE.read_text(encoding="utf-8")
+    task_id = add_task(ledger, PreviewRequest(text=text, include_followed=True), NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    result = read_result(ledger, task_id)
+    assert result["accounts_to_block"] == len(json.loads(text)["accounts"])
+    assert [item["status"] for item in result["followed"]] == ["pending"]
+    # The list is in the job now.
+    assert ledger.execute("SELECT arguments FROM tasks").fetchall() == [(None,)]
+
+
+def test_tasks_that_wait_together_share_one_listing(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    task_ids = [add_task(ledger, preview(did), NOW) for did in (ALICE, BOB, CAROL)]
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [1, 2, 3]
+    assert count_listings(bluesky) == 1
+
+
+def test_started_job_uses_the_listing_of_its_task(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    clock.at(NOW + MINUTE, lambda: add_task(ledger, StartRequest(job_id=1, expected_count=1), NOW))
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+
+    assert list(bluesky.blocks.values()) == [ALICE]
+    assert count_listings(bluesky) == 2
+
+
+def test_failed_task_has_a_named_error_and_does_not_stop_the_others(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.other_handles["alice.example"] = ALICE
+    add_task(ledger, preview(ALICE, BOB), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    too_large = add_task(ledger, StartRequest(job_id=1, expected_count=2), clock.time)
+    unexpected = add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    repeated = add_task(ledger, preview(ALICE, "alice.example"), clock.time)
+    good = add_task(ledger, preview(CAROL), clock.time)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE, maximum_job_size=1)
+
+    assert read_error_name(ledger, too_large) == "job_too_large"
+    assert read_error_name(ledger, unexpected) == "unexpected_count"
+    assert read_error_name(ledger, repeated) == "invalid_input"
+    assert read_result(ledger, good)["accounts_to_block"] == 1
+    assert bluesky.blocks == {}
+
+
+@pytest.mark.parametrize("has_active_job", [False, True])
+def test_task_survives_an_outage_of_the_listing(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    has_active_job: bool,
+) -> None:
+    if has_active_job:
+        add_task(ledger, preview(BOB), NOW)
+        run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+        add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    task_id = add_task(ledger, preview(ALICE), clock.time)
+    # More failures than one listing allows.
+    outage_ends_at = clock.time + HOUR
+
+    def refuse_listings(request: ReceivedRequest) -> None:
+        if request.method == LIST and clock.time < outage_ends_at:
+            bluesky.fail_next(UNAVAILABLE)
+
+    bluesky.before_request = refuse_listings
+
+    run_worker(tmp_path, bluesky, clock, until=clock.time + 2 * HOUR)
+
+    assert read_result(ledger, task_id)["accounts_to_block"] == 1
+
+
+def test_handle_that_cannot_be_resolved_does_not_stop_the_worker(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.other_handles["odd.example"] = ALICE
+
+    def refuse_lookups() -> None:
+        bluesky.lookup_answers.extend([httpx.Response(400, json={"error": "Odd"})] * 5)
+        odd_ids.append(add_task(ledger, preview("odd.example"), clock.time))
+        good_ids.append(add_task(ledger, preview(BOB), clock.time))
+
+    odd_ids: list[int] = []
+    good_ids: list[int] = []
+    clock.at(NOW + MINUTE, refuse_lookups)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + HOUR)
+
+    assert read_error_name(ledger, odd_ids[0]) == "bluesky_unavailable"
+    assert read_result(ledger, good_ids[0])["accounts_to_block"] == 1
+
+
+def test_killed_worker_carries_out_a_task_only_once(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker is killed after the operation, but before the result is saved."""
+    task_id = add_task(ledger, preview(ALICE), NOW)
+    ledger.execute(
+        """
+        CREATE TRIGGER fail_once BEFORE UPDATE ON tasks
+        BEGIN SELECT RAISE(ABORT, 'killed'); END
+        """
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="killed"):
+        run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+    ledger.execute("DROP TRIGGER fail_once")
+
+    # The next worker is killed right after the result is saved.
+    def carry_out_and_die(*arguments: Any, **options: Any) -> None:
+        carry_out_task(*arguments, **options)
+        raise Killed
+
+    monkeypatch.setattr(worker_module, "carry_out_task", carry_out_and_die)
+    with pytest.raises(Killed):
+        run_worker(tmp_path, bluesky, clock, until=clock.time + MINUTE)
+    monkeypatch.undo()
+    run_worker(tmp_path, bluesky, clock, until=clock.time + MINUTE)
+
+    assert read_result(ledger, task_id)["job_id"] == 1
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("is_batch_unsettled", [False, True])
+def test_task_is_carried_out_during_a_rate_limit(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    is_batch_unsettled: bool,
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    # The header has whole seconds.
+    reset_at = (clock.time + HOUR).replace(microsecond=0)
+    limited = httpx.Response(429, headers={"RateLimit-Reset": str(int(reset_at.timestamp()))})
+    # If the result of the first request is unknown, no other batch can be sent before this one.
+    answers: list[Fault | httpx.Response] = [limited]
+    if is_batch_unsettled:
+        answers.insert(0, Fault.DROP_REQUEST)
+    write_count = len(answers) + 1
+
+    def answer_write(request: ReceivedRequest) -> None:
+        if request.method == WRITE and answers:
+            bluesky.fail_next(answers.pop(0))
+
+    bluesky.before_request = answer_write
+    added_at = clock.time + 10 * MINUTE
+    task_ids: list[int] = []
+    clock.at(added_at, lambda: task_ids.append(add_task(ledger, preview(BOB), clock.time)))
+
+    run_worker(tmp_path, bluesky, clock, until=reset_at + 10 * MINUTE)
+
+    task = read_task(ledger, task_ids[0])
+    assert task.finished_at is not None
+    assert task.finished_at < added_at + MINUTE
+    write_times = [request.time for request in bluesky.requests if request.method == WRITE]
+    assert len(write_times) == write_count
+    assert write_times[-1] >= reset_at
+    assert list(bluesky.blocks.values()) == [ALICE]
+
+
+def test_steady_tasks_do_not_stop_the_jobs(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    tasks_left = 50
+
+    def add_next_task(request: ReceivedRequest) -> None:
+        # A new task is there each time that the worker has read the account for the last one.
+        nonlocal tasks_left
+        if request.method == LIST and tasks_left and not bluesky.blocks:
+            tasks_left -= 1
+            add_task(ledger, preview(BOB), clock.time)
+
+    bluesky.before_request = add_next_task
+
+    run_worker(tmp_path, bluesky, clock, until=clock.time + 10 * MINUTE)
+
+    assert list(bluesky.blocks.values()) == [ALICE]
+    assert tasks_left > 40
+
+
+@pytest.mark.parametrize(
+    ("request_to_refuse", "error_type"),
+    [
+        (PreviewRequest(text="{}"), CandidatesError),
+        (preview("not an account"), CandidatesError),
+        (StartRequest(job_id=1, expected_count=1), JobStateError),
+        (ResumeRequest(job_id=1), JobStateError),
+        (RevertRequest(job_id=1), JobStateError),
+    ],
+    ids=["file", "list", "start", "resume", "revert"],
+)
+def test_request_that_would_fail_anyway_is_not_added(
+    ledger: sqlite3.Connection, request_to_refuse: Request, error_type: type[Exception]
+) -> None:
+    ledger.execute(
+        "INSERT INTO jobs (action, status, created_at, started_at) VALUES ('block', 'queued', 0, 0)"
+    )
+
+    with pytest.raises(error_type):
+        add_task(ledger, request_to_refuse, NOW)
+
+    assert ledger.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+
+
+def test_new_task_is_pending(ledger: sqlite3.Connection) -> None:
+    task_id = add_task(ledger, preview(ALICE), NOW)
+
+    assert read_task(ledger, task_id) == Task(
+        task_id=task_id,
+        operation="preview",
+        status=read_task(ledger, task_id).status,
+        result=None,
+        error=None,
+        created_at=NOW,
+        finished_at=None,
+    )
+    assert read_task(ledger, task_id).status == "pending"
+    with pytest.raises(UnknownTaskError):
+        read_task(ledger, task_id + 1)

@@ -1009,6 +1009,65 @@ def test_json_rebuild_lists_and_returns_lost_blocks(
     assert rebuilt == {"job_id": 1, "block_count": 2, "is_new": True}
 
 
+@pytest.mark.parametrize("command", ["preview", "start", "resume", "revert"])
+def test_background_command_sends_nothing_and_names_its_task(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    _preview_dids(tmp_path, bluesky, clock, CAROL)
+    _preview_dids(tmp_path, bluesky, clock, CAROL)
+    assert _command(tmp_path, bluesky, clock, "start", "3", "--expect", "1") == 0
+    assert _command(tmp_path, bluesky, clock, "cancel", "3") == 0
+    arguments = {
+        "preview": ["--dids", str(tmp_path / "accounts.txt")],
+        "start": ["2", "--expect", "1"],
+        "resume": ["3"],
+        "revert": ["1"],
+    }[command]
+    request_count = len(bluesky.requests)
+
+    task = _json_command(tmp_path, bluesky, clock, capsys, command, *arguments, "--background")
+    assert (task["task_id"], task["operation"], task["status"]) == (1, command, "pending")
+    assert _command(tmp_path, bluesky, clock, "task", "1") == 0
+    assert capsys.readouterr().out == f"Task 1 ({command}): waits for the worker\n"
+    assert len(bluesky.requests) == request_count
+
+    _run_worker(tmp_path, bluesky, clock)
+    finished = _json_command(tmp_path, bluesky, clock, capsys, "task", "1")
+    assert finished["status"] == "done"
+    assert (
+        finished["result"]["job_id"]
+        == {"preview": 4, "start": 2, "resume": 3, "revert": 4}[command]
+    )
+    assert finished["error"] is None
+    assert _command(tmp_path, bluesky, clock, "task", "1") == 0
+    header, *result = capsys.readouterr().out.splitlines()
+    assert header == f"Task 1 ({command}): done"
+    assert json.loads("\n".join(result)) == finished["result"]
+
+
+def test_failed_task_shows_its_error(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "5", "--background") == 0
+    _run_worker(tmp_path, bluesky, clock)
+
+    task = _json_command(tmp_path, bluesky, clock, capsys, "task", "1")
+    assert (task["status"], task["result"]) == ("failed", None)
+    assert task["error"]["name"] == "unexpected_count"
+    assert _command(tmp_path, bluesky, clock, "task", "1") == 0
+    assert capsys.readouterr().out == (
+        "Task 1 (start): failed. job 1 would block 1 accounts, not the expected 5\n"
+    )
+    unknown = _json_command(tmp_path, bluesky, clock, capsys, "task", "2", exit_status=1)
+    assert unknown["error"]["name"] == "unknown_task"
+
+
 def test_json_errors_have_names_and_numbers(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:

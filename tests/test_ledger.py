@@ -20,6 +20,7 @@ from bluesky_blocker.ledger import (
     transaction,
 )
 
+VERSION_1_SCHEMA = Path(__file__).parent / "fixtures" / "ledger-v1.sql"
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
 SENT_AT = to_microseconds(NOW)
 
@@ -124,7 +125,7 @@ def test_ledger_refuses_different_account_did(path: Path) -> None:
 @pytest.mark.parametrize(
     ("statement", "version"),
     [
-        pytest.param("PRAGMA user_version = 2", 2, id="newer-ledger"),
+        pytest.param("PRAGMA user_version = 3", 3, id="newer-ledger"),
         pytest.param("CREATE TABLE notes (text)", 0, id="another-program's-database"),
     ],
 )
@@ -137,6 +138,62 @@ def test_unknown_schema_version_is_refused(path: Path, statement: str, version: 
         open_ledger(path, NOW)
 
     assert path.read_bytes() == contents
+
+
+def read_schema(connection: sqlite3.Connection) -> list[tuple[str, str]]:
+    return connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
+    ).fetchall()
+
+
+def test_ledger_of_version_1_is_upgraded_and_keeps_its_rows(
+    path: Path, filled_ledger: sqlite3.Connection, tmp_path: Path
+) -> None:
+    tables = ("ledger_meta", "jobs", "posts", "batches", "items", "item_sources")
+    old_path = tmp_path / "old.db"
+    with closing(sqlite3.connect(old_path)) as connection:
+        connection.executescript(VERSION_1_SCHEMA.read_text(encoding="utf-8"))
+        connection.execute("ATTACH ? AS filled", (str(path),))
+        for table in tables:
+            connection.execute(f"INSERT INTO {table} SELECT * FROM filled.{table}")
+        connection.commit()
+
+    with closing(open_ledger(old_path, NOW)) as upgraded:
+        assert read_schema(upgraded) == read_schema(filled_ledger)
+        for table in tables:
+            rows = upgraded.execute(f"SELECT * FROM {table}").fetchall()
+            assert rows
+            assert rows == filled_ledger.execute(f"SELECT * FROM {table}").fetchall()
+        assert upgraded.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    with closing(open_ledger(old_path, NOW)) as reopened:
+        assert read_schema(reopened) == read_schema(filled_ledger)
+
+
+@pytest.mark.parametrize("outer_fails", [False, True])
+def test_failed_inner_transaction_undoes_only_its_own_changes(
+    ledger: sqlite3.Connection, outer_fails: bool
+) -> None:
+    def change() -> None:
+        with transaction(ledger):
+            add_row(ledger, "jobs", BLOCK_JOB_ROW)
+            with transaction(ledger):
+                add_row(ledger, "jobs", BLOCK_JOB_ROW)
+            with pytest.raises(LookupError), transaction(ledger):
+                add_row(ledger, "jobs", BLOCK_JOB_ROW)
+                raise LookupError
+            assert count_rows(ledger, "jobs") == 2
+            if outer_fails:
+                raise KeyError
+
+    if outer_fails:
+        with pytest.raises(KeyError):
+            change()
+    else:
+        change()
+
+    assert not ledger.in_transaction
+    assert count_rows(ledger, "jobs") == (0 if outer_fails else 2)
 
 
 def test_failed_transaction_changes_nothing(ledger: sqlite3.Connection) -> None:

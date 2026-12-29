@@ -33,13 +33,15 @@ from bluesky_blocker.batches import (
     Wait,
     build_next_batch,
 )
+from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.clock import Clock, SystemClock, from_microseconds, to_microseconds
 from bluesky_blocker.config import APP_PASSWORD_VARIABLE, Settings, SettingsError
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
-from bluesky_blocker.repository import Record, Repository
+from bluesky_blocker.operations import CurrentLists, resolve_accounts
+from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session, WrongAccountError
 from bluesky_blocker.settlement import (
@@ -53,6 +55,12 @@ from bluesky_blocker.settlement import (
     send_batch,
     settle_batch,
     settle_from_records,
+)
+from bluesky_blocker.tasks import (
+    carry_out_task,
+    fail_task,
+    has_pending_tasks,
+    read_pending_tasks,
 )
 from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
 
@@ -164,6 +172,8 @@ class Worker:
             clock=self._clock,
             lifecycle=self._lifecycle,
             waits=waits,
+            client=self._client,
+            maximum_job_size=self._settings.maximum_job_size,
             snapshots=SnapshotSchedule(connection, self._settings.data_directory, self._clock),
         )
 
@@ -335,6 +345,8 @@ class _JobLoop:
     clock: Clock
     lifecycle: _Lifecycle
     waits: _Waits
+    client: XrpcClient
+    maximum_job_size: int
     snapshots: SnapshotSchedule
 
     size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
@@ -346,12 +358,18 @@ class _JobLoop:
     write_problem: str | None = field(default=None, init=False)
 
     def run_round(self) -> None:
-        """Settle the last batch, list the blocks and follows, or send the next batch."""
+        """Carry out the tasks. Then settle the last batch, list the accounts, or send a batch.
+
+        A round with tasks still does one of the others. Otherwise, a caller that adds one task
+        after another would stop every job.
+        """
         self.lifecycle.check_in()
         self.waits.wait_for_clock()
         # Read this first, so that a wait also notices a change from earlier in the round.
         ledger_version = self._read_ledger_version()
         self.snapshots.save_if_due()
+        if has_pending_tasks(self.connection):
+            self._carry_out_tasks()
 
         batch = load_unsettled_batch(self.connection)
         if batch is not None:
@@ -390,8 +408,64 @@ class _JobLoop:
         self._wait_for_change(_NEVER, ledger_version)
 
     def _wait_for_change(self, until: datetime, ledger_version: int) -> None:
-        """Wait until a time, or until a command changes the ledger, because a job may be new."""
-        self.waits.wait(until, is_over=lambda: self._read_ledger_version() != ledger_version)
+        """Wait until a time, or until a command changes the ledger, because a job may be new.
+
+        Do not wait for a task that is still there, because no command will change the ledger.
+        """
+        self.waits.wait(
+            until,
+            is_over=lambda: (
+                self._read_ledger_version() != ledger_version or has_pending_tasks(self.connection)
+            ),
+        )
+
+    # Tasks
+
+    def _carry_out_tasks(self) -> None:
+        """Read the account once, and then carry out every task that was waiting before.
+
+        The tasks still wait after a listing that failed.
+        """
+        ready_tasks = []
+        for task in read_pending_tasks(self.connection):
+            try:
+                ready_tasks.append((task, resolve_accounts(task.request, self._find_did)))
+            except (CandidatesError, IdentityError, XrpcError) as error:
+                name = fail_task(self.connection, task.task_id, error, self.clock.now())
+                _LOGGER.info("Task %d: failed (%s)", task.task_id, name)
+        if not ready_tasks:
+            return
+        current = self._list_accounts()
+        if current is None:
+            return
+        for task, accounts in ready_tasks:
+            error_name = carry_out_task(
+                self.connection,
+                task,
+                current,
+                self.clock.now(),
+                accounts=accounts,
+                maximum_job_size=self.maximum_job_size,
+            )
+            result = "done" if error_name is None else f"failed ({error_name})"
+            _LOGGER.info("Task %d: %s", task.task_id, result)
+
+    def _find_did(self, handle: str) -> str | None:
+        """Return the DID of a handle, or None if nobody has it.
+
+        Raises the last error after several failures. One handle that Bluesky never answers for
+        must not stop every job.
+        """
+        failure_count = 0
+        while True:
+            self.lifecycle.check_in()
+            try:
+                return resolve_handle(self.client, handle)
+            except (XrpcError, IdentityError) as error:
+                failure_count += 1
+                if failure_count == MAXIMUM_PAGE_FAILURES:
+                    raise
+                self.waits.wait_to_retry(error, failure_count)
 
     # Listings
 
@@ -401,8 +475,12 @@ class _JobLoop:
             return True
         return self.clock.now() - from_microseconds(listed_at) > _LONGEST_LISTING_AGE
 
-    def _list_accounts(self) -> None:
-        """Leave out accounts that the user has followed or blocked since the last listing."""
+    def _list_accounts(self) -> CurrentLists | None:
+        """Leave out accounts that the user has followed or blocked since the last listing.
+
+        Return the lists, or None after a wait if the listing failed.
+        """
+        began_at = self.clock.now()
         page_count = 0
 
         def wait_to_retry(error: XrpcError, _: int) -> None:
@@ -415,14 +493,15 @@ class _JobLoop:
             self.lifecycle.check_in()
 
         try:
-            reconcile_started_jobs(
-                self.connection, self.repository, self.clock.now(), wait_to_retry, count_page
+            lists = reconcile_started_jobs(
+                self.connection, self.repository, began_at, wait_to_retry, count_page
             )
         except XrpcError as error:
             self._wait_after_failed_read(error)
-            return
+            return None
         self.read_failures = 0
         _LOGGER.info("Listed the follows and blocks, in %d pages", page_count)
+        return CurrentLists(lists=lists, began_at=began_at)
 
     # Batches
 
@@ -502,7 +581,10 @@ class _JobLoop:
                 self._wait_to_resend(batch, until)
 
     def _wait_to_resend(self, batch: Batch, until: datetime) -> None:
-        """Wait even if a job is new, because no other batch can be sent before this one."""
+        """Wait even if a job is new, because no other batch can be sent before this one.
+
+        A task ends the wait, because its caller waits for it. The next round then waits again.
+        """
         self.batch_to_resend = batch
         _LOGGER.info(
             "Job %d: waiting to send a batch of %d again until %s",
@@ -510,7 +592,11 @@ class _JobLoop:
             len(batch.writes),
             _format_time(until),
         )
-        self.waits.wait(until, problem=self.write_problem)
+        self.waits.wait(
+            until,
+            problem=self.write_problem,
+            is_over=lambda: has_pending_tasks(self.connection),
+        )
 
     # Failures
 

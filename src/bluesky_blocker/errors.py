@@ -16,13 +16,14 @@ from bluesky_blocker.jobs import (
     UnknownAccountError,
     UnknownJobError,
 )
-from bluesky_blocker.ledger import LedgerError
+from bluesky_blocker.ledger import LedgerError, UnknownTaskError
 from bluesky_blocker.rebuild import RebuildError
 from bluesky_blocker.reverts import UnknownPostError
 from bluesky_blocker.xrpc import RateLimitedError, XrpcError
 
 # A subclass comes before its base class, because the first match gives the name.
 _NAMES: tuple[tuple[type[Exception], str], ...] = (
+    (UnknownTaskError, "unknown_task"),
     (UnknownJobError, "unknown_job"),
     (UnknownAccountError, "unknown_account"),
     (UnknownPostError, "unknown_post"),

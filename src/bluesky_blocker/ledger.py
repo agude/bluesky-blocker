@@ -19,12 +19,16 @@ from bluesky_blocker.candidates import SourceKind
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _BUSY_TIMEOUT_SECONDS = 30
 
 
 class LedgerError(Exception):
     """The ledger has an unknown schema version or belongs to another account."""
+
+
+class UnknownTaskError(Exception):
+    """The ledger has no task with this ID."""
 
 
 class JobAction(StrEnum):
@@ -87,10 +91,38 @@ class BatchOutcome(StrEnum):
     UNCERTAIN = "uncertain"
 
 
+class TaskStatus(StrEnum):
+    """How far a task has progressed. The values are stored in the ledger."""
+
+    PENDING = "pending"
+    DONE = "done"
+    FAILED = "failed"
+
+
 def _list_values(values: type[StrEnum]) -> str:
     """Write the values of an enum as a list for the SQL operator IN."""
     return ", ".join(f"'{value}'" for value in values)
 
+
+# An operation that the worker carries out, because it needs the account's follows and blocks.
+# The arguments, the result, and the error are JSON objects. The arguments of a preview hold its
+# whole list, so they are removed at the end.
+_TASKS_TABLE = f"""
+    CREATE TABLE tasks (
+        id INTEGER PRIMARY KEY,
+        operation TEXT NOT NULL,
+        arguments TEXT,
+        status TEXT NOT NULL CHECK (status IN ({_list_values(TaskStatus)})),
+        result TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        CHECK ((status = 'pending') = (arguments IS NOT NULL)),
+        CHECK ((status = 'pending') = (finished_at IS NULL)),
+        CHECK ((status = 'done') = (result IS NOT NULL)),
+        CHECK ((status = 'failed') = (error IS NOT NULL))
+    ) STRICT
+"""
 
 _SCHEMA = (
     """
@@ -204,15 +236,19 @@ _SCHEMA = (
     "CREATE INDEX items_by_job_and_status ON items (job_id, status)",
     "CREATE INDEX items_by_record_key ON items (rkey)",
     "CREATE INDEX batches_by_time ON batches (sent_at)",
+    _TASKS_TABLE,
 )
+
+# The statements that bring a ledger from each older version to the next one.
+_UPGRADES = {1: (_TASKS_TABLE,)}
 
 
 def open_ledger(path: Path, now: datetime) -> sqlite3.Connection:
-    """Open the ledger, and create it if the file is missing or empty.
+    """Open the ledger. Create it if the file is missing or empty, and upgrade an older version.
 
     The connection commits each statement by itself. Use `transaction()` to group them.
 
-    Raises LedgerError, and leaves the file unchanged, if it has another schema version.
+    Raises LedgerError, and leaves the file unchanged, if it has an unknown schema version.
     """
     connection = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_SECONDS, isolation_level=None)
     try:
@@ -231,9 +267,15 @@ def transaction(connection: sqlite3.Connection) -> Iterator[None]:
     """Commit every change made in the block, or none of them if it raises.
 
     The block has the ledger's only write lock from its start, so what it reads stays
-    current until it ends. Do not wait or send requests in the block. Transactions cannot
-    be nested.
+    current until it ends. Do not wait or send requests in the block.
+
+    A transaction in another one is a part of it. If the inner one raises, only its own changes
+    are undone. If it ends well, the outer one decides whether its changes are committed.
     """
+    if connection.in_transaction:
+        with _savepoint(connection):
+            yield
+        return
     connection.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -243,6 +285,20 @@ def transaction(connection: sqlite3.Connection) -> Iterator[None]:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
         raise
+
+
+@contextmanager
+def _savepoint(connection: sqlite3.Connection) -> Iterator[None]:
+    connection.execute("SAVEPOINT inner_transaction")
+    try:
+        yield
+    except BaseException:
+        # As in `transaction`, SQLite may have rolled back everything.
+        if connection.in_transaction:
+            connection.execute("ROLLBACK TO inner_transaction")
+            connection.execute("RELEASE inner_transaction")
+        raise
+    connection.execute("RELEASE inner_transaction")
 
 
 def bind_owner(connection: sqlite3.Connection, owner_did: str) -> None:
@@ -266,9 +322,15 @@ def _create_or_check_schema(connection: sqlite3.Connection, now: datetime) -> No
         (table_count,) = connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
         if version == 0 and table_count == 0:
             _create_schema(connection, now)
-        elif version != _SCHEMA_VERSION:
+            return
+        while version in _UPGRADES:
+            for statement in _UPGRADES[version]:
+                connection.execute(statement)
+            version += 1
+            connection.execute(f"PRAGMA user_version = {version}")
+        if version != _SCHEMA_VERSION:
             raise LedgerError(
-                f"schema version {version} is not supported, only version {_SCHEMA_VERSION}"
+                f"schema version {version} is not supported, only up to {_SCHEMA_VERSION}"
             )
 
 

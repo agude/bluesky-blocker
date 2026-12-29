@@ -37,7 +37,14 @@ from bluesky_blocker.jobs import (
     set_choice,
     summarize_job,
 )
-from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError, open_ledger
+from bluesky_blocker.ledger import (
+    ItemStatus,
+    JobAction,
+    JobStatus,
+    LedgerError,
+    TaskStatus,
+    open_ledger,
+)
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.operations import (
     Outcome,
@@ -54,11 +61,14 @@ from bluesky_blocker.operations import (
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
 from bluesky_blocker.reverts import RevertSummary
 from bluesky_blocker.status import count_words, describe_job, describe_report, find_job, read_report
+from bluesky_blocker.tasks import Task, add_task, make_task_document, read_task
 from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
 from bluesky_blocker.xrpc import XrpcClient
 
 # These commands run until they are stopped, or answer only with their exit status.
 _COMMANDS_WITHOUT_JSON = frozenset({"worker", "healthcheck"})
+# These commands read all follows and blocks of the account, which takes minutes.
+_BACKGROUND_COMMANDS = ("preview", "start", "resume", "revert")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -89,11 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_resume_command(commands)
     _add_revert_command(commands)
     _add_rebuild_command(commands)
+    _add_task_command(commands)
     commands.add_parser("worker", help="carry out the queued jobs, until the process is stopped")
     commands.add_parser(
         "healthcheck",
         help="exit with 0 if the worker has checked in within the last 5 minutes",
     )
+    for name in _BACKGROUND_COMMANDS:
+        commands.choices[name].add_argument(
+            "--background",
+            action="store_true",
+            help="leave the work to the worker, and print the number of its task at once",
+        )
     for name, command in commands.choices.items():
         if name not in _COMMANDS_WITHOUT_JSON:
             command.add_argument(
@@ -218,7 +235,16 @@ def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
 
 
 def _run_operation(arguments: argparse.Namespace, session: _Session, request: Request) -> int:
-    """Read the account, which takes minutes, and then do what the request asks for."""
+    """Read the account and do what the request asks for, or leave both to the worker."""
+    if arguments.background:
+        task_id = add_task(session.connection, request, session.clock.now())
+        _print_result(
+            arguments,
+            f"Task {task_id} waits for the worker. "
+            f"To see its result: bluesky-blocker task {task_id}",
+            make_task_document(read_task(session.connection, task_id)),
+        )
+        return 0
     check_request(session.connection, request)
     access = _account_access(session)
     accounts = resolve_accounts(request, access.find_did)
@@ -535,6 +561,28 @@ def _run_rebuild(arguments: argparse.Namespace, session: _Session) -> int:
         make_rebuilt_job_document(rebuilt),
     )
     return 0
+
+
+def _add_task_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    task = commands.add_parser("task", help="show the result of a command with --background")
+    task.add_argument("task", metavar="TASK", type=int)
+    task.set_defaults(handle_command=_run_task)
+
+
+def _run_task(arguments: argparse.Namespace, session: _Session) -> int:
+    task = read_task(session.connection, arguments.task)
+    _print_result(arguments, describe_task(task), make_task_document(task))
+    return 0
+
+
+def describe_task(task: Task) -> str:
+    """Describe a task, with its result or its error if it is finished."""
+    header = f"Task {task.task_id} ({task.operation})"
+    if task.status == TaskStatus.PENDING:
+        return f"{header}: waits for the worker"
+    if task.error is not None:
+        return f"{header}: failed. {task.error['message']}"
+    return f"{header}: done\n{json.dumps(task.result, indent=2)}"
 
 
 def _account_access(session: _Session) -> AccountAccess:

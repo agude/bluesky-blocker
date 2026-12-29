@@ -108,6 +108,7 @@ with `items`, because another program can also give several blocks one time.
 | `cancel JOB` | Stop a job. The blocks that it has made stay |
 | `resume JOB` | Continue a cancelled or failed job |
 | `revert JOB` | Save a preview that would undo a job |
+| `task TASK` | Show the result of a command that ran with `--background` |
 | `rebuild [--created-at TIME]` | Get lost blocks back into their job, or list what is lost |
 | `worker` | Carry out the started jobs |
 | `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
@@ -140,18 +141,40 @@ Decide by the `name`, because the wording of the message can change:
 
 | Name | Meaning |
 | --- | --- |
-| `unknown_job`, `unknown_account`, `unknown_post` | The ledger or the job does not have it |
+| `unknown_task`, `unknown_job`, `unknown_account`, `unknown_post` | The ledger or the job does not have it |
 | `wrong_job_state` | The job's state does not allow the command, such as `start` for a queued job |
 | `unexpected_count` | The job would now change `actual_count` accounts. Nothing was queued |
 | `job_too_large` | The job is above `maximum_count`. Nothing was queued |
 | `rebuild_refused`, `job_refused` | The job cannot be rebuilt or used this way |
 | `invalid_input`, `file_unavailable` | The list is not valid, or cannot be read |
-| `invalid_settings`, `unknown_handle`, `wrong_ledger` | A setting is wrong, or the ledger belongs to another account |
+| `invalid_settings`, `wrong_ledger` | A setting is wrong, or the ledger is not for this account or version |
+| `unknown_handle` | A handle, such as `BSKY_HANDLE`, has no usable account |
 | `ledger_unavailable` | The ledger is locked or cannot be written |
 | `rate_limited` | Bluesky refuses requests until `retry_at` |
 | `bluesky_unavailable` | Bluesky did not give a usable answer |
 
 If the exit status is 2, standard output is empty.
+
+`preview`, `start`, `resume`, and `revert` read all of your follows and blocks. A caller that
+cannot wait for that, such as a web server, adds `--background`. The command then returns at once,
+and the worker does the work:
+
+```sh
+bluesky-blocker preview --dids accounts.txt --background --json   # Prints the task_id.
+bluesky-blocker task 1 --json                                     # The status of the task.
+```
+
+The `status` of a task is `pending`, `done`, or `failed`. When it is `done`, `result` is the object
+that the command would have printed. When it is `failed`, `error` has a name from the table. `task`
+exits with 0 in both cases. Tasks need a running worker, which `status --json` shows as
+`worker.is_running`. The worker carries out tasks during a rate limit too, but during an outage of
+Bluesky they wait.
+
+A Python program can call the package instead. `operations.py` has the requests, and `tasks.py`
+adds them and reads their results.
+
+A ledger is upgraded the first time that a newer version opens it. An older version then refuses
+it, so keep a copy of the ledger if you may want to go back.
 
 ## Development
 
