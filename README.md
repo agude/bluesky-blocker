@@ -27,6 +27,26 @@ refuses a block job above the maximum size, but a revert can have any size.
 The directory holds the ledger, `state.db`, which records every block that this program made.
 `revert` needs it. Keep it on a local disk, and use one directory for each Bluesky account.
 
+### Sign in
+
+```sh
+bluesky-blocker sign-in alice.example   # Later, `sign-in` alone is enough.
+```
+
+The command prints a link. Open it on any device, and approve on Bluesky's own page. The browser
+then shows an error page, because nothing answers at the address that Bluesky sends it to. Copy the
+whole address of that page, and paste it into the terminal.
+
+This gives the program the right to create and delete blocks of your account, and nothing else. It
+never sees your password. A sign-in lasts two weeks, and `status` shows when it ends. `sign-out`
+ends it earlier.
+
+The tokens are in the `oauth` directory of the data directory, which only the user of the program
+can read. They let their holder block and unblock from your account, so do not copy them, and do
+not share them with another container.
+
+The worker does not use this sign-in yet. It still needs `BSKY_APP_PASSWORD`.
+
 ### Block accounts
 
 Start the worker, and leave it running:
@@ -99,6 +119,8 @@ with `items`, because another program can also give several blocks one time.
 
 | Command | Effect |
 | --- | --- |
+| `sign-in [HANDLE]` | Give the program the right to change the blocks of your account |
+| `sign-out` | End the sign-in, and delete it |
 | `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
 | `preview --dids FILE` | The same for a plain list of DIDs or handles |
 | `items JOB [--excluded REASON]` | List the accounts of a job |
@@ -149,6 +171,10 @@ Decide by the `name`, because the wording of the message can change:
 | `invalid_input`, `file_unavailable` | The list is not valid, or cannot be read |
 | `invalid_settings`, `wrong_ledger` | A setting is wrong, or the ledger is not for this account or version |
 | `unknown_handle` | A handle, such as `BSKY_HANDLE`, has no usable account |
+| `not_signed_in` | There is no sign-in, or the first `sign-in` has no handle |
+| `sign_in_failed` | Bluesky or the user refused the sign-in, or it was for another account |
+| `sign_in_unreadable` | The saved sign-in is damaged. A new `sign-in` replaces it |
+| `terminal_required` | `sign-in` needs a person at a terminal |
 | `ledger_unavailable` | The ledger is locked or cannot be written |
 | `rate_limited` | Bluesky refuses requests until `retry_at` |
 | `bluesky_unavailable` | Bluesky did not give a usable answer |

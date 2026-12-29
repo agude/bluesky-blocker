@@ -441,7 +441,10 @@ class FakeBluesky(FakePds):
             "type": "AtprotoPersonalDataServer",
             "serviceEndpoint": self.origin,
         }
-        return httpx.Response(200, json={"id": self.did, "service": [service]})
+        names = [f"at://{self.handle}"]
+        return httpx.Response(
+            200, json={"id": self.did, "alsoKnownAs": names, "service": [service]}
+        )
 
 
 class _Collection:

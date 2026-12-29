@@ -310,9 +310,21 @@ def bind_owner(connection: sqlite3.Connection, owner_did: str) -> None:
         connection.execute(
             "UPDATE ledger_meta SET owner_did = ? WHERE owner_did IS NULL", (owner_did,)
         )
-        (recorded_did,) = connection.execute("SELECT owner_did FROM ledger_meta").fetchone()
-    if recorded_did != owner_did:
-        raise LedgerError(f"the ledger belongs to {recorded_did}, not to {owner_did}")
+        check_owner(connection, owner_did)
+
+
+def check_owner(connection: sqlite3.Connection, did: str) -> None:
+    """Raise LedgerError if the ledger belongs to another account. It can belong to nobody."""
+    owner_did = read_owner(connection)
+    if owner_did not in (None, did):
+        raise LedgerError(f"the ledger belongs to {owner_did}, not to {did}")
+
+
+def read_owner(connection: sqlite3.Connection) -> str | None:
+    """Return the DID of the ledger's account, or None before its first use."""
+    (owner_did,) = connection.execute("SELECT owner_did FROM ledger_meta").fetchone()
+    assert owner_did is None or isinstance(owner_did, str)
+    return owner_did
 
 
 def _create_or_check_schema(connection: sqlite3.Connection, now: datetime) -> None:

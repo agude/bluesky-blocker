@@ -17,9 +17,16 @@ from bluesky_blocker.jobs import (
     UnknownJobError,
 )
 from bluesky_blocker.ledger import LedgerError, UnknownTaskError
+from bluesky_blocker.oauth import NotSignedInError, SignInError
 from bluesky_blocker.rebuild import RebuildError
 from bluesky_blocker.reverts import UnknownPostError
+from bluesky_blocker.session_file import SessionFileError
 from bluesky_blocker.xrpc import RateLimitedError, XrpcError
+
+
+class NoTerminalError(Exception):
+    """A command that needs a person was run without a terminal."""
+
 
 # A subclass comes before its base class, because the first match gives the name.
 _NAMES: tuple[tuple[type[Exception], str], ...] = (
@@ -38,6 +45,10 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (LedgerError, "wrong_ledger"),
     (sqlite3.OperationalError, "ledger_unavailable"),
     (IdentityError, "unknown_handle"),
+    (NotSignedInError, "not_signed_in"),
+    (SignInError, "sign_in_failed"),
+    (SessionFileError, "sign_in_unreadable"),
+    (NoTerminalError, "terminal_required"),
     (RateLimitedError, "rate_limited"),
     (XrpcError, "bluesky_unavailable"),
     (OSError, "file_unavailable"),

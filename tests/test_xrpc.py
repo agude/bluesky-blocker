@@ -575,3 +575,61 @@ def test_result_repr_does_not_contain_tokens() -> None:
 
     assert result.body == {"accessJwt": TOKEN}
     assert TOKEN not in repr(result)
+
+
+def make_proof(nonce: str | None) -> str:
+    return f"proof-with-{nonce}"
+
+
+def test_form_is_sent_again_with_the_nonce_that_the_server_wants() -> None:
+    proofs: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        proofs.append(request.headers["DPoP"])
+        assert request.content == b"code=synthetic+code"
+        if len(proofs) == 1:
+            headers = {"DPoP-Nonce": "nonce-1"}
+            return httpx.Response(400, json={"error": "use_dpop_nonce"}, headers=headers)
+        return httpx.Response(200, json={"a": 1}, headers={"DPoP-Nonce": "nonce-2"})
+
+    client = make_client(handle)
+    for _ in range(2):
+        form = {"code": "synthetic code"}
+        assert client.post_form("https://auth.example/token", form, prove=make_proof).body == {
+            "a": 1
+        }
+    assert proofs == ["proof-with-None", "proof-with-nonce-1", "proof-with-nonce-2"]
+
+
+def test_nonce_belongs_to_one_server() -> None:
+    proofs: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        proofs.append(request.headers["DPoP"])
+        return httpx.Response(201, headers={"DPoP-Nonce": f"from-{request.url.host}"})
+
+    client = make_client(handle)
+    for host in ("a.example", "b.example", "a.example"):
+        assert client.post_form(f"https://{host}/x", {}, prove=make_proof).body == {}
+    assert proofs == ["proof-with-None", "proof-with-None", "proof-with-from-a.example"]
+
+
+def test_failed_form_is_not_sent_again() -> None:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(302, headers={"Location": "https://other.example/"})
+
+    with pytest.raises(UncertainError):
+        make_client(handle).post_form("https://auth.example/token", {}, prove=make_proof)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://auth.example/token", "https://auth.example/token?a=1", "https://a@auth.example/token"],
+)
+def test_form_needs_a_plain_https_address(url: str) -> None:
+    with pytest.raises(ValueError, match="not an https address"):
+        answer(httpx.Response(200)).post_form(url, {}, prove=make_proof)

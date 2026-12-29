@@ -15,9 +15,12 @@ from bluesky_blocker.exclusions import Exclusion
 from bluesky_blocker.jobs import UnknownJobError
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, transaction
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
+from bluesky_blocker.oauth import OAuthSession
 
 _MINUTE = timedelta(minutes=1)
 _HOUR = timedelta(hours=1)
+# Long enough to notice, in a session of two weeks.
+_SIGN_IN_WARNING_TIME = timedelta(days=3)
 _TIME_FORMAT = "%Y-%m-%d %H:%M UTC"
 _ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.RUNNING)
 
@@ -127,6 +130,20 @@ def describe_job(report: Report, job_id: int) -> str:
     if left_out:
         sections.append("\n".join(left_out))
     return "\n\n".join(sections)
+
+
+def describe_sign_in(session: OAuthSession, now: datetime) -> str:
+    """Say who is signed in and until when, and what to do if that is soon or has passed."""
+    handle, ends_at = session.account.handle, session.ends_at
+    if ends_at <= now:
+        return (
+            f"The sign-in as {handle} ended at {_describe_time(ends_at, now)}. "
+            "Run `bluesky-blocker sign-in` to sign in again."
+        )
+    text = f"Signed in as {handle} until {_describe_time(ends_at, now)}."
+    if ends_at - now <= _SIGN_IN_WARNING_TIME:
+        text += " Run `bluesky-blocker sign-in` before then."
+    return text
 
 
 def count_words(count: int, singular: str, plural: str) -> str:

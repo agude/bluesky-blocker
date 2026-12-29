@@ -1,0 +1,287 @@
+"""Sign in to Bluesky with OAuth, without ever seeing a password.
+
+The user approves the sign-in on Bluesky's own page. The browser then goes to an address on the
+user's own computer, where nothing answers, and the user passes that address on. It holds a
+code, which is of no use to anyone else, because only this program has the key and the verifier
+of the sign-in.
+
+A client with this ID needs no public file, but its sessions last two weeks at most.
+"""
+
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from hashlib import sha256
+from typing import Any
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+from bluesky_blocker.clock import Clock
+from bluesky_blocker.dpop import SessionKey, encode_base64url
+from bluesky_blocker.repository import BLOCK_COLLECTION
+from bluesky_blocker.xrpc import (
+    RejectedError,
+    XrpcClient,
+    XrpcResult,
+    is_https_origin,
+    is_https_url,
+    is_token,
+)
+
+# The server ignores the port when it compares an address with the client ID. An unusual port
+# makes it unlikely that another program answers, and reads the code.
+CALLBACK = "http://127.0.0.1:18472/callback"
+
+_BLOCK_PERMISSION = f"repo:{BLOCK_COLLECTION}"
+_SCOPE = f"atproto {_BLOCK_PERMISSION}"
+_CLIENT_ID = "http://localhost?" + urlencode(
+    {"redirect_uri": "http://127.0.0.1/callback", "scope": _SCOPE}, quote_via=quote
+)
+# Bluesky does not say when a session ends. This is SESSION_LIFETIME in its oauth-provider
+# package, for a client without a key of its own.
+_SESSION_LIFETIME = timedelta(weeks=2)
+
+
+class SignInError(Exception):
+    """A sign-in cannot be completed. No message holds a code, a token, or a key."""
+
+
+class WrongAddressError(SignInError):
+    """The text is not the address of this sign-in. The right address can still follow."""
+
+
+class NotSignedInError(SignInError):
+    """There is no sign-in."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Account:
+    """The account that is to be signed in."""
+
+    did: str
+    handle: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class OAuthSession:
+    """The right to create and delete blocks of an account, until the session ends."""
+
+    account: Account
+    # The origin of the server that made the tokens.
+    issuer: str
+    key: SessionKey = field(repr=False)
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    access_expires_at: datetime
+    started_at: datetime
+
+    @property
+    def ends_at(self) -> datetime:
+        """The time after which the user has to sign in again, whatever the program does."""
+        return self.started_at + _SESSION_LIFETIME
+
+
+@dataclass(frozen=True, kw_only=True)
+class PendingSignIn:
+    """A sign-in that waits for the user, who has to open `link`."""
+
+    account: Account
+    link: str
+    server: "_Server" = field(repr=False)
+    key: SessionKey = field(repr=False)
+    verifier: str = field(repr=False)
+    state: str = field(repr=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Server:
+    """The server that signs in the users of a PDS, and its addresses."""
+
+    issuer: str
+    request_url: str
+    page_url: str
+    token_url: str
+    revocation_url: str
+
+
+def start_sign_in(client: XrpcClient, clock: Clock, account: Account, pds: str) -> PendingSignIn:
+    """Ask Bluesky for a sign-in, and return the link that the user has to open.
+
+    Raises XrpcError if a request fails, and SignInError if the PDS has no usable OAuth server.
+    """
+    server = _fetch_server(client, _find_issuer(client, pds))
+    key = SessionKey.generate()
+    verifier = secrets.token_urlsafe(48)
+    state = secrets.token_urlsafe(24)
+    request = {
+        "client_id": _CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": CALLBACK,
+        "scope": _SCOPE,
+        "state": state,
+        "code_challenge": encode_base64url(sha256(verifier.encode("ascii")).digest()),
+        "code_challenge_method": "S256",
+        "login_hint": account.handle,
+    }
+    answer = _post(client, clock, server.request_url, request, key)
+    request_uri = answer.body.get("request_uri")
+    if not isinstance(request_uri, str):
+        raise SignInError(f"{server.issuer} did not accept the sign-in")
+    query = urlencode({"client_id": _CLIENT_ID, "request_uri": request_uri}, quote_via=quote)
+    return PendingSignIn(
+        account=account,
+        link=f"{server.page_url}?{query}",
+        server=server,
+        key=key,
+        verifier=verifier,
+        state=state,
+    )
+
+
+def read_code(pending: PendingSignIn, address: str) -> str:
+    """Return the code in the address that the browser went to after the sign-in.
+
+    Raises WrongAddressError if it is not that address, and SignInError if the user or Bluesky
+    refused the sign-in.
+    """
+    address = address.strip().strip("'\"<>").strip()
+    if not address.startswith(f"{CALLBACK}?"):
+        raise WrongAddressError(f"that is not the whole address, which starts with {CALLBACK}?")
+    values = parse_qs(urlsplit(address).query)
+    # An address without a state was cut off, or is not from Bluesky.
+    states, issuers = values.get("state", []), values.get("iss", [])
+    if len(states) != 1 or len(issuers) != 1:
+        raise WrongAddressError("that address is not complete")
+    if not secrets.compare_digest(states[0].encode(), pending.state.encode()):
+        raise WrongAddressError("that address belongs to another sign-in, not to this link")
+    if issuers[0] != pending.server.issuer:
+        raise SignInError("the answer is not from the server that was asked")
+    if values.get("error") == ["access_denied"]:
+        raise SignInError("the sign-in was refused on Bluesky's page")
+    if "error" in values:
+        raise SignInError("Bluesky could not complete the sign-in")
+    codes = values.get("code", [])
+    if len(codes) != 1:
+        raise WrongAddressError("that address is not complete")
+    return codes[0]
+
+
+def finish_sign_in(
+    client: XrpcClient, clock: Clock, pending: PendingSignIn, code: str
+) -> OAuthSession:
+    """Exchange the code for a session, and check that it is the one that was asked for.
+
+    Raises SignInError if the code is refused, or if the session is for another account or may
+    not change blocks. Such a session is ended first. Raises XrpcError if a request fails.
+    """
+    # The session can only start later than this, so it never seems to last longer than it does.
+    now = clock.now()
+    request = {
+        "client_id": _CLIENT_ID,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": CALLBACK,
+        "code_verifier": pending.verifier,
+    }
+    try:
+        answer = _post(client, clock, pending.server.token_url, request, pending.key).body
+    except RejectedError as error:
+        if error.name != "invalid_grant":
+            raise
+        raise SignInError("Bluesky refused the code, because it is too old or was used") from error
+
+    session = _read_session(pending, answer, now)
+    problem = _find_problem(pending.account, answer)
+    if problem is not None:
+        _revoke(client, clock, pending.server, session)
+        raise SignInError(problem)
+    return session
+
+
+def end_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> None:
+    """Make Bluesky refuse the tokens of a session. It can have ended already.
+
+    Raises XrpcError if a request fails, and SignInError if the server cannot do this.
+    """
+    _revoke(client, clock, _fetch_server(client, session.issuer), session)
+
+
+def _find_problem(account: Account, answer: dict[str, Any]) -> str | None:
+    """Say why a session is not the one that was asked for, or return None."""
+    if answer.get("sub") != account.did:
+        return f"the sign-in was for another account than {account.handle}"
+    # Bluesky accepts a request for any permission, and leaves out those that it does not grant.
+    scope = answer.get("scope")
+    if not isinstance(scope, str) or not {"atproto", _BLOCK_PERMISSION} <= set(scope.split()):
+        return "Bluesky did not give the permission to create and delete blocks"
+    return None
+
+
+def _read_session(
+    pending: PendingSignIn, answer: dict[str, Any], started_at: datetime
+) -> OAuthSession:
+    access_token, refresh_token = answer.get("access_token"), answer.get("refresh_token")
+    lifetime = answer.get("expires_in")
+    if (
+        not is_token(access_token)
+        or not is_token(refresh_token)
+        or not isinstance(lifetime, int)
+        or answer.get("token_type") != "DPoP"
+    ):
+        raise SignInError("Bluesky's answer has no usable tokens")
+    return OAuthSession(
+        account=pending.account,
+        issuer=pending.server.issuer,
+        key=pending.key,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        access_expires_at=started_at + timedelta(seconds=lifetime),
+        started_at=started_at,
+    )
+
+
+def _revoke(client: XrpcClient, clock: Clock, server: _Server, session: OAuthSession) -> None:
+    request = {"client_id": _CLIENT_ID, "token": session.refresh_token}
+    _post(client, clock, server.revocation_url, request, session.key)
+
+
+def _find_issuer(client: XrpcClient, pds: str) -> str:
+    """Return the origin of the server that signs in the users of a PDS."""
+    body = client.fetch_document(pds, "/.well-known/oauth-protected-resource").body
+    issuers = body.get("authorization_servers")
+    if (
+        not isinstance(issuers, list)
+        or len(issuers) != 1
+        or not isinstance(issuers[0], str)
+        or not is_https_origin(issuers[0])
+    ):
+        raise SignInError(f"{pds} does not name one server for sign-ins")
+    return issuers[0]
+
+
+def _fetch_server(client: XrpcClient, issuer: str) -> _Server:
+    body = client.fetch_document(issuer, "/.well-known/oauth-authorization-server").body
+    # Otherwise, a server could pass on the addresses of another one.
+    if body.get("issuer") != issuer:
+        raise SignInError(f"the sign-in server {issuer} gives another name for itself")
+
+    def read_url(name: str) -> str:
+        url = body.get(name)
+        if not isinstance(url, str) or not is_https_url(url):
+            raise SignInError(f"the sign-in server {issuer} has no usable {name}")
+        return url
+
+    return _Server(
+        issuer=issuer,
+        request_url=read_url("pushed_authorization_request_endpoint"),
+        page_url=read_url("authorization_endpoint"),
+        token_url=read_url("token_endpoint"),
+        revocation_url=read_url("revocation_endpoint"),
+    )
+
+
+def _post(
+    client: XrpcClient, clock: Clock, url: str, form: dict[str, str], key: SessionKey
+) -> XrpcResult:
+    return client.post_form(
+        url, form, prove=lambda nonce: key.prove("POST", url, clock.now(), nonce=nonce)
+    )

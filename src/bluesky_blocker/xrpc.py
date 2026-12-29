@@ -11,13 +11,14 @@ error holds the whole request, so none of them reaches a caller.
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from typing import Any
+from typing import Any, TypeGuard
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -36,9 +37,13 @@ _DEFAULT_RATE_LIMIT_WAIT = timedelta(minutes=10)
 _MINIMUM_RATE_LIMIT_WAIT = timedelta(minutes=1)
 
 _TOKEN_ERROR_NAMES = frozenset({"ExpiredToken", "InvalidToken"})
+# The proof of a request needs the server's newest nonce. This error comes with one.
+_NONCE_ERROR_NAME = "use_dpop_nonce"
 
 _HOST = r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*"
-_ORIGIN_PATTERN = re.compile(rf"https://{_HOST}(?::[0-9]{{1,5}})?")
+_ORIGIN = rf"https://{_HOST}(?::[0-9]{{1,5}})?"
+_ORIGIN_PATTERN = re.compile(_ORIGIN)
+_URL_PATTERN = re.compile(rf"{_ORIGIN}/[A-Za-z0-9._~/-]*")
 # Visible ASCII. httpx quotes a header value with any other character in its error.
 _TOKEN_PATTERN = re.compile(r"[!-~]+")
 # Error names go into messages, so other text, which could repeat the request, is not a name.
@@ -119,6 +124,8 @@ class XrpcClient:
         """Use the network, or a transport that replaces it in tests."""
         self._clock = clock
         self._last_read_at: datetime | None = None
+        # The last nonce of each server, by origin.
+        self._nonces: dict[str, str] = {}
         self._http = httpx.Client(
             headers={"User-Agent": f"bluesky-blocker/{__version__}"},
             timeout=_TIMEOUT_SECONDS,
@@ -164,6 +171,37 @@ class XrpcClient:
             )
         )
 
+    def post_form(
+        self, url: str, form: Mapping[str, str], *, prove: Callable[[str | None], str]
+    ) -> XrpcResult:
+        """Send a form to an OAuth server, which can answer without a body.
+
+        `prove` returns the DPoP header for the server's last nonce, or for None if there was
+        none. A request that is refused only because of its nonce is sent once more.
+        """
+        if not is_https_url(url):
+            raise ValueError(f"{url!r} is not an https address without a query")
+        answer = self._post_proven_form(url, form, prove)
+        if answer.is_nonce_refused:
+            answer = self._post_proven_form(url, form, prove)
+        if answer.response.status_code in (HTTPStatus.OK, HTTPStatus.CREATED):
+            return XrpcResult(body=_parse_object(answer.response.content) or {}, limit=answer.limit)
+        return _interpret_response(answer.response, answer.target, answer.limit)
+
+    def _post_proven_form(
+        self, url: str, form: Mapping[str, str], prove: Callable[[str | None], str]
+    ) -> "_Answer":
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        proof = prove(self._nonces.get(origin))
+        answer = self._exchange(
+            self._http.build_request("POST", url, headers={"DPoP": proof}, data=form)
+        )
+        nonce = answer.response.headers.get("DPoP-Nonce")
+        if is_token(nonce):
+            self._nonces[origin] = nonce
+        return answer
+
     def _read(
         self, origin: str, path: str, parameters: Mapping[str, str | int] | None
     ) -> XrpcResult:
@@ -180,6 +218,11 @@ class XrpcClient:
         self._last_read_at = self._clock.now()
 
     def _send(self, request: httpx.Request) -> XrpcResult:
+        answer = self._exchange(request)
+        return _interpret_response(answer.response, answer.target, answer.limit)
+
+    def _exchange(self, request: httpx.Request) -> "_Answer":
+        """Return a complete response, or raise UncertainError."""
         # The query names accounts, so errors leave it out.
         target = f"{request.method} {request.url.copy_with(query=None)}"
         response: httpx.Response | None = None
@@ -198,7 +241,32 @@ class XrpcClient:
         limit = _read_limit(response, self._clock.now())
         if failure is not None:
             raise UncertainError(f"{target}: {failure}", limit)
-        return _interpret_response(response, target, limit)
+        return _Answer(response=response, target=target, limit=limit)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Answer:
+    """A complete response, with a name for its request that can go into a message."""
+
+    response: httpx.Response = field(repr=False)
+    target: str
+    limit: LimitHeaders | None
+
+    @property
+    def is_nonce_refused(self) -> bool:
+        """Whether the server refused only the nonce, and so did nothing."""
+        name = _read_error_name(_parse_object(self.response.content))
+        return 400 <= self.response.status_code < 500 and name == _NONCE_ERROR_NAME
+
+
+def is_token(value: object) -> TypeGuard[str]:
+    """Return whether a value is text that can go into a header, such as a token."""
+    return isinstance(value, str) and _TOKEN_PATTERN.fullmatch(value) is not None
+
+
+def is_https_url(url: str) -> bool:
+    """Return whether a URL is https with a host and a plain path, and has no query."""
+    return _URL_PATTERN.fullmatch(url) is not None
 
 
 def is_https_origin(url: str) -> bool:

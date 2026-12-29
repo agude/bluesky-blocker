@@ -14,18 +14,21 @@ from pathlib import Path
 
 from bluesky_blocker import __version__
 from bluesky_blocker.account_access import AccountAccess
+from bluesky_blocker.account_connection import connect_account, disconnect_account
 from bluesky_blocker.candidates import CandidatesError, normalize_account
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, SettingsError, read_settings
 from bluesky_blocker.documents import (
     Document,
+    make_account_document,
     make_items_document,
     make_outcome_document,
     make_rebuilt_job_document,
     make_report_document,
     make_shared_times_document,
+    make_sign_in_document,
 )
-from bluesky_blocker.errors import USER_ERRORS, make_error_document
+from bluesky_blocker.errors import USER_ERRORS, NoTerminalError, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.health import describe_silence
 from bluesky_blocker.jobs import (
@@ -46,6 +49,7 @@ from bluesky_blocker.ledger import (
     open_ledger,
 )
 from bluesky_blocker.limits import Caps
+from bluesky_blocker.oauth import PendingSignIn, SignInError, WrongAddressError, read_code
 from bluesky_blocker.operations import (
     Outcome,
     PreviewRequest,
@@ -60,7 +64,15 @@ from bluesky_blocker.operations import (
 )
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
 from bluesky_blocker.reverts import RevertSummary
-from bluesky_blocker.status import count_words, describe_job, describe_report, find_job, read_report
+from bluesky_blocker.session_file import SessionFile
+from bluesky_blocker.status import (
+    count_words,
+    describe_job,
+    describe_report,
+    describe_sign_in,
+    find_job,
+    read_report,
+)
 from bluesky_blocker.tasks import Task, add_task, make_task_document, read_task
 from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
 from bluesky_blocker.xrpc import XrpcClient
@@ -89,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    _add_sign_in_command(commands)
+    _add_sign_out_command(commands)
     _add_preview_command(commands)
     _add_items_command(commands)
     _add_status_command(commands)
@@ -205,6 +219,72 @@ def _report_error(error: Exception) -> int:
     """Show an error that the user can fix, and return the exit status for it."""
     print(f"bluesky-blocker: {error}", file=sys.stderr)
     return 1
+
+
+def _add_sign_in_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    sign_in = commands.add_parser("sign-in", help="let this program block from your account")
+    sign_in.add_argument(
+        "account",
+        metavar="HANDLE",
+        nargs="?",
+        help="the handle of your account, which only the first sign-in needs",
+    )
+    sign_in.set_defaults(handle_command=_run_sign_in)
+
+
+def _run_sign_in(arguments: argparse.Namespace, session: _Session) -> int:
+    if not sys.stdin.isatty():
+        raise NoTerminalError("sign-in needs a person at a terminal")
+    oauth_session = connect_account(
+        session.connection,
+        SessionFile(session.settings.data_directory),
+        session.client,
+        session.clock,
+        arguments.account,
+        _ask_for_code,
+    )
+    _print_result(
+        arguments,
+        describe_sign_in(oauth_session, session.clock.now()),
+        make_sign_in_document(oauth_session),
+    )
+    return 0
+
+
+def _ask_for_code(pending: PendingSignIn) -> str:
+    """Show the link, and ask for the address until it is the right one.
+
+    Raises SignInError if the sign-in was refused, or if the input ends.
+    """
+    _show(
+        f"Sign in as {pending.account.handle}, to create and delete blocks.\n\n"
+        "1. Open this link on any device, and approve:\n\n"
+        f"{pending.link}\n\n"
+        "2. The browser then shows an error page. That is expected.\n"
+        "   Copy the whole address of that page, and paste it here.\n"
+    )
+    while True:
+        print("Address: ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            raise SignInError("no address was given")
+        try:
+            return read_code(pending, line)
+        except WrongAddressError as error:
+            _show(f"\nThat did not work: {error}. Try again with the same link.\n")
+
+
+def _add_sign_out_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    sign_out = commands.add_parser("sign-out", help="end the sign-in, and delete it")
+    sign_out.set_defaults(handle_command=_run_sign_out)
+
+
+def _run_sign_out(arguments: argparse.Namespace, session: _Session) -> int:
+    account = disconnect_account(
+        SessionFile(session.settings.data_directory), session.client, session.clock
+    )
+    _print_result(arguments, f"Signed out {account.handle}.", make_account_document(account))
+    return 0
 
 
 def _add_preview_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -421,11 +501,15 @@ def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
         jobs, text = report.jobs, describe_report(report)
     else:
         jobs, text = (find_job(report, arguments.job),), describe_job(report, arguments.job)
+    sign_in = SessionFile(session.settings.data_directory).read()
+    if sign_in is not None:
+        text = f"{describe_sign_in(sign_in, report.now)}\n\n{text}"
     if silence is not None:
         text = f"{silence}\n\n{text}"
-    _print_result(
-        arguments, text, make_report_document(report, jobs, is_worker_running=silence is None)
+    document = make_report_document(
+        report, jobs, is_worker_running=silence is None, sign_in=sign_in
     )
+    _print_result(arguments, text, document)
     return 0
 
 

@@ -9,6 +9,7 @@ from datetime import datetime
 
 from bluesky_blocker.jobs import JobItem, JobSummary
 from bluesky_blocker.ledger import JobAction, JobStatus
+from bluesky_blocker.oauth import Account, OAuthSession
 from bluesky_blocker.operations import Outcome, QueuedJob, Request, RevertRequest
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
@@ -54,9 +55,13 @@ def make_items_document(job_id: int, items: Iterable[JobItem]) -> Document:
 
 
 def make_report_document(
-    report: Report, jobs: Sequence[JobReport], *, is_worker_running: bool
+    report: Report,
+    jobs: Sequence[JobReport],
+    *,
+    is_worker_running: bool,
+    sign_in: OAuthSession | None,
 ) -> Document:
-    """Describe the worker, the rate limit, and some or all of the jobs in a report."""
+    """Describe the worker, the sign-in, the rate limit, and some or all jobs in a report."""
     return {
         "now": _format_time(report.now),
         "worker": {
@@ -64,9 +69,20 @@ def make_report_document(
             "problem": report.worker_error,
             "problem_at": _format_time(report.worker_error_at),
         },
+        "sign_in": None if sign_in is None else make_sign_in_document(sign_in),
         "next_send_time": _format_time(report.next_send_time),
         "jobs": [_make_job(job) for job in jobs],
     }
+
+
+def make_sign_in_document(session: OAuthSession) -> Document:
+    """Describe a sign-in, without its tokens. It is of no use after `ends_at`."""
+    return {**make_account_document(session.account), "ends_at": _format_time(session.ends_at)}
+
+
+def make_account_document(account: Account) -> Document:
+    """Describe the account of a sign-in."""
+    return {"did": account.did, "handle": account.handle}
 
 
 def make_rebuilt_job_document(rebuilt: RebuiltJob) -> Document:

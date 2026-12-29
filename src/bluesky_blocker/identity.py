@@ -5,6 +5,7 @@ The PDS is the server that holds the account's records.
 A temporary failure raises an XrpcError. It never looks like an account that does not exist.
 """
 
+import re
 from http import HTTPStatus
 from typing import Any
 
@@ -13,6 +14,9 @@ from bluesky_blocker.xrpc import RejectedError, XrpcClient, is_https_origin
 
 _HANDLE_RESOLVER = "https://public.api.bsky.app"
 _PLC_DIRECTORY = "https://plc.directory"
+
+_HANDLE_PREFIX = "at://"
+_HANDLE_NAME_PATTERN = re.compile(rf"{_HANDLE_PREFIX}[A-Za-z0-9.-]{{1,253}}")
 
 # Bluesky uses the same error name for a request that is not valid, so the message must match.
 _UNKNOWN_HANDLE_ERROR = ("InvalidRequest", "Unable to resolve handle")
@@ -59,6 +63,20 @@ def find_pds(client: XrpcClient, did: str) -> str:
             f"the PDS of {did} is {endpoint!r}, which is not an https address without a path"
         )
     return endpoint
+
+
+def find_handle(client: XrpcClient, did: str) -> str:
+    """Return the handle that an account gives for itself, for people to read.
+
+    Nothing checks that the handle leads back to the account, so do not find an account by it.
+
+    Raises IdentityError if the DID is not valid or is unknown, or if it has no handle.
+    """
+    names = _fetch_did_document(client, did).get("alsoKnownAs")
+    for name in names if isinstance(names, list) else []:
+        if isinstance(name, str) and _HANDLE_NAME_PATTERN.fullmatch(name):
+            return name.removeprefix(_HANDLE_PREFIX)
+    raise IdentityError(f"the DID document of {did} has no handle")
 
 
 def _fetch_did_document(client: XrpcClient, did: str) -> dict[str, Any]:

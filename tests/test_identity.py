@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fake_clock import FakeClock
 
-from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
+from bluesky_blocker.identity import IdentityError, find_handle, find_pds, resolve_handle
 from bluesky_blocker.xrpc import (
     RateLimitedError,
     RejectedError,
@@ -221,3 +221,18 @@ def test_invalid_did_is_refused_before_a_request(did: str) -> None:
         find_pds(make_client(record), did)
 
     assert requests == []
+
+
+def test_handle_is_the_first_one_in_the_did_document() -> None:
+    names = ["https://alice.example", "at://alice.example", "at://old.example"]
+    client = answer_at(f"https://plc.directory/{ALICE}", {"id": ALICE, "alsoKnownAs": names})
+
+    assert find_handle(client, ALICE) == "alice.example"
+
+
+@pytest.mark.parametrize("names", [None, [], "at://alice.example", [7], ["at://a b"], ["at://"]])
+def test_did_document_without_a_handle_is_an_error(names: object) -> None:
+    client = answer(200, {"id": ALICE, "alsoKnownAs": names})
+
+    with pytest.raises(IdentityError, match="has no handle"):
+        find_handle(client, ALICE)
