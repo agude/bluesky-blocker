@@ -7,6 +7,16 @@ Guidance for coding agents that work in this repository.
 bluesky-blocker is a Python package with the import name `bluesky_blocker`
 and a `src/` layout. It supports Python 3.11 and newer.
 
+Bots run it today, and it will later be the back end of a website. Design for
+those callers, not for a person at a terminal:
+
+- Keep the rules in modules that take values and return values. The
+  command-line interface only parses arguments and prints results.
+- A caller must not have to parse prose to learn a result or the kind of an
+  error.
+- Safe behavior is the default. Turning a protection off takes an explicit
+  argument, applies to one job, and is stored in the ledger.
+
 ## Commands
 
 Use the `just` recipes. CI calls the same recipes, so a local pass predicts a
