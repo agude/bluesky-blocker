@@ -90,13 +90,24 @@ class JobSummary:
 
 
 def preview_candidates(
-    connection: sqlite3.Connection, candidates: Candidates, lists: AccountLists, now: datetime
+    connection: sqlite3.Connection,
+    candidates: Candidates,
+    lists: AccountLists,
+    now: datetime,
+    *,
+    include_followed: bool = False,
 ) -> JobSummary:
-    """Save a candidates file as a preview job, with the reasons for each account."""
+    """Save a candidates file as a preview job, with the reasons for each account.
+
+    `include_followed` selects the accounts that the user follows now, except the authors of
+    the target posts.
+    """
     with transaction(connection):
         job_id = _add_job(connection, candidates.rule, now)
         _add_items(connection, job_id, candidates.accounts, candidates.target_author_dids)
         _add_sources(connection, job_id, candidates)
+        if include_followed:
+            _select_followed(connection, job_id, lists.followed_dids)
         classify_items(connection, job_id, lists)
         return summarize_job(connection, job_id, lists.followed_dids)
 
@@ -106,11 +117,18 @@ def preview_accounts(
     accounts: Iterable[NamedAccount],
     lists: AccountLists,
     now: datetime,
+    *,
+    include_followed: bool = False,
 ) -> JobSummary:
-    """Save a plain list as a preview job. No two accounts may have the same DID."""
+    """Save a plain list as a preview job. No two accounts may have the same DID.
+
+    `include_followed` selects the accounts that the user follows now.
+    """
     with transaction(connection):
         job_id = _add_job(connection, None, now)
         _add_items(connection, job_id, accounts, target_author_dids=_NOBODY)
+        if include_followed:
+            _select_followed(connection, job_id, lists.followed_dids)
         classify_items(connection, job_id, lists)
         return summarize_job(connection, job_id, lists.followed_dids)
 
@@ -419,6 +437,23 @@ def _add_items(
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
+    )
+
+
+def _select_followed(
+    connection: sqlite3.Connection, job_id: int, followed_dids: AbstractSet[str]
+) -> None:
+    """Select the followed accounts of a new job, so that every later listing keeps them.
+
+    An account that the user follows after this has no choice, so it is still left out. A
+    choice would also include a target author, whom the user did not ask for.
+    """
+    connection.executemany(
+        """
+        UPDATE items SET choice = 'selected'
+        WHERE job_id = ? AND subject_did = ? AND operation = 'create' AND is_target_author = 0
+        """,
+        ((job_id, did) for did in followed_dids),
     )
 
 

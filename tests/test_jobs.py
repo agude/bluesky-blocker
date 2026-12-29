@@ -512,6 +512,67 @@ def test_summary_lists_followed_accounts_that_were_selected(ledger: sqlite3.Conn
     assert summary.accounts_to_block == 2
 
 
+def test_included_followed_accounts_stay_in_the_job(ledger: sqlite3.Connection) -> None:
+    followed = make_lists(followed={ALICE})
+    accounts = [NamedAccount(did=ALICE), NamedAccount(did=BOB)]
+    summary = preview_accounts(ledger, accounts, followed, NOW, include_followed=True)
+    assert summary.accounts_to_block == 2
+    assert [item.did for item in summary.followed] == [ALICE]
+
+    start(ledger, summary.job_id, expected_count=2, lists=followed)
+    exclude_again(ledger, followed)
+    assert read_outcomes(ledger, summary.job_id) == {ALICE: "pending", BOB: "pending"}
+
+    cancel(ledger, summary.job_id)
+    resume(ledger, summary.job_id, followed)
+    assert read_outcomes(ledger, summary.job_id) == {ALICE: "pending", BOB: "pending"}
+
+
+def test_including_followed_accounts_does_not_cover_later_follows(
+    ledger: sqlite3.Connection,
+) -> None:
+    accounts = [NamedAccount(did=ALICE), NamedAccount(did=BOB)]
+    job_id = preview_accounts(
+        ledger, accounts, make_lists(followed={ALICE}), NOW, include_followed=True
+    ).job_id
+
+    classify_again(ledger, job_id, make_lists(followed={ALICE, BOB}))
+
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending", BOB: "following"}
+
+
+def test_including_followed_accounts_overrides_no_other_reason(
+    ledger: sqlite3.Connection,
+) -> None:
+    fixture = read_fixture()
+    candidates = Candidates(
+        rule=fixture.rule,
+        target_author_dids=frozenset({ALICE}),
+        posts=fixture.posts,
+        accounts=fixture.accounts,
+    )
+    lists = make_lists(followed={ALICE, BOB, CAROL}, blocks={FIRST_KEY: BOB})
+
+    summary = preview_candidates(ledger, candidates, lists, NOW, include_followed=True)
+
+    assert read_outcomes(ledger, summary.job_id) == {
+        ALICE: "following",
+        BOB: "already_blocked",
+        CAROL: "pending",
+        DAVE: "pending",
+    }
+
+
+def test_including_followed_accounts_leaves_other_jobs_alone(ledger: sqlite3.Connection) -> None:
+    followed = make_lists(followed={ALICE})
+    earlier_job = preview_dids(ledger, ALICE, lists=followed)
+
+    preview_accounts(ledger, [NamedAccount(did=ALICE)], followed, NOW, include_followed=True)
+    classify_again(ledger, earlier_job, followed)
+
+    assert read_outcomes(ledger, earlier_job) == {ALICE: "following"}
+
+
 def test_listing_an_unknown_job_is_an_error(ledger: sqlite3.Connection) -> None:
     with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
         list_items(ledger, UNKNOWN_JOB)

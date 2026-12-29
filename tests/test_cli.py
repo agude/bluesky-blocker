@@ -208,6 +208,33 @@ def test_preview_prints_followed_accounts(
     assert "  alice.example (did:plc:alice): left out" in capsys.readouterr().out.splitlines()
 
 
+@pytest.mark.parametrize("is_plain_list", [True, False], ids=["plain-list", "candidates-file"])
+def test_preview_can_include_followed_accounts(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    is_plain_list: bool,
+) -> None:
+    bluesky.follow("did:plc:alice")
+    if is_plain_list:
+        source = ["--dids", str(_write(tmp_path / "accounts.txt", "did:plc:alice\n"))]
+    else:
+        source = [str(CANDIDATES_FILE)]
+
+    assert _preview(tmp_path, bluesky, clock, "--include-followed", *source) == 0
+
+    _, followed_section = capsys.readouterr().out.split(
+        "You follow 1 of the accounts in this list:\n"
+    )
+    followed_line = followed_section.splitlines()[0]
+    assert "did:plc:alice" in followed_line
+    assert followed_line.endswith(": will be blocked")
+    outcomes = {item.did: item.status for item in _saved_items(tmp_path)}
+    assert outcomes["did:plc:alice"] == "pending"
+
+
 def test_preview_prints_the_whole_summary(
     tmp_path: Path,
     bluesky: FakeBluesky,

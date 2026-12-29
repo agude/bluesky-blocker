@@ -190,6 +190,11 @@ def _add_preview_command(commands: "argparse._SubParsersAction[argparse.Argument
         "--dids", action="store_true", help="read a plain list with one DID or handle per line"
     )
     preview.add_argument(
+        "--include-followed",
+        action="store_true",
+        help="also block the accounts that you follow, which are left out otherwise",
+    )
+    preview.add_argument(
         "file", metavar="FILE", help="a candidates file, or a list with --dids; - is stdin"
     )
     preview.set_defaults(handle_command=_run_preview)
@@ -203,12 +208,22 @@ def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
         entries = parse_account_list(text)
         accounts = access.resolve_accounts(entries)
         current = access.list_current()
-        summary = preview_accounts(session.connection, accounts, current.lists, session.clock.now())
+        summary = preview_accounts(
+            session.connection,
+            accounts,
+            current.lists,
+            session.clock.now(),
+            include_followed=arguments.include_followed,
+        )
     else:
         candidates = parse_candidates(text)
         current = access.list_current()
         summary = preview_candidates(
-            session.connection, candidates, current.lists, session.clock.now()
+            session.connection,
+            candidates,
+            current.lists,
+            session.clock.now(),
+            include_followed=arguments.include_followed,
         )
     print(describe_preview(summary))
     return 0

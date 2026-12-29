@@ -48,6 +48,10 @@ that nobody has, and, for a candidates file, the authors of the target posts. `s
 account back into a job, except your own, those that you already block, and handles that nobody
 has.
 
+`preview --include-followed` turns off the check for accounts that you follow, for that job only.
+The preview names each of them. The authors of the target posts, and accounts that you follow
+later, are still left out.
+
 `start` queues nothing if the job would now block another number of accounts than `--expect`
 says. `preview`, `start`, `resume`, and `revert` first list all of your follows and blocks,
 which takes minutes for tens of thousands of them.
