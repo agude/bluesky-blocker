@@ -19,6 +19,7 @@ from bluesky_blocker.config import (
     DEFAULT_DAILY_CAP,
     DEFAULT_HOURLY_CAP,
     HANDLE_VARIABLE,
+    MAXIMUM_JOB_SIZE_VARIABLE,
     POINTS_PER_CREATE,
     POINTS_PER_DELETE,
     read_settings,
@@ -94,6 +95,7 @@ def test_full_run_stays_within_the_limits_and_can_be_undone(
         HANDLE_VARIABLE: FakeBluesky.handle,
         APP_PASSWORD_VARIABLE: bluesky.app_password,
         DATA_DIRECTORY_VARIABLE: str(tmp_path),
+        MAXIMUM_JOB_SIZE_VARIABLE: str(ACCOUNT_COUNT),
     }
     accounts_path = tmp_path / "accounts.txt"
     accounts_path.write_text(

@@ -654,8 +654,10 @@ def test_unexpected_count_changes_nothing_but_exclusions(ledger: sqlite3.Connect
     saved_target = read_items(ledger, target_job)
     assert summary.records_to_delete == 1
 
-    with pytest.raises(UnexpectedCountError, match=r"delete 2\b.*\b1$"):
+    with pytest.raises(UnexpectedCountError, match=r"delete 2\b.*\b1$") as raised:
         start_saved_revert(ledger, summary.job_id, expected_count=1, followed={ALICE})
+
+    assert (raised.value.expected_count, raised.value.actual_count) == (1, 2)
 
     assert read_job(ledger, summary.job_id) == saved_job
     assert read_items(ledger, summary.job_id) == []

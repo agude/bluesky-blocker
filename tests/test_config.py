@@ -8,6 +8,7 @@ from bluesky_blocker.config import (
     DEFAULT_DAILY_CAP,
     DEFAULT_DATA_DIRECTORY,
     DEFAULT_HOURLY_CAP,
+    DEFAULT_MAXIMUM_JOB_SIZE,
     POINTS_PER_CREATE,
     SettingsError,
     read_settings,
@@ -24,6 +25,7 @@ def test_supplied_values_are_read() -> None:
             "BLUESKY_BLOCKER_HOURLY_CAP": "120",
             "BLUESKY_BLOCKER_DAILY_CAP": "900",
             "BLUESKY_BLOCKER_DATA_DIR": "/srv/ledger",
+            "BLUESKY_BLOCKER_MAX_JOB_SIZE": "250",
         }
     )
 
@@ -32,6 +34,7 @@ def test_supplied_values_are_read() -> None:
     assert settings.hourly_cap == 120
     assert settings.daily_cap == 900
     assert settings.data_directory == Path("/srv/ledger")
+    assert settings.maximum_job_size == 250
 
 
 @pytest.mark.parametrize(
@@ -44,6 +47,7 @@ def test_supplied_values_are_read() -> None:
                 "BLUESKY_BLOCKER_HOURLY_CAP": "",
                 "BLUESKY_BLOCKER_DAILY_CAP": "",
                 "BLUESKY_BLOCKER_DATA_DIR": "",
+                "BLUESKY_BLOCKER_MAX_JOB_SIZE": "",
             },
             id="empty",
         ),
@@ -56,6 +60,7 @@ def test_only_the_handle_is_required(optional_variables: dict[str, str]) -> None
     assert settings.hourly_cap == DEFAULT_HOURLY_CAP
     assert settings.daily_cap == DEFAULT_DAILY_CAP
     assert settings.data_directory == DEFAULT_DATA_DIRECTORY
+    assert settings.maximum_job_size == DEFAULT_MAXIMUM_JOB_SIZE
 
 
 @pytest.mark.parametrize(
@@ -97,6 +102,12 @@ def test_invalid_caps_rejected_at_startup(
                 "BLUESKY_BLOCKER_DAILY_CAP": daily_cap,
             }
         )
+
+
+@pytest.mark.parametrize("size", ["0", "many"])
+def test_invalid_maximum_job_size_is_rejected(size: str) -> None:
+    with pytest.raises(SettingsError, match="BLUESKY_BLOCKER_MAX_JOB_SIZE"):
+        read_settings({"BSKY_HANDLE": HANDLE, "BLUESKY_BLOCKER_MAX_JOB_SIZE": size})
 
 
 def test_smallest_valid_caps_are_accepted() -> None:

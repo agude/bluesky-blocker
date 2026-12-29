@@ -1,6 +1,7 @@
 """Command-line interface for bluesky-blocker."""
 
 import argparse
+import json
 import logging
 import os
 import sqlite3
@@ -13,55 +14,51 @@ from pathlib import Path
 
 from bluesky_blocker import __version__
 from bluesky_blocker.account_access import AccountAccess
-from bluesky_blocker.candidates import (
-    CandidatesError,
-    normalize_account,
-    parse_account_list,
-    parse_candidates,
-)
+from bluesky_blocker.candidates import CandidatesError, normalize_account
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, SettingsError, read_settings
+from bluesky_blocker.documents import (
+    Document,
+    make_items_document,
+    make_outcome_document,
+    make_rebuilt_job_document,
+    make_report_document,
+    make_shared_times_document,
+)
+from bluesky_blocker.errors import USER_ERRORS, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.health import describe_silence
-from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import (
-    JobError,
     JobItem,
     JobSummary,
     cancel_job,
     find_did,
     list_items,
-    preview_accounts,
-    preview_candidates,
-    read_action,
-    require_action,
-    require_started,
-    require_status,
-    resume_job,
     set_choice,
-    start_job,
     summarize_job,
 )
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, LedgerError, open_ledger
 from bluesky_blocker.limits import Caps
-from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
-from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
-from bluesky_blocker.status import count_words, describe_job, describe_report, read_report
-from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
-from bluesky_blocker.xrpc import XrpcClient, XrpcError
-
-# Errors that the user can fix. Any other exception is a bug, and its traceback must show.
-_USER_ERRORS = (
-    SettingsError,
-    CandidatesError,
-    JobError,
-    LedgerError,
-    IdentityError,
-    XrpcError,
-    OSError,
-    UnicodeDecodeError,
-    sqlite3.OperationalError,
+from bluesky_blocker.operations import (
+    Outcome,
+    PreviewRequest,
+    QueuedJob,
+    Request,
+    ResumeRequest,
+    RevertRequest,
+    StartRequest,
+    carry_out,
+    check_request,
+    resolve_accounts,
 )
+from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
+from bluesky_blocker.reverts import RevertSummary
+from bluesky_blocker.status import count_words, describe_job, describe_report, find_job, read_report
+from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
+from bluesky_blocker.xrpc import XrpcClient
+
+# These commands run until they are stopped, or answer only with their exit status.
+_COMMANDS_WITHOUT_JSON = frozenset({"worker", "healthcheck"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -97,6 +94,14 @@ def build_parser() -> argparse.ArgumentParser:
         "healthcheck",
         help="exit with 0 if the worker has checked in within the last 5 minutes",
     )
+    for name, command in commands.choices.items():
+        if name not in _COMMANDS_WITHOUT_JSON:
+            command.add_argument(
+                "--json",
+                dest="wants_json",
+                action="store_true",
+                help="print the result, or the error, as one JSON object",
+            )
     return parser
 
 
@@ -131,7 +136,10 @@ def run(
             return command(arguments, session)
     except KeyboardInterrupt:
         return 130
-    except _USER_ERRORS as error:
+    except USER_ERRORS as error:
+        if arguments.wants_json:
+            print(json.dumps({"error": make_error_document(error)}))
+            return 1
         return _report_error(error)
 
 
@@ -153,7 +161,7 @@ def _run_healthcheck(environment: Mapping[str, str], clock: Clock) -> int:
     try:
         settings = read_settings(environment)
         silence = describe_silence(settings.data_directory, clock.now())
-    except _USER_ERRORS as error:
+    except USER_ERRORS as error:
         return _report_error(error)
     if silence is None:
         return 0
@@ -201,32 +209,55 @@ def _add_preview_command(commands: "argparse._SubParsersAction[argparse.Argument
 
 
 def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
-    # Read and parse the whole input before the first request.
-    text = _read_input(arguments.file)
+    request = PreviewRequest(
+        text=_read_input(arguments.file),
+        is_plain_list=arguments.dids,
+        include_followed=arguments.include_followed,
+    )
+    return _run_operation(arguments, session, request)
+
+
+def _run_operation(arguments: argparse.Namespace, session: _Session, request: Request) -> int:
+    """Read the account, which takes minutes, and then do what the request asks for."""
+    check_request(session.connection, request)
     access = _account_access(session)
-    if arguments.dids:
-        entries = parse_account_list(text)
-        accounts = access.resolve_accounts(entries)
-        current = access.list_current()
-        summary = preview_accounts(
-            session.connection,
-            accounts,
-            current.lists,
-            session.clock.now(),
-            include_followed=arguments.include_followed,
-        )
-    else:
-        candidates = parse_candidates(text)
-        current = access.list_current()
-        summary = preview_candidates(
-            session.connection,
-            candidates,
-            current.lists,
-            session.clock.now(),
-            include_followed=arguments.include_followed,
-        )
-    print(describe_preview(summary))
+    accounts = resolve_accounts(request, access.find_did)
+    current = access.list_current()
+    outcome = carry_out(
+        session.connection,
+        request,
+        current,
+        session.clock.now(),
+        accounts=accounts,
+        maximum_job_size=session.settings.maximum_job_size,
+    )
+    _print_result(
+        arguments, describe_outcome(request, outcome), make_outcome_document(request, outcome)
+    )
     return 0
+
+
+def _print_result(arguments: argparse.Namespace, text: str, document: Document) -> None:
+    print(json.dumps(document) if arguments.wants_json else text)
+
+
+def describe_outcome(request: Request, outcome: Outcome) -> str:
+    """Describe what an operation did, and what to do next."""
+    match request, outcome:
+        case _, JobSummary():
+            return describe_preview(outcome)
+        case RevertRequest(job_id=target_job_id), RevertSummary():
+            return describe_revert(target_job_id, outcome)
+        case StartRequest(expected_count=count), QueuedJob(action=JobAction.BLOCK):
+            accounts = count_words(count, "account", "accounts")
+            return f"Job {request.job_id} is queued to block {accounts}."
+        case StartRequest(expected_count=count), QueuedJob():
+            blocks = count_words(count, "block", "blocks")
+            return f"Job {request.job_id} is queued to delete {blocks}."
+        case ResumeRequest(job_id=job_id), QueuedJob():
+            return f"Job {job_id} is queued again."
+        case _:
+            raise AssertionError(f"{type(outcome).__name__} is not the outcome of this request")
 
 
 def describe_preview(summary: JobSummary) -> str:
@@ -336,7 +367,11 @@ def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
 
 def _run_items(arguments: argparse.Namespace, session: _Session) -> int:
     exclusion = None if arguments.excluded is None else Exclusion(arguments.excluded)
-    for item in list_items(session.connection, arguments.job, exclusion):
+    items = list_items(session.connection, arguments.job, exclusion)
+    if arguments.wants_json:
+        print(json.dumps(make_items_document(arguments.job, items)))
+        return 0
+    for item in items:
         columns = [_or_dash(item.did), _or_dash(item.handle), item.status, _or_dash(item.exclusion)]
         print("\t".join(columns))
     return 0
@@ -354,15 +389,17 @@ def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 
 def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
     silence = describe_silence(session.settings.data_directory, session.clock.now())
-    if silence is not None:
-        print(silence)
-        print()
     caps = Caps(hourly=session.settings.hourly_cap, daily=session.settings.daily_cap)
     report = read_report(session.connection, caps, session.clock.now())
     if arguments.job is None:
-        print(describe_report(report))
+        jobs, text = report.jobs, describe_report(report)
     else:
-        print(describe_job(report, arguments.job))
+        jobs, text = (find_job(report, arguments.job),), describe_job(report, arguments.job)
+    if silence is not None:
+        text = f"{silence}\n\n{text}"
+    _print_result(
+        arguments, text, make_report_document(report, jobs, is_worker_running=silence is None)
+    )
     return 0
 
 
@@ -381,7 +418,11 @@ def _run_choice(arguments: argparse.Namespace, session: _Session) -> int:
     set_choice(connection, arguments.job, did, arguments.choice)
     # The count depends on the exclusions only, not on the followed accounts.
     count = summarize_job(connection, arguments.job, frozenset()).accounts_to_block
-    print(f"Job {arguments.job} would now block {count_words(count, 'account', 'accounts')}.")
+    _print_result(
+        arguments,
+        f"Job {arguments.job} would now block {count_words(count, 'account', 'accounts')}.",
+        {"job_id": arguments.job, "accounts_to_block": count},
+    )
     return 0
 
 
@@ -409,30 +450,8 @@ def _add_start_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
 
 
 def _run_start(arguments: argparse.Namespace, session: _Session) -> int:
-    connection = session.connection
-    job_id = arguments.job
-    # Refuse before the listing, which takes minutes.
-    require_status(connection, job_id, JobStatus.PREVIEW)
-    action = read_action(connection, job_id)
-
-    current = _account_access(session).list_current()
-    now = session.clock.now()
-    if action == JobAction.BLOCK:
-        start_job(connection, job_id, current.lists, now, expected_count=arguments.expect)
-        accounts = count_words(arguments.expect, "account", "accounts")
-        print(f"Job {job_id} is queued to block {accounts}.")
-    else:
-        start_revert(
-            connection,
-            job_id,
-            current.lists,
-            now,
-            listing_began_at=current.began_at,
-            expected_count=arguments.expect,
-        )
-        blocks = count_words(arguments.expect, "block", "blocks")
-        print(f"Job {job_id} is queued to delete {blocks}.")
-    return 0
+    request = StartRequest(job_id=arguments.job, expected_count=arguments.expect)
+    return _run_operation(arguments, session, request)
 
 
 def _add_cancel_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -444,12 +463,13 @@ def _add_cancel_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 def _run_cancel(arguments: argparse.Namespace, session: _Session) -> int:
     status = cancel_job(session.connection, arguments.job, session.clock.now())
     if status == JobStatus.CANCELLING:
-        print(
+        text = (
             f"Job {arguments.job} is cancelling. "
             "It ends when the result of its last batch is known."
         )
     else:
-        print(f"Job {arguments.job} is cancelled.")
+        text = f"Job {arguments.job} is cancelled."
+    _print_result(arguments, text, {"job_id": arguments.job, "status": status})
     return 0
 
 
@@ -460,19 +480,7 @@ def _add_resume_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _run_resume(arguments: argparse.Namespace, session: _Session) -> int:
-    connection = session.connection
-    job_id = arguments.job
-    # Refuse before the listing, which takes minutes.
-    require_started(connection, job_id, JobStatus.CANCELLED, JobStatus.FAILED)
-    action = read_action(connection, job_id)
-
-    current = _account_access(session).list_current()
-    if action == JobAction.BLOCK:
-        resume_job(connection, job_id, current.lists)
-    else:
-        resume_revert(connection, job_id, current.lists, listing_began_at=current.began_at)
-    print(f"Job {job_id} is queued again.")
-    return 0
+    return _run_operation(arguments, session, ResumeRequest(job_id=arguments.job))
 
 
 def _add_revert_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -492,24 +500,12 @@ def _add_revert_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _run_revert(arguments: argparse.Namespace, session: _Session) -> int:
-    connection = session.connection
-    job_id = arguments.job
-    # Refuse before the listing, which takes minutes.
-    require_started(connection, job_id, JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED)
-    require_action(connection, job_id, JobAction.BLOCK)
-
-    current = _account_access(session).list_current()
-    summary = preview_revert(
-        connection,
-        job_id,
-        current.lists,
-        session.clock.now(),
-        listing_began_at=current.began_at,
+    request = RevertRequest(
+        job_id=arguments.job,
         post_url=arguments.post,
         include_overlapping=arguments.include_overlapping,
     )
-    print(describe_revert(job_id, summary))
-    return 0
+    return _run_operation(arguments, session, request)
 
 
 def _add_rebuild_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -527,10 +523,17 @@ def _add_rebuild_command(commands: "argparse._SubParsersAction[argparse.Argument
 def _run_rebuild(arguments: argparse.Namespace, session: _Session) -> int:
     blocks = _account_access(session).list_blocks()
     if arguments.created_at is None:
-        print(describe_shared_times(find_shared_times(session.connection, blocks)))
+        shared_times = find_shared_times(session.connection, blocks)
+        _print_result(
+            arguments, describe_shared_times(shared_times), make_shared_times_document(shared_times)
+        )
         return 0
     rebuilt = rebuild_job(session.connection, blocks, arguments.created_at, session.clock.now())
-    print(describe_rebuilt_job(rebuilt, arguments.created_at))
+    _print_result(
+        arguments,
+        describe_rebuilt_job(rebuilt, arguments.created_at),
+        make_rebuilt_job_document(rebuilt),
+    )
     return 0
 
 

@@ -19,8 +19,10 @@ any time.
 | `BLUESKY_BLOCKER_DATA_DIR` | An existing directory for the ledger | `/data` |
 | `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
+| `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block | 10,000 |
 
-A block costs 3 points, and removing one costs 1. Write the caps without commas.
+A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
+refuses a block job above the maximum size, but a revert can have any size.
 
 The directory holds the ledger, `state.db`, which records every block that this program made.
 `revert` needs it. Keep it on a local disk, and use one directory for each Bluesky account.
@@ -112,6 +114,44 @@ with `items`, because another program can also give several blocks one time.
 
 A command exits with 0 if it succeeded, 1 if it was refused or failed, and 2 if it was typed
 wrong.
+
+### Use from a program
+
+With `--json`, every command except `worker` and `healthcheck` prints one JSON object on standard
+output. Progress goes to standard error.
+
+```sh
+bluesky-blocker preview --dids accounts.txt --json
+```
+
+```json
+{"job_id": 1, "action": "block", "status": "preview", "accounts_to_block": 1234, "excluded": {"following": 2}, "followed": []}
+```
+
+(The example is shortened: `excluded` has every reason, and `followed` has every followed account.)
+
+If the exit status is 1, the object has only an error:
+
+```json
+{"error": {"name": "unexpected_count", "message": "...", "expected_count": 1234, "actual_count": 1233}}
+```
+
+Decide by the `name`, because the wording of the message can change:
+
+| Name | Meaning |
+| --- | --- |
+| `unknown_job`, `unknown_account`, `unknown_post` | The ledger or the job does not have it |
+| `wrong_job_state` | The job's state does not allow the command, such as `start` for a queued job |
+| `unexpected_count` | The job would now change `actual_count` accounts. Nothing was queued |
+| `job_too_large` | The job is above `maximum_count`. Nothing was queued |
+| `rebuild_refused`, `job_refused` | The job cannot be rebuilt or used this way |
+| `invalid_input`, `file_unavailable` | The list is not valid, or cannot be read |
+| `invalid_settings`, `unknown_handle`, `wrong_ledger` | A setting is wrong, or the ledger belongs to another account |
+| `ledger_unavailable` | The ledger is locked or cannot be written |
+| `rate_limited` | Bluesky refuses requests until `retry_at` |
+| `bluesky_unavailable` | Bluesky did not give a usable answer |
+
+If the exit status is 2, standard output is empty.
 
 ## Development
 

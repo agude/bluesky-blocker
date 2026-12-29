@@ -40,6 +40,20 @@ class JobStateError(JobError):
 class UnexpectedCountError(JobError):
     """A job would write or delete a different number of blocks than the user confirmed."""
 
+    def __init__(self, problem: str, *, expected_count: int, actual_count: int) -> None:
+        super().__init__(problem)
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
+class JobTooLargeError(JobError):
+    """A job would block more accounts than the settings allow for one job."""
+
+    def __init__(self, problem: str, *, actual_count: int, maximum_count: int) -> None:
+        super().__init__(problem)
+        self.actual_count = actual_count
+        self.maximum_count = maximum_count
+
 
 @dataclass(frozen=True, kw_only=True)
 class AccountLists:
@@ -293,18 +307,21 @@ def start_job(
     now: datetime,
     *,
     expected_count: int,
+    maximum_count: int | None = None,
 ) -> None:
     """Classify a preview again and queue it, if it would block exactly the expected number.
 
-    Raises UnexpectedCountError if the number differs. The job is then still a preview, but
-    keeps its new classification. Raises UnknownJobError or JobStateError.
+    Raises UnexpectedCountError if the number differs, or JobTooLargeError if it is above the
+    maximum. The job is then still a preview, but keeps its new classification. Raises
+    UnknownJobError or JobStateError.
     """
     with transaction(connection):
         require_status(connection, job_id, JobStatus.PREVIEW)
         require_action(connection, job_id, JobAction.BLOCK)
         classify_items(connection, job_id, lists)
         count = summarize_job(connection, job_id, lists.followed_dids).accounts_to_block
-        if count == expected_count:
+        is_too_large = maximum_count is not None and count > maximum_count
+        if count == expected_count and not is_too_large:
             connection.execute(
                 "UPDATE jobs SET status = ?, record_created_at = ?, started_at = ? WHERE id = ?",
                 (
@@ -317,7 +334,16 @@ def start_job(
     # After the transaction, because an error inside it would discard the classification.
     if count != expected_count:
         raise UnexpectedCountError(
-            f"job {job_id} would block {count} accounts, not the expected {expected_count}"
+            f"job {job_id} would block {count} accounts, not the expected {expected_count}",
+            expected_count=expected_count,
+            actual_count=count,
+        )
+    if maximum_count is not None and is_too_large:
+        raise JobTooLargeError(
+            f"job {job_id} would block {count} accounts, but one job may block at most "
+            f"{maximum_count}",
+            actual_count=count,
+            maximum_count=maximum_count,
         )
 
 

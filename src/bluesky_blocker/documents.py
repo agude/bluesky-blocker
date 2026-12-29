@@ -1,0 +1,125 @@
+"""The results of the commands as JSON documents, for programs.
+
+A program relies on these names, so add members, but do not rename or remove any. Times are ISO
+8601 in UTC, and a member without a value is null.
+"""
+
+from collections.abc import Iterable, Sequence
+from datetime import datetime
+
+from bluesky_blocker.jobs import JobItem, JobSummary
+from bluesky_blocker.ledger import JobAction, JobStatus
+from bluesky_blocker.operations import Outcome, QueuedJob, Request, RevertRequest
+from bluesky_blocker.rebuild import RebuiltJob, SharedTime
+from bluesky_blocker.reverts import RevertSummary
+from bluesky_blocker.status import JobReport, Report
+
+Document = dict[str, object]
+
+
+def make_outcome_document(request: Request, outcome: Outcome) -> Document:
+    """Describe what an operation did."""
+    match outcome:
+        case JobSummary():
+            return {
+                "job_id": outcome.job_id,
+                "action": JobAction.BLOCK,
+                "status": JobStatus.PREVIEW,
+                "accounts_to_block": outcome.accounts_to_block,
+                "excluded": dict(outcome.excluded),
+                "followed": _make_items(outcome.followed),
+            }
+        case RevertSummary():
+            assert isinstance(request, RevertRequest)
+            return {
+                "job_id": outcome.job_id,
+                "action": JobAction.REVERT,
+                "status": JobStatus.PREVIEW,
+                "target_job_id": request.job_id,
+                "blocks_to_delete": outcome.records_to_delete,
+                "blocks_of_other_jobs": outcome.records_of_other_jobs,
+                "blocks_to_hand_over": outcome.records_to_hand_over,
+            }
+        case QueuedJob():
+            return {
+                "job_id": outcome.job_id,
+                "action": outcome.action,
+                "status": JobStatus.QUEUED,
+            }
+
+
+def make_items_document(job_id: int, items: Iterable[JobItem]) -> Document:
+    """Describe the accounts of a job."""
+    return {"job_id": job_id, "items": _make_items(items)}
+
+
+def make_report_document(
+    report: Report, jobs: Sequence[JobReport], *, is_worker_running: bool
+) -> Document:
+    """Describe the worker, the rate limit, and some or all of the jobs in a report."""
+    return {
+        "now": _format_time(report.now),
+        "worker": {
+            "is_running": is_worker_running,
+            "problem": report.worker_error,
+            "problem_at": _format_time(report.worker_error_at),
+        },
+        "next_send_time": _format_time(report.next_send_time),
+        "jobs": [_make_job(job) for job in jobs],
+    }
+
+
+def make_rebuilt_job_document(rebuilt: RebuiltJob) -> Document:
+    """Describe the job that got its lost blocks back."""
+    return {
+        "job_id": rebuilt.job_id,
+        "block_count": rebuilt.block_count,
+        "is_new": rebuilt.is_new,
+    }
+
+
+def make_shared_times_document(shared_times: Iterable[SharedTime]) -> Document:
+    """Describe the creation times that several blocks share."""
+    return {
+        "shared_times": [
+            {
+                "created_at": shared_time.created_at,
+                "block_count": shared_time.block_count,
+                "lost_count": shared_time.lost_count,
+                "job_id": shared_time.job_id,
+            }
+            for shared_time in shared_times
+        ]
+    }
+
+
+def _make_items(items: Iterable[JobItem]) -> list[Document]:
+    return [
+        {
+            "did": item.did,
+            "handle": item.handle,
+            "status": item.status,
+            "exclusion": item.exclusion,
+            "choice": item.choice,
+        }
+        for item in items
+    ]
+
+
+def _make_job(job: JobReport) -> Document:
+    return {
+        "job_id": job.job_id,
+        "action": job.action,
+        "status": job.status,
+        "target_job_id": job.target_job_id,
+        "counts": dict(job.counts),
+        "excluded": dict(job.excluded),
+        "error": job.error,
+        "started_at": _format_time(job.started_at),
+        "finished_at": _format_time(job.finished_at),
+        "finish_estimate": _format_time(job.finish_estimate),
+    }
+
+
+def _format_time(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat()

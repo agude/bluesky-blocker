@@ -1,6 +1,7 @@
 """Tests for the bluesky-blocker command-line interface."""
 
 import io
+import json
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fake_clock import FakeClock
@@ -888,6 +890,149 @@ def test_status_says_that_the_worker_is_not_running(
         "Job 1 (block): preview, would block 1 account\n"
     )
     assert captured.err == ""
+
+
+def _json_command(
+    data_directory: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+    *arguments: str,
+    exit_status: int = 0,
+    settings: dict[str, str] | None = None,
+) -> Any:
+    """Run a command with --json, and return the one document that it prints."""
+    capsys.readouterr()
+    environment = {**_environment(data_directory), **(settings or {})}
+    result = run([*arguments, "--json"], environment, bluesky.make_client(), clock)
+    assert result == exit_status
+    (line,) = capsys.readouterr().out.splitlines()
+    return json.loads(line)
+
+
+def test_a_program_can_block_and_revert_without_reading_prose(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def command(*arguments: str) -> Any:
+        return _json_command(tmp_path, bluesky, clock, capsys, *arguments)
+
+    bluesky.follow(CAROL)
+    list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\n{BOB}\n{CAROL}\n")
+
+    preview = command("preview", "--dids", str(list_path))
+    carol = {
+        "did": CAROL,
+        "handle": None,
+        "status": "skipped",
+        "exclusion": "following",
+        "choice": None,
+    }
+    assert preview["excluded"].pop("following") == 1
+    assert set(preview["excluded"].values()) == {0}
+    assert preview == {
+        "job_id": 1,
+        "action": "block",
+        "status": "preview",
+        "accounts_to_block": 2,
+        "excluded": preview["excluded"],
+        "followed": [carol],
+    }
+    job = str(preview["job_id"])
+    assert command("items", job, "--excluded", "following") == {"job_id": 1, "items": [carol]}
+    assert command("deselect", job, BOB) == {"job_id": 1, "accounts_to_block": 1}
+    assert command("select", job, BOB) == {"job_id": 1, "accounts_to_block": 2}
+    queued = {"job_id": 1, "action": "block", "status": "queued"}
+    assert command("start", job, "--expect", str(preview["accounts_to_block"])) == queued
+    assert command("cancel", job) == {"job_id": 1, "status": "cancelled"}
+    assert command("resume", job) == queued
+    _run_worker(tmp_path, bluesky, clock)
+    assert set(bluesky.blocks.values()) == {ALICE, BOB}
+
+    revert = command("revert", job)
+    assert revert == {
+        "job_id": 2,
+        "action": "revert",
+        "status": "preview",
+        "target_job_id": 1,
+        "blocks_to_delete": 2,
+        "blocks_of_other_jobs": 0,
+        "blocks_to_hand_over": 0,
+    }
+    started = command("start", "2", "--expect", str(revert["blocks_to_delete"]))
+    assert started == {"job_id": 2, "action": "revert", "status": "queued"}
+    _run_worker(tmp_path, bluesky, clock)
+    assert bluesky.blocks == {}
+
+
+def test_json_status_has_the_worker_and_the_jobs(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+    _preview_dids(tmp_path, bluesky, clock, CAROL)
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "2") == 0
+
+    report = _json_command(tmp_path, bluesky, clock, capsys, "status")
+
+    assert report["now"] == clock.now().isoformat()
+    assert report["worker"] == {"is_running": False, "problem": None, "problem_at": None}
+    assert report["next_send_time"] == clock.now().isoformat()
+    assert [(job["job_id"], job["status"]) for job in report["jobs"]] == [
+        (1, "queued"),
+        (2, "preview"),
+    ]
+    started_job = report["jobs"][0]
+    assert started_job["counts"]["pending"] == 2
+    assert started_job["started_at"] == clock.now().isoformat()
+    assert started_job["finished_at"] is None
+
+    _check_in(tmp_path, clock)
+    one_job = _json_command(tmp_path, bluesky, clock, capsys, "status", "2")
+    assert one_job["worker"]["is_running"] is True
+    assert [job["job_id"] for job in one_job["jobs"]] == [2]
+
+
+def test_json_rebuild_lists_and_returns_lost_blocks(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _block_and_complete(tmp_path, bluesky, clock)
+    new_directory = tmp_path / "new"
+    new_directory.mkdir()
+
+    listed = _json_command(new_directory, bluesky, clock, capsys, "rebuild")
+    (shared_time,) = listed["shared_times"]
+    created_at = shared_time.pop("created_at")
+    assert shared_time == {"block_count": 2, "lost_count": 2, "job_id": None}
+
+    rebuilt = _json_command(
+        new_directory, bluesky, clock, capsys, "rebuild", "--created-at", created_at
+    )
+    assert rebuilt == {"job_id": 1, "block_count": 2, "is_new": True}
+
+
+def test_json_errors_have_names_and_numbers(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(*arguments: str, settings: dict[str, str] | None = None) -> Any:
+        document = _json_command(
+            tmp_path, bluesky, clock, capsys, *arguments, exit_status=1, settings=settings
+        )
+        assert document["error"].pop("message")
+        return document
+
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB)
+
+    assert fail("status", "9") == {"error": {"name": "unknown_job"}}
+    assert fail("start", "1", "--expect", "3") == {
+        "error": {"name": "unexpected_count", "expected_count": 3, "actual_count": 2}
+    }
+    small_jobs = {"BLUESKY_BLOCKER_MAX_JOB_SIZE": "1"}
+    assert fail("start", "1", "--expect", "2", settings=small_jobs) == {
+        "error": {"name": "job_too_large", "actual_count": 2, "maximum_count": 1}
+    }
+    assert fail("preview", "--dids", str(tmp_path / "missing")) == {
+        "error": {"name": "file_unavailable"}
+    }
+    assert fail("status", settings={HANDLE_VARIABLE: ""}) == {"error": {"name": "invalid_settings"}}
 
 
 def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:

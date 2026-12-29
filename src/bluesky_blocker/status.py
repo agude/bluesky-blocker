@@ -109,7 +109,7 @@ def describe_report(report: Report) -> str:
 
 def describe_job(report: Report, job_id: int) -> str:
     """Describe one job in detail. Raises UnknownJobError if there is no such job."""
-    job = _find_job(report, job_id)
+    job = find_job(report, job_id)
     sections: list[str] = []
     if job.status in (*_ACTIVE_STATUSES, JobStatus.CANCELLING):
         sections.extend(_describe_worker_problem(report))
@@ -300,7 +300,8 @@ def _optional_time(microseconds: int | None) -> datetime | None:
     return None if microseconds is None else from_microseconds(microseconds)
 
 
-def _find_job(report: Report, job_id: int) -> JobReport:
+def find_job(report: Report, job_id: int) -> JobReport:
+    """Return one job of a report. Raises UnknownJobError if there is no such job."""
     for job in report.jobs:
         if job.job_id == job_id:
             return job

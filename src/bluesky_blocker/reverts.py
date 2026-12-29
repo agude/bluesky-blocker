@@ -197,7 +197,9 @@ def start_revert(
     # After the transaction, because an error inside it would discard the exclusions.
     if count != expected_count:
         raise UnexpectedCountError(
-            f"job {job_id} would delete {count} blocks, not the expected {expected_count}"
+            f"job {job_id} would delete {count} blocks, not the expected {expected_count}",
+            expected_count=expected_count,
+            actual_count=count,
         )
 
 

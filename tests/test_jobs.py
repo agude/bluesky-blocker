@@ -19,6 +19,7 @@ from bluesky_blocker.jobs import (
     AccountLists,
     JobError,
     JobStateError,
+    JobTooLargeError,
     NamedAccount,
     UnexpectedCountError,
     UnknownAccountError,
@@ -598,8 +599,10 @@ def test_start_refuses_an_unexpected_count(ledger: sqlite3.Connection) -> None:
     job_id = preview_dids(ledger, ALICE, BOB, CAROL)
     saved_job = read_job(ledger, job_id)
 
-    with pytest.raises(UnexpectedCountError, match=r"\b2\b.*\b3\b"):
+    with pytest.raises(UnexpectedCountError, match=r"\b2\b.*\b3\b") as raised:
         start(ledger, job_id, expected_count=3, lists=make_lists(followed={BOB}))
+
+    assert (raised.value.expected_count, raised.value.actual_count) == (3, 2)
 
     assert read_job(ledger, job_id) == saved_job
     assert read_outcomes(ledger, job_id) == {
@@ -607,6 +610,18 @@ def test_start_refuses_an_unexpected_count(ledger: sqlite3.Connection) -> None:
         BOB: "following",
         CAROL: "pending",
     }
+
+
+def test_job_above_the_maximum_stays_a_preview(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL)
+
+    with pytest.raises(JobTooLargeError) as raised:
+        start_job(ledger, job_id, make_lists(), NOW, expected_count=3, maximum_count=2)
+
+    assert (raised.value.actual_count, raised.value.maximum_count) == (3, 2)
+    assert read_job(ledger, job_id)["status"] == "preview"
+    start_job(ledger, job_id, make_lists(), NOW, expected_count=3, maximum_count=3)
+    assert read_job(ledger, job_id)["status"] == "queued"
 
 
 def test_jobs_started_at_the_same_time_get_different_created_at_values(
