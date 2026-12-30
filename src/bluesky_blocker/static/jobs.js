@@ -6,7 +6,7 @@ import {
   make,
   makeProgress,
   replaceContent,
-  show,
+  showObstacle,
 } from "./common.js";
 import { describeJob, describeObstacle, describeState, groupJobs, isActive } from "./logic.js";
 
@@ -29,7 +29,7 @@ keepFresh(async () => {
   const report = await callApi("status");
   const groups = groupJobs(report.jobs);
   const isWorkOpen = report.jobs.some(isActive);
-  show(find("obstacle"), isWorkOpen ? describeObstacle(report) : null);
+  showObstacle(find("obstacle"), isWorkOpen ? describeObstacle(report) : null);
   replaceContent(
     find("groups"),
     ...groups.flatMap((group) => [

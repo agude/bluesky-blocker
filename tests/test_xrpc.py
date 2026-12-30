@@ -5,6 +5,7 @@ import logging
 import traceback
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import httpx
 import pytest
@@ -596,9 +597,9 @@ def test_form_is_sent_again_with_the_nonce_that_the_server_wants() -> None:
     client = make_client(handle)
     for _ in range(2):
         form = {"code": "synthetic code"}
-        assert client.post_form("https://auth.example/token", form, prove=make_proof).body == {
-            "a": 1
-        }
+        assert client.post_form(
+            "https://auth.example/token", partial(dict, form), prove=make_proof
+        ).body == {"a": 1}
     assert proofs == ["proof-with-None", "proof-with-nonce-1", "proof-with-nonce-2"]
 
 
@@ -611,7 +612,7 @@ def test_nonce_belongs_to_one_server() -> None:
 
     client = make_client(handle)
     for host in ("a.example", "b.example", "a.example"):
-        assert client.post_form(f"https://{host}/x", {}, prove=make_proof).body == {}
+        assert client.post_form(f"https://{host}/x", dict, prove=make_proof).body == {}
     assert proofs == ["proof-with-None", "proof-with-None", "proof-with-from-a.example"]
 
 
@@ -623,7 +624,7 @@ def test_failed_form_is_not_sent_again() -> None:
         return httpx.Response(302, headers={"Location": "https://other.example/"})
 
     with pytest.raises(UncertainError):
-        make_client(handle).post_form("https://auth.example/token", {}, prove=make_proof)
+        make_client(handle).post_form("https://auth.example/token", dict, prove=make_proof)
     assert len(requests) == 1
 
 
@@ -633,7 +634,7 @@ def test_failed_form_is_not_sent_again() -> None:
 )
 def test_form_needs_a_plain_https_address(url: str) -> None:
     with pytest.raises(ValueError, match="not an https address"):
-        answer(httpx.Response(200)).post_form(url, {}, prove=make_proof)
+        answer(httpx.Response(200)).post_form(url, dict, prove=make_proof)
 
 
 def test_write_with_a_proven_token_uses_the_nonce_in_the_challenge() -> None:

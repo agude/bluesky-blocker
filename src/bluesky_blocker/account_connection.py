@@ -45,8 +45,23 @@ def connect_account(
     account = _find_account(connection, client, name)
     pending = start_sign_in(client, clock, account, find_pds(client, account.did))
     session = finish_sign_in(client, clock, pending, ask_for_code(pending))
+    save_session(connection, session_file, client, clock, session)
+    return session
+
+
+def save_session(
+    connection: sqlite3.Connection,
+    session_file: SessionFile,
+    client: XrpcClient,
+    clock: Clock,
+    session: OAuthSession,
+) -> None:
+    """Save a new session in place of any earlier one, and give the ledger its account.
+
+    If that fails, end the new session. Raises LedgerError if the ledger has another account.
+    """
     try:
-        bind_owner(connection, account.did)
+        bind_owner(connection, session.account.did)
         with session_file.lock():
             earlier_session = _read_if_usable(session_file)
             session_file.write(session)
@@ -57,7 +72,6 @@ def connect_account(
     show_sign_in(connection, session_file)
     if earlier_session is not None:
         _try_to_end(client, clock, earlier_session)
-    return session
 
 
 def disconnect_account(
@@ -78,12 +92,20 @@ def disconnect_account(
     return session.account
 
 
+def find_owner(connection: sqlite3.Connection, client: XrpcClient) -> Account:
+    """Return the account of the ledger, with its handle of now.
+
+    Raises NotSignedInError if the ledger has none yet, and IdentityError or XrpcError.
+    """
+    did = read_owner(connection)
+    if did is None:
+        raise NotSignedInError("the first sign-in needs the handle of your account")
+    return Account(did=did, handle=find_handle(client, did))
+
+
 def _find_account(connection: sqlite3.Connection, client: XrpcClient, name: str | None) -> Account:
     if name is None:
-        did = read_owner(connection)
-        if did is None:
-            raise NotSignedInError("the first sign-in needs the handle of your account")
-        return Account(did=did, handle=find_handle(client, did))
+        return find_owner(connection, client)
 
     normalized = normalize_account(name)
     if normalized is None:

@@ -16,6 +16,7 @@ MAXIMUM_JOB_SIZE_VARIABLE = "BLUESKY_BLOCKER_MAX_JOB_SIZE"
 MAXIMUM_SEARCH_SIZE_VARIABLE = "BLUESKY_BLOCKER_MAX_SEARCH_SIZE"
 WEB_ORIGIN_VARIABLE = "BLUESKY_BLOCKER_WEB_ORIGIN"
 WEB_CLIENT_ID_VARIABLE = "BLUESKY_BLOCKER_WEB_CLIENT_ID"
+CONNECT_CLIENT_ID_VARIABLE = "BLUESKY_BLOCKER_CONNECT_CLIENT_ID"
 
 # Bluesky allows 5,000 points per rolling hour and 35,000 per rolling 24 hours.
 # The defaults leave the rest for the account's normal posts, likes, and follows.
@@ -86,16 +87,25 @@ class WebSettings:
     `client_id` is the address of a public file. It is None for a website on 127.0.0.1, which
     only the browser on the same computer can open.
 
+    `connect_client_id` is that of a second file, for the right to block. Without it, only the
+    command line can connect the account. A website on 127.0.0.1 can do so without a file.
+
     Raises SettingsError if the two do not fit together.
     """
 
     origin: str
     client_id: str | None = None
+    connect_client_id: str | None = None
 
     def __post_init__(self) -> None:
+        files = {
+            WEB_CLIENT_ID_VARIABLE: self.client_id,
+            CONNECT_CLIENT_ID_VARIABLE: self.connect_client_id,
+        }
         if _LOCAL_ORIGIN_PATTERN.fullmatch(self.origin):
-            if self.client_id is not None:
-                raise SettingsError(f"{WEB_CLIENT_ID_VARIABLE} is not for a website on 127.0.0.1")
+            for variable, address in files.items():
+                if address is not None:
+                    raise SettingsError(f"{variable} is not for a website on 127.0.0.1")
             if self.origin.endswith(":80"):
                 raise SettingsError(f"{WEB_ORIGIN_VARIABLE} must leave out the usual port, 80")
             return
@@ -110,12 +120,19 @@ class WebSettings:
             )
         if self.client_id is None:
             raise SettingsError(f"{WEB_ORIGIN_VARIABLE} needs {WEB_CLIENT_ID_VARIABLE} too")
-        parts = urlsplit(self.client_id)
-        # Bluesky refuses the address of a file with a port.
-        if not is_https_url(self.client_id) or parts.path in ("", "/") or ":" in parts.netloc:
+        for variable, address in files.items():
+            if address is None:
+                continue
+            parts = urlsplit(address)
+            # Bluesky refuses the address of a file with a port.
+            if not is_https_url(address) or parts.path in ("", "/") or ":" in parts.netloc:
+                raise SettingsError(
+                    f"{variable} is {address!r}, but must be the https address of a public file, "
+                    "without a port"
+                )
+        if self.client_id == self.connect_client_id:
             raise SettingsError(
-                f"{WEB_CLIENT_ID_VARIABLE} is {self.client_id!r}, but must be the https address of "
-                "a public file, without a port"
+                f"{WEB_CLIENT_ID_VARIABLE} and {CONNECT_CLIENT_ID_VARIABLE} must be two files"
             )
 
     @property
@@ -128,6 +145,11 @@ class WebSettings:
         """Whether the website is only for the browser on the same computer, without HTTPS."""
         return self.client_id is None
 
+    @property
+    def can_connect(self) -> bool:
+        """Whether a browser can give the worker the right to block."""
+        return self.is_local or self.connect_client_id is not None
+
 
 def read_web_settings(environment: Mapping[str, str]) -> WebSettings | None:
     """Read the settings of the website, or return None if browsers cannot use it.
@@ -136,11 +158,13 @@ def read_web_settings(environment: Mapping[str, str]) -> WebSettings | None:
     """
     origin = environment.get(WEB_ORIGIN_VARIABLE)
     client_id = environment.get(WEB_CLIENT_ID_VARIABLE) or None
+    connect_client_id = environment.get(CONNECT_CLIENT_ID_VARIABLE) or None
     if not origin:
-        if client_id is not None:
-            raise SettingsError(f"{WEB_CLIENT_ID_VARIABLE} needs {WEB_ORIGIN_VARIABLE} too")
+        for variable in (WEB_CLIENT_ID_VARIABLE, CONNECT_CLIENT_ID_VARIABLE):
+            if environment.get(variable):
+                raise SettingsError(f"{variable} needs {WEB_ORIGIN_VARIABLE} too")
         return None
-    return WebSettings(origin=origin, client_id=client_id)
+    return WebSettings(origin=origin, client_id=client_id, connect_client_id=connect_client_id)
 
 
 def read_settings(environment: Mapping[str, str]) -> Settings:

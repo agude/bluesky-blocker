@@ -210,14 +210,49 @@ export function describeJobTask(task) {
   return `It did not ${VERBS[task.operation]}: ${message}.`;
 }
 
-/** Say what keeps every job from going on, or return null. */
-export function describeObstacle(report) {
-  if (!report.worker.is_running) return "The worker is not running, so nothing happens now.";
+/** Say whether the worker has the right to block now. */
+function isConnected(report) {
   const { sign_in: signIn } = report;
-  if (signIn === null || Date.parse(signIn.ends_at) <= Date.parse(report.now)) {
-    return "Nobody can block now. Run `bluesky-blocker sign-in` on the computer with the worker.";
+  return signIn !== null && Date.parse(signIn.ends_at) > Date.parse(report.now);
+}
+
+/**
+ * Say what keeps every job from going on, or return null. `needsAccount` is true if the account
+ * page has the remedy.
+ */
+export function describeObstacle(report) {
+  if (!report.worker.is_running) {
+    return { text: "The worker is not running, so nothing happens now.", needsAccount: false };
   }
-  return report.worker.problem;
+  if (!isConnected(report)) {
+    return { text: "Nobody can block now, because no account is connected.", needsAccount: true };
+  }
+  const { problem } = report.worker;
+  return problem === null ? null : { text: problem, needsAccount: false };
+}
+
+/** Return the state of the account, and what its button does. */
+export function describeAccount(report, formatTime) {
+  const { sign_in: signIn } = report;
+  if (signIn === null) return { state: "No account is connected.", action: "Connect with Bluesky" };
+  const time = formatTime(signIn.ends_at);
+  if (!isConnected(report)) {
+    return {
+      state: `The connection to @${signIn.handle} ended on ${time}.`,
+      action: "Connect again",
+    };
+  }
+  return { state: `Connected to @${signIn.handle} until ${time}.`, action: "Renew the connection" };
+}
+
+/** Say how far a connection is. */
+export function describeConnection({ status }) {
+  return {
+    requested: "Asking Bluesky for a sign-in",
+    ready: "Going to Bluesky",
+    answered: "Finishing the connection",
+    done: "The account is connected.",
+  }[status];
 }
 
 /**

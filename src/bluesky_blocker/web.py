@@ -30,7 +30,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from bluesky_blocker import operations
+from bluesky_blocker import connections, operations
 from bluesky_blocker.api_tokens import is_valid_token
 from bluesky_blocker.browser_access import (
     CALLBACK_PATH,
@@ -44,20 +44,29 @@ from bluesky_blocker.browser_access import (
 from bluesky_blocker.candidates import CandidatesError, is_storable
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, WebSettings
+from bluesky_blocker.connections import answer_connection, read_connection, request_connection
 from bluesky_blocker.documents import (
     Document,
     make_choice_document,
+    make_connection_document,
     make_items_document,
     make_job_status_document,
     make_status_document,
 )
-from bluesky_blocker.errors import USER_ERRORS, make_error_document
+from bluesky_blocker.errors import USER_ERRORS, ConnectUnavailableError, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import ItemFilter, cancel_job, find_items, read_item_page, set_choices
 from bluesky_blocker.ledger import ItemStatus, open_ledger
 from bluesky_blocker.oauth import NotSignedInError, SignInError
-from bluesky_blocker.pages import ASSETS, BLOCK_PAGE, JOB_PAGE, JOBS_PAGE, make_sign_in_page
+from bluesky_blocker.pages import (
+    ACCOUNT_PAGE,
+    ASSETS,
+    BLOCK_PAGE,
+    JOB_PAGE,
+    JOBS_PAGE,
+    make_sign_in_page,
+)
 from bluesky_blocker.shown_sign_in import read_shown_sign_in
 from bluesky_blocker.status import read_overview
 from bluesky_blocker.tasks import (
@@ -76,6 +85,7 @@ HEALTH_PATH = "/health"
 _HOME_PATH = "/"
 _SIGN_IN_PATH = "/sign-in"
 _SIGN_OUT_PATH = "/sign-out"
+_ACCOUNT_PATH = "/account"
 _ASSET_DIRECTORY = "/static/"
 # A browser needs these before it is signed in. They show nothing about the account.
 _PUBLIC_PATHS = frozenset(
@@ -111,6 +121,8 @@ _STATUS_BY_ERROR = {
     "unknown_task": HTTPStatus.NOT_FOUND,
     "unknown_job": HTTPStatus.NOT_FOUND,
     "unknown_account": HTTPStatus.NOT_FOUND,
+    "unknown_connection": HTTPStatus.NOT_FOUND,
+    "connect_unavailable": HTTPStatus.CONFLICT,
     "wrong_job_state": HTTPStatus.CONFLICT,
     "job_refused": HTTPStatus.CONFLICT,
     "invalid_input": HTTPStatus.BAD_REQUEST,
@@ -136,6 +148,7 @@ class _Call:
 
     connection: sqlite3.Connection
     settings: Settings
+    web_settings: WebSettings | None
     clock: Clock
     path: Mapping[str, Any]
     query: Mapping[str, str]
@@ -174,7 +187,9 @@ def make_app(
     def add_route(method: str, path: str, handle: _Handler, status: int = HTTPStatus.OK) -> Route:
         async def answer(request: Request) -> Response:
             body = await _read_body(request)
-            document = await run_in_threadpool(_carry_out, settings, clock, handle, request, body)
+            document = await run_in_threadpool(
+                _carry_out, settings, web_settings, clock, handle, request, body
+            )
             return _make_response(document, status)
 
         return Route(path, answer, methods=[method])
@@ -190,6 +205,8 @@ def make_app(
             add_route("GET", "/api/tasks/{task_id:int}", _read_task),
             add_route("GET", "/api/jobs/{job_id:int}", _read_job),
             add_route("GET", "/api/jobs/{job_id:int}/items", _read_items),
+            add_route("GET", "/api/connections/{connection_id:int}", _read_connection),
+            add_route("POST", "/api/connections", _connect, task),
             add_route("POST", "/api/previews", _preview, task),
             add_route("POST", "/api/collections", _collect, task),
             add_route("POST", "/api/jobs/{job_id:int}/choices", _choose),
@@ -300,6 +317,19 @@ def _make_pages(
     async def show_jobs_page(_: Request) -> Response:
         return _make_page(JOBS_PAGE)
 
+    async def show_account_page(_: Request) -> Response:
+        return _make_page(ACCOUNT_PAGE)
+
+    def take_answer(request: Request) -> Response:
+        """Pass what came back from Bluesky on to the worker. The guard let in only the owner."""
+        query = request.url.query
+        with _open_ledger(settings, clock) as connection:
+            state = request.query_params.get("state", "")
+            connection_id = answer_connection(connection, state, query)
+        # Without the code in the address, which would stay in the history of the browser.
+        number = "unknown" if connection_id is None else connection_id
+        return _redirect(f"{_ACCOUNT_PATH}?connection={number}")
+
     async def show_job_page(_: Request) -> Response:
         return _make_page(JOB_PAGE)
 
@@ -344,6 +374,8 @@ def _make_pages(
         Route(_SIGN_IN_PATH, start, methods=["POST"]),
         Route(CALLBACK_PATH, finish, methods=["GET"]),
         Route(_SIGN_OUT_PATH, sign_out, methods=["POST"]),
+        Route(_ACCOUNT_PATH, show_account_page, methods=["GET"]),
+        Route(connections.CALLBACK_PATH, take_answer, methods=["GET"]),
     ]
 
 
@@ -425,6 +457,22 @@ def _read_task(call: _Call) -> Document:
     return make_task_document(read_task(call.connection, call.path["task_id"]))
 
 
+def _read_connection(call: _Call) -> Document:
+    _check_names(call.query, set())
+    return make_connection_document(read_connection(call.connection, call.path["connection_id"]))
+
+
+def _connect(call: _Call) -> Document:
+    """Ask the worker for a link to Bluesky's page, where the owner gives it the right to block."""
+    _check_names(call.body, set())
+    if call.web_settings is None or not call.web_settings.can_connect:
+        raise ConnectUnavailableError(
+            "this website cannot connect the account. Run `bluesky-blocker sign-in` instead"
+        )
+    connection_id = request_connection(call.connection, call.clock.now())
+    return make_connection_document(read_connection(call.connection, connection_id))
+
+
 def _read_items(call: _Call) -> Document:
     query = call.query
     _check_names(query, {"status", "excluded", "followed", "after", "limit"})
@@ -501,7 +549,12 @@ def _open_ledger(settings: Settings, clock: Clock) -> "closing[sqlite3.Connectio
 
 
 def _carry_out(
-    settings: Settings, clock: Clock, handle: _Handler, request: Request, body: bytes
+    settings: Settings,
+    web_settings: WebSettings | None,
+    clock: Clock,
+    handle: _Handler,
+    request: Request,
+    body: bytes,
 ) -> Document:
     """Run a handler with its own connection, because each request runs in some thread.
 
@@ -517,6 +570,7 @@ def _carry_out(
         call = _Call(
             connection=connection,
             settings=settings,
+            web_settings=web_settings,
             clock=clock,
             path=request.path_params,
             query=request.query_params,

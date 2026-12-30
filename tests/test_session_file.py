@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from bluesky_blocker.dpop import SessionKey
-from bluesky_blocker.oauth import Account, OAuthSession
+from bluesky_blocker.oauth import COMMAND_LINE_CLIENT, Account, OAuthSession
 from bluesky_blocker.session_file import (
     SESSION_DIRECTORY,
     SESSION_FILE,
@@ -54,6 +54,23 @@ def test_saved_session_is_read_back(session_file: SessionFile) -> None:
     assert saved is not None
     assert saved.key.to_pem() == SESSION.key.to_pem()
     assert replace(saved, key=SESSION.key) == SESSION
+
+
+def test_session_of_an_older_version_belongs_to_the_command_line(
+    session_file: SessionFile, path: Path
+) -> None:
+    """After an upgrade, the user must not have to sign in again."""
+    save(session_file)
+    values = json.loads(path.read_text())
+    for name in ("client_id", "redirect_uri", "scope", "has_client_key"):
+        del values[name]
+    path.write_text(json.dumps({**values, "version": 1}))
+
+    saved = session_file.read()
+
+    assert saved is not None
+    assert saved.client == COMMAND_LINE_CLIENT
+    assert saved.refresh_token == SESSION.refresh_token
 
 
 def test_new_session_replaces_the_old_one(session_file: SessionFile) -> None:
@@ -102,7 +119,7 @@ def test_interrupted_write_does_not_stop_the_next_one(
         lambda text: "",
         lambda text: text[: len(text) // 2],
         lambda text: "[]",
-        lambda text: json.dumps({**json.loads(text), "version": 2}),
+        lambda text: json.dumps({**json.loads(text), "version": 3}),
         lambda text: json.dumps({**json.loads(text), "key": "synthetic-key"}),
         lambda text: json.dumps({**json.loads(text), "started_at": None}),
         lambda text: json.dumps({**json.loads(text), "did": None}),

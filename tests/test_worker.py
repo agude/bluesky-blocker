@@ -1239,7 +1239,7 @@ def test_termination_signal_stops_the_worker(
     previous_handler = signal.getsignal(signal.SIGTERM)
     clock.at(NOW + 10 * MINUTE, lambda: signal.raise_signal(signal.SIGTERM))
 
-    run_worker(make_settings(tmp_path))
+    run_worker(make_settings(tmp_path), None)
 
     assert read_job_status(ledger, job_id) == "completed"
     assert clock.time <= NOW + 10 * MINUTE + LONGEST_SLICE

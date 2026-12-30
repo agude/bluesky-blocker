@@ -30,6 +30,14 @@ class NoTerminalError(Exception):
     """A command that needs a person was run without a terminal."""
 
 
+class UnknownConnectionError(Exception):
+    """The ledger has no connection with this ID."""
+
+
+class ConnectUnavailableError(Exception):
+    """The website has no client that could ask for the right to block."""
+
+
 class WebNotInstalledError(Exception):
     """The package was installed without the parts that only the website needs."""
 
@@ -40,6 +48,7 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (UnknownJobError, "unknown_job"),
     (UnknownAccountError, "unknown_account"),
     (UnknownTokenError, "unknown_token"),
+    (UnknownConnectionError, "unknown_connection"),
     (UnknownPostError, "unknown_post"),
     (JobStateError, "wrong_job_state"),
     (UnexpectedCountError, "unexpected_count"),
@@ -50,6 +59,7 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (UnicodeDecodeError, "invalid_input"),
     (TokenNameError, "invalid_input"),
     (WebNotInstalledError, "web_not_installed"),
+    (ConnectUnavailableError, "connect_unavailable"),
     (PageNotFoundError, "page_not_found"),
     (NoAccountsError, "no_accounts"),
     (TooManyAccountsError, "too_many_accounts"),

@@ -131,12 +131,28 @@ test("the obstacle is the worker first, and then the sign-in", () => {
   const signIn = { ends_at: "2026-01-03T00:00:00+00:00" };
   const report = { now, sign_in: signIn, worker: { is_running: true, problem: null } };
   assert.equal(logic.describeObstacle(report), null);
-  assert.match(logic.describeObstacle({ ...report, sign_in: null }), /sign-in/);
-  assert.match(logic.describeObstacle({ ...report, sign_in: { ends_at: now } }), /sign-in/);
+  assert.ok(logic.describeObstacle({ ...report, sign_in: null }).needsAccount);
+  assert.ok(logic.describeObstacle({ ...report, sign_in: { ends_at: now } }).needsAccount);
   const stopped = { ...report, sign_in: null, worker: { is_running: false, problem: "x" } };
-  assert.match(logic.describeObstacle(stopped), /worker is not running/);
+  assert.match(logic.describeObstacle(stopped).text, /worker is not running/);
   const troubled = { ...report, worker: { is_running: true, problem: "An outage" } };
-  assert.equal(logic.describeObstacle(troubled), "An outage");
+  assert.deepEqual(logic.describeObstacle(troubled), { text: "An outage", needsAccount: false });
+});
+
+test("the account page says who is connected and until when", () => {
+  const now = "2026-01-02T00:00:00+00:00";
+  const report = (sign_in) => logic.describeAccount({ now, sign_in }, (time) => time.slice(0, 10));
+  assert.equal(report(null).action, "Connect with Bluesky");
+  const signIn = { handle: "alice.example", ends_at: "2027-12-31T00:00:00+00:00" };
+  assert.equal(report(signIn).state, "Connected to @alice.example until 2027-12-31.");
+  const ended = report({ ...signIn, ends_at: now });
+  assert.deepEqual(ended, {
+    state: "The connection to @alice.example ended on 2026-01-02.",
+    action: "Connect again",
+  });
+  for (const status of ["requested", "ready", "answered", "done"]) {
+    assert.ok(logic.describeConnection({ status }));
+  }
 });
 
 test("a job has a title, and a link only to bsky.app", () => {

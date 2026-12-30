@@ -27,6 +27,7 @@ from bluesky_blocker.config import (
     read_settings,
     read_web_settings,
 )
+from bluesky_blocker.connections import describe_connect_client, make_connect_client
 from bluesky_blocker.documents import (
     Document,
     make_account_document,
@@ -226,8 +227,9 @@ def run(
 def _run_worker(environment: Mapping[str, str]) -> int:
     try:
         settings = read_settings(environment)
+        web_settings = read_web_settings(environment)
         _show_worker_messages()
-        run_worker(settings)
+        run_worker(settings, web_settings)
     except KeyboardInterrupt:
         return 130
     # Any other error, such as a full disk, ends a run of days, so its traceback must show.
@@ -863,6 +865,12 @@ def _add_web_command(commands: "argparse._SubParsersAction[argparse.ArgumentPars
     metadata = commands.add_parser(
         "client-metadata", help="print the public file that the website needs at Bluesky"
     )
+    metadata.add_argument(
+        "--connect",
+        action="store_true",
+        help="print the second file, which lets a browser connect the account. Run this where the "
+        "worker runs, because it makes a key",
+    )
     metadata.set_defaults(handle_command=_run_client_metadata)
     sign_out = commands.add_parser(
         "sign-out-browsers", help="sign out every browser from the website"
@@ -879,7 +887,11 @@ def _run_client_metadata(arguments: argparse.Namespace, session: _Session) -> in
     web_settings = read_web_settings(session.environment)
     if web_settings is None or web_settings.is_local:
         raise SettingsError(f"{WEB_ORIGIN_VARIABLE} is not the https address of a website")
-    document = describe_identity_client(web_settings)
+    if arguments.connect:
+        session_file = SessionFile(session.settings.data_directory)
+        document = describe_connect_client(make_connect_client(web_settings, session_file))
+    else:
+        document = describe_identity_client(web_settings)
     _print_result(arguments, json.dumps(document, indent=2), document)
     return 0
 

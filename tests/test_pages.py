@@ -65,7 +65,9 @@ def test_scripts_decide_as_the_documents_say(tmp_path: Path) -> None:
     assert re.search(r"pass [1-9]\d", result.stdout)
 
 
-@pytest.mark.parametrize("page", [pages.BLOCK_PAGE, pages.JOBS_PAGE, pages.JOB_PAGE])
+@pytest.mark.parametrize(
+    "page", [pages.BLOCK_PAGE, pages.JOBS_PAGE, pages.JOB_PAGE, pages.ACCOUNT_PAGE]
+)
 def test_page_has_every_file_and_element_that_it_uses(page: str) -> None:
     """A wrong name would show only in a browser, as a page that stays empty."""
     names = set(re.findall(r'"/static/([^"]+)"', page))

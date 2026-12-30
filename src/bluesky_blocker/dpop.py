@@ -1,7 +1,10 @@
-"""Prove that a request comes from the holder of a session's key (DPoP, RFC 9449).
+"""Prove that a request comes from the holder of a key.
 
-Bluesky ties the tokens of an OAuth session to a key that the client made. Each request has its
-own signed proof, so a stolen token is of no use without the key.
+Bluesky ties the tokens of an OAuth session to a key that the client made (DPoP, RFC 9449). Each
+request has its own signed proof, so a stolen token is of no use without the key.
+
+A client can also have a key of its own, for all of its sessions (RFC 7523). Bluesky finds the
+public part of it in the client's public file, and lets the sessions last much longer.
 """
 
 import json
@@ -27,10 +30,11 @@ from cryptography.hazmat.primitives.serialization import (
 
 # The size of each number of a P-256 key or signature.
 _NUMBER_SIZE = 32
+_CLIENT_PROOF_SECONDS = 60
 
 
 class SessionKey:
-    """The private key of one session. Its text never shows the key."""
+    """The private key of one session, or of a client. Its text never shows the key."""
 
     def __init__(self, private_key: EllipticCurvePrivateKey) -> None:
         self._private_key = private_key
@@ -75,13 +79,39 @@ class SessionKey:
             claims["nonce"] = nonce
         if token is not None:
             claims["ath"] = encode_base64url(sha256(token.encode("ascii")).digest())
-        header = {"typ": "dpop+jwt", "alg": "ES256", "jwk": self._describe_public_key()}
-        signed_text = f"{_encode_json(header)}.{_encode_json(claims)}"
+        return self._sign({"typ": "dpop+jwt", "jwk": self.describe_public_part()}, claims)
+
+    def vouch_for_client(self, client_id: str, issuer: str, now: datetime) -> str:
+        """Return the proof that a request comes from the client with this key.
+
+        `issuer` is the server that the proof is for. It takes each proof only once, and only for a
+        minute.
+        """
+        time = int(now.timestamp())
+        claims: dict[str, object] = {
+            "iss": client_id,
+            "sub": client_id,
+            "aud": issuer,
+            "jti": secrets.token_urlsafe(16),
+            "iat": time,
+            "exp": time + _CLIENT_PROOF_SECONDS,
+        }
+        return self._sign({"typ": "JWT", "kid": self.name}, claims)
+
+    @property
+    def name(self) -> str:
+        """The name of the key in a client's public file, made from its public part (RFC 7638)."""
+        text = json.dumps(self.describe_public_part(), sort_keys=True, separators=(",", ":"))
+        return encode_base64url(sha256(text.encode("ascii")).digest())
+
+    def _sign(self, header: dict[str, object], claims: dict[str, object]) -> str:
+        signed_text = f"{_encode_json({**header, 'alg': 'ES256'})}.{_encode_json(claims)}"
         signature = self._private_key.sign(signed_text.encode("ascii"), ECDSA(SHA256()))
         r, s = decode_dss_signature(signature)
         return f"{signed_text}.{encode_base64url(_to_bytes(r) + _to_bytes(s))}"
 
-    def _describe_public_key(self) -> dict[str, str]:
+    def describe_public_part(self) -> dict[str, str]:
+        """Return the public part of the key as a JSON Web Key, which anybody may see."""
         numbers = self._private_key.public_key().public_numbers()
         return {
             "kty": "EC",

@@ -1278,7 +1278,7 @@ def test_worker_command_runs_the_worker_and_shows_only_its_messages(
 ) -> None:
     used_settings = []
 
-    def run_worker(settings: Settings) -> None:
+    def run_worker(settings: Settings, _: object) -> None:
         used_settings.append(settings)
         logging.getLogger("httpx").info("GET a synthetic address with a DID")
         logging.getLogger("bluesky_blocker.worker").info("The worker has started")
@@ -1323,7 +1323,7 @@ def test_second_worker_does_not_start(
 def test_unexpected_error_of_the_worker_is_not_hidden(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(_: Settings) -> None:
+    def fail(_: Settings, __: object) -> None:
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(cli, "run_worker", fail)

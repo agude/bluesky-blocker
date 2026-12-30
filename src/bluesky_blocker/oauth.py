@@ -5,7 +5,9 @@ user's own computer, where nothing answers, and the user passes that address on.
 code, which is of no use to anyone else, because only this program has the key and the verifier
 of the sign-in.
 
-A client with this ID needs no public file, but its sessions last two weeks at most.
+There are three clients. The command line needs no public file, but its sessions last two weeks at
+most. The website has one client that only proves who the user is, and one that asks for the right
+to block. The second has a key, and its sessions last two years.
 """
 
 import secrets
@@ -36,21 +38,25 @@ CALLBACK = "http://127.0.0.1:18472/callback"
 # This one only proves who the user is.
 IDENTITY_SCOPE = "atproto"
 _BLOCK_PERMISSION = f"repo:{BLOCK_COLLECTION}"
-# Bluesky does not say when a session ends. This is SESSION_LIFETIME in its oauth-provider
-# package, for a client without a key of its own.
+# Bluesky does not say when a session ends. These are SESSION_LIFETIME and SESSION_LIFETIME_EXTENDED
+# in its oauth-provider package, for a client without and with a key of its own.
 _SESSION_LIFETIME = timedelta(weeks=2)
+_LONG_SESSION_LIFETIME = timedelta(days=2 * 365)
+_CLIENT_PROOF_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 
 @dataclass(frozen=True, kw_only=True)
 class OAuthClient:
     """How this program shows itself to Bluesky, and what it asks for.
 
-    `redirect_uri` is the address to which the browser goes after the sign-in.
+    `redirect_uri` is the address to which the browser goes after the sign-in. Only a client with a
+    public file can have a key.
     """
 
     client_id: str
     redirect_uri: str
     scope: str
+    key: SessionKey | None = field(default=None, repr=False)
 
 
 def make_local_client(redirect_uri: str, scope: str) -> OAuthClient:
@@ -63,8 +69,9 @@ def make_local_client(redirect_uri: str, scope: str) -> OAuthClient:
     )
 
 
-# The client that can block. Its tokens never leave this computer.
-_WRITING_CLIENT = make_local_client(CALLBACK, f"{IDENTITY_SCOPE} {_BLOCK_PERMISSION}")
+WRITING_SCOPE = f"{IDENTITY_SCOPE} {_BLOCK_PERMISSION}"
+# The client of the command line. Its tokens never leave this computer.
+COMMAND_LINE_CLIENT = make_local_client(CALLBACK, WRITING_SCOPE)
 
 
 class SignInError(Exception):
@@ -111,13 +118,16 @@ class OAuthSession:
     refresh_token: str = field(repr=False)
     access_expires_at: datetime
     started_at: datetime
+    # Only the client that began the session can renew it.
+    client: OAuthClient = COMMAND_LINE_CLIENT
     # Set if Bluesky refused to renew the session, for example because the user ended it there.
     ended_at: datetime | None = None
 
     @property
     def ends_at(self) -> datetime:
         """The time from which the user has to sign in again, whatever the program does."""
-        return self.ended_at or self.started_at + _SESSION_LIFETIME
+        lifetime = _SESSION_LIFETIME if self.client.key is None else _LONG_SESSION_LIFETIME
+        return self.ended_at or self.started_at + lifetime
 
     @property
     def sign_in(self) -> SignIn:
@@ -154,7 +164,7 @@ def start_sign_in(
     clock: Clock,
     account: Account,
     pds: str,
-    oauth_client: OAuthClient = _WRITING_CLIENT,
+    oauth_client: OAuthClient = COMMAND_LINE_CLIENT,
 ) -> PendingSignIn:
     """Ask Bluesky for a sign-in, and return the link that the user has to open.
 
@@ -165,7 +175,6 @@ def start_sign_in(
     verifier = secrets.token_urlsafe(48)
     state = secrets.token_urlsafe(24)
     request = {
-        "client_id": oauth_client.client_id,
         "response_type": "code",
         "redirect_uri": oauth_client.redirect_uri,
         "scope": oauth_client.scope,
@@ -174,7 +183,7 @@ def start_sign_in(
         "code_challenge_method": "S256",
         "login_hint": account.handle,
     }
-    answer = _post(client, clock, server.request_url, request, key)
+    answer = _post(client, clock, server, server.request_url, request, oauth_client, key)
     request_uri = answer.body.get("request_uri")
     if not isinstance(request_uri, str):
         raise SignInError(f"{server.issuer} did not accept the sign-in")
@@ -237,6 +246,7 @@ def finish_sign_in(
         issuer=pending.server.issuer,
         key=pending.key,
         started_at=now,
+        client=pending.client,
         **_read_tokens(answer, now),
     )
     problem = _find_problem(pending.account, answer)
@@ -270,14 +280,16 @@ def _exchange_code(
     client: XrpcClient, clock: Clock, pending: PendingSignIn, code: str
 ) -> dict[str, Any]:
     request = {
-        "client_id": pending.client.client_id,
         "grant_type": "authorization_code",
         "code": code,
         "redirect_uri": pending.client.redirect_uri,
         "code_verifier": pending.verifier,
     }
     try:
-        return _post(client, clock, pending.server.token_url, request, pending.key).body
+        server = pending.server
+        return _post(
+            client, clock, server, server.token_url, request, pending.client, pending.key
+        ).body
     except RejectedError as error:
         if error.name != "invalid_grant":
             raise
@@ -295,13 +307,11 @@ def refresh_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> 
     """
     server = _fetch_server(client, session.issuer)
     now = clock.now()
-    request = {
-        "client_id": _WRITING_CLIENT.client_id,
-        "grant_type": "refresh_token",
-        "refresh_token": session.refresh_token,
-    }
+    request = {"grant_type": "refresh_token", "refresh_token": session.refresh_token}
     try:
-        answer = _post(client, clock, server.token_url, request, session.key).body
+        answer = _post(
+            client, clock, server, server.token_url, request, session.client, session.key
+        ).body
     except RejectedError as error:
         if error.name != "invalid_grant":
             raise
@@ -357,7 +367,7 @@ def _read_tokens(answer: dict[str, Any], requested_at: datetime) -> _Tokens:
 
 
 def _revoke(client: XrpcClient, clock: Clock, server: _Server, session: OAuthSession) -> None:
-    _revoke_token(client, clock, server, _WRITING_CLIENT, session.refresh_token, session.key)
+    _revoke_token(client, clock, server, session.client, session.refresh_token, session.key)
 
 
 def _revoke_token(
@@ -368,8 +378,7 @@ def _revoke_token(
     token: str,
     key: SessionKey,
 ) -> None:
-    request = {"client_id": oauth_client.client_id, "token": token}
-    _post(client, clock, server.revocation_url, request, key)
+    _post(client, clock, server, server.revocation_url, {"token": token}, oauth_client, key)
 
 
 def _find_issuer(client: XrpcClient, pds: str) -> str:
@@ -408,8 +417,28 @@ def _fetch_server(client: XrpcClient, issuer: str) -> _Server:
 
 
 def _post(
-    client: XrpcClient, clock: Clock, url: str, form: dict[str, str], key: SessionKey
+    client: XrpcClient,
+    clock: Clock,
+    server: _Server,
+    url: str,
+    form: dict[str, str],
+    oauth_client: OAuthClient,
+    key: SessionKey,
 ) -> XrpcResult:
+    """Send a form as a client. `key` is that of the session, and not that of the client."""
+
+    def make_form() -> dict[str, str]:
+        client_id = oauth_client.client_id
+        if oauth_client.key is None:
+            return {**form, "client_id": client_id}
+        proof = oauth_client.key.vouch_for_client(client_id, server.issuer, clock.now())
+        return {
+            **form,
+            "client_id": client_id,
+            "client_assertion_type": _CLIENT_PROOF_TYPE,
+            "client_assertion": proof,
+        }
+
     return client.post_form(
-        url, form, prove=lambda nonce: key.prove("POST", url, clock.now(), nonce=nonce)
+        url, make_form, prove=lambda nonce: key.prove("POST", url, clock.now(), nonce=nonce)
     )

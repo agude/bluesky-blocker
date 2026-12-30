@@ -7,6 +7,7 @@ import {
   replaceContent,
   runAction,
   show,
+  showObstacle,
 } from "./common.js";
 import {
   describeJob,
@@ -86,7 +87,7 @@ function makeSearch(task) {
 
 const refresh = keepFresh(async () => {
   const [report, { tasks }] = await Promise.all([callApi("status"), callApi("tasks?limit=50")]);
-  show(find("obstacle"), describeObstacle(report));
+  showObstacle(find("obstacle"), describeObstacle(report));
   const searches = tasks.filter((task) => ["collect", "preview"].includes(task.operation));
   const ownTask = searches.find((task) => task.task_id === ownTaskId);
   if (ownTask?.status === "done") {

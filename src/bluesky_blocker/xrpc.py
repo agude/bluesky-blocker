@@ -197,9 +197,16 @@ class XrpcClient:
         return self._send(build_request({}))
 
     def post_form(
-        self, url: str, form: Mapping[str, str], *, prove: Callable[[str | None], str]
+        self,
+        url: str,
+        make_form: Callable[[], Mapping[str, str]],
+        *,
+        prove: Callable[[str | None], str],
     ) -> XrpcResult:
         """Send a form to an OAuth server, which can answer without a body.
+
+        `make_form` runs again if the request has to be sent again, because a server can take a
+        proof in the form only once.
 
         `prove` returns the DPoP header for the server's last nonce, or for None if there was
         none.
@@ -209,7 +216,7 @@ class XrpcClient:
         answer = self._exchange_with_proof(
             url,
             prove,
-            lambda proof: self._http.build_request("POST", url, headers=proof, data=form),
+            lambda proof: self._http.build_request("POST", url, headers=proof, data=make_form()),
         )
         if answer.response.status_code in (HTTPStatus.OK, HTTPStatus.CREATED):
             return XrpcResult(body=_parse_object(answer.response.content) or {}, limit=answer.limit)

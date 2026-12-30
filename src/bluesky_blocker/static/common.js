@@ -30,7 +30,8 @@ export async function callApi(path, body) {
   const document = await response.json().catch(() => ({
     error: { name: "no_connection", message: `The website answered with ${response.status}` },
   }));
-  if (document.error && !("task_id" in document)) throw new ApiError(document.error);
+  // A task or a connection that failed has an error too, but the request for it did not fail.
+  if (document.error && Object.keys(document).length === 1) throw new ApiError(document.error);
   return document;
 }
 
@@ -64,6 +65,14 @@ export function replaceContent(parent, ...children) {
   const key = focused?.dataset.key;
   parent.replaceChildren(...children);
   if (key !== undefined) parent.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+/** Show what keeps every job from going on, with a way to the remedy, or hide the notice. */
+export function showObstacle(element, obstacle) {
+  element.hidden = obstacle === null;
+  if (obstacle === null) return;
+  const link = make("a", { href: "/account", key: "account" }, "Connect it");
+  replaceContent(element, obstacle.text, ...(obstacle.needsAccount ? [" ", link] : []));
 }
 
 /** Make a link to a page of bsky.app, which opens in a new tab. */

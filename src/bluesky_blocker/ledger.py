@@ -171,6 +171,24 @@ _BROWSER_SESSIONS_TABLE = """
     ) STRICT
 """
 
+# The sign-ins that a browser has started, to give the worker the right to block. `answer` is the
+# end of the address with which the browser came back. At the end, only the result stays.
+_CONNECTIONS_TABLE = """
+    CREATE TABLE connections (
+        id INTEGER PRIMARY KEY,
+        status TEXT NOT NULL
+            CHECK (status IN ('requested', 'ready', 'answered', 'done', 'failed')),
+        link TEXT,
+        state TEXT UNIQUE,
+        answer TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        CHECK ((status = 'ready') = (link IS NOT NULL)),
+        CHECK ((status = 'answered') = (answer IS NOT NULL)),
+        CHECK ((status = 'failed') = (error IS NOT NULL))
+    ) STRICT
+"""
+
 _SCHEMA = (
     f"""
     CREATE TABLE ledger_meta (
@@ -286,6 +304,7 @@ _SCHEMA = (
     _TASKS_TABLE.format(more_columns=f", {_REQUEST_COLUMN}, {_PROGRESS_COLUMN}"),
     _API_TOKENS_TABLE,
     _BROWSER_SESSIONS_TABLE,
+    _CONNECTIONS_TABLE,
 )
 
 # The statements that bring a ledger from each older version to the next one.
@@ -309,6 +328,7 @@ _UPGRADES = {
         f"ALTER TABLE tasks ADD COLUMN {_PROGRESS_COLUMN}",
         _API_TOKENS_TABLE,
         _BROWSER_SESSIONS_TABLE,
+        _CONNECTIONS_TABLE,
     ),
 }
 

@@ -5,7 +5,7 @@ reads the file again each time, and a new sign-in works at once.
 """
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from bluesky_blocker.clock import Clock
 from bluesky_blocker.oauth import (
@@ -19,6 +19,8 @@ from bluesky_blocker.xrpc import AccessToken, ProvenToken, XrpcClient
 
 # Long enough to finish a write that starts just before.
 _EXPIRY_MARGIN = timedelta(minutes=5)
+# Often enough that an outage or a computer that is off for weeks does no harm.
+_RENEWAL_INTERVAL = timedelta(days=7)
 
 
 class SignInNeededError(Exception):
@@ -56,6 +58,21 @@ class WriteAccess:
         session = self._read_session()
         if session is not None:
             self._check_session(session)
+
+    def find_renewal_time(self) -> datetime | None:
+        """Return when to renew the session although nothing has to be written, or None.
+
+        Bluesky ends a long session that is not renewed for three months. A short one ends sooner
+        than that anyway.
+        """
+        try:
+            session = self._read_session()
+            if session is None:
+                return None
+            self._check_session(session)
+        except SignInNeededError:
+            return None
+        return None if session.client.key is None else session.access_expires_at + _RENEWAL_INTERVAL
 
     def get_access_token(self) -> AccessToken:
         """Return a token for one write, and renew the session first if necessary.

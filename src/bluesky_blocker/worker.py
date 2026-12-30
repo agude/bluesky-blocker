@@ -21,7 +21,7 @@ import signal
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -48,7 +48,8 @@ from bluesky_blocker.collection import (
     Page,
     collect_accounts,
 )
-from bluesky_blocker.config import Settings
+from bluesky_blocker.config import Settings, WebSettings
+from bluesky_blocker.connections import ConnectionService
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
@@ -119,14 +120,26 @@ class _StopRequested(Exception):
     """The worker must end. No request is under way."""
 
 
-def run_worker(settings: Settings) -> None:
+def run_worker(settings: Settings, web_settings: WebSettings | None) -> None:
     """Run jobs until the process receives SIGTERM.
+
+    With `web_settings`, the website can connect the account.
 
     Raises WorkerRunningError if another worker runs, or LedgerError if the ledger cannot be
     used.
     """
     clock = SystemClock()
-    worker = Worker(settings, XrpcClient(clock), clock)
+    connections = None
+    if web_settings is not None and web_settings.can_connect:
+        directory = settings.data_directory
+        connections = ConnectionService(
+            directory / LEDGER_FILE,
+            SessionFile(directory),
+            web_settings,
+            XrpcClient(clock),
+            clock,
+        )
+    worker = Worker(settings, XrpcClient(clock), clock, connections)
     previous_handler = signal.signal(signal.SIGTERM, lambda *_: worker.request_stop())
     try:
         worker.run()
@@ -154,7 +167,14 @@ def hold_worker_lock(directory: Path) -> Iterator[None]:
 class Worker:
     """The one process that signs in and writes blocks for a ledger."""
 
-    def __init__(self, settings: Settings, client: XrpcClient, clock: Clock) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        client: XrpcClient,
+        clock: Clock,
+        connections: ConnectionService | None = None,
+    ) -> None:
+        self._connections = connections
         self._settings = settings
         self._client = client
         self._clock = clock
@@ -173,6 +193,7 @@ class Worker:
         with (
             hold_worker_lock(directory),
             closing(open_ledger(directory / LEDGER_FILE, self._clock.now())) as connection,
+            nullcontext() if self._connections is None else self._connections.running(),
         ):
             _LOGGER.info("The worker has started")
             try:
@@ -442,8 +463,14 @@ class _JobLoop:
         return row is not None
 
     def _wait_for_job(self, ledger_version: int) -> None:
+        """Wait for a job, and renew the sign-in now and then, because it would end otherwise."""
+        renewal_time = self.access.find_renewal_time()
+        if renewal_time is not None and renewal_time <= self.clock.now():
+            if self._get_access_token() is not None:
+                _LOGGER.info("Renewed the sign-in")
+            return
         _LOGGER.info("Waiting for a job")
-        self._wait_for_change(_NEVER, ledger_version)
+        self._wait_for_change(renewal_time or _NEVER, ledger_version)
 
     def _wait_for_change(self, until: datetime, ledger_version: int) -> None:
         """Wait until a time, or until a command changes the ledger, because a job may be new.

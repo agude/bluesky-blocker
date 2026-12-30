@@ -159,7 +159,7 @@ with `items`, because another program can also give several blocks one time.
 | `rebuild [--created-at TIME]` | Get lost blocks back into their job, or list what is lost |
 | `create-token NAME`, `tokens`, `revoke-token NAME` | Choose which programs can use the HTTP API |
 | `web` | Run the website, which answers the HTTP API |
-| `client-metadata` | Print the public file that the website needs at Bluesky |
+| `client-metadata [--connect]` | Print the public files that the website needs at Bluesky |
 | `sign-out-browsers` | Sign out every browser from the website |
 | `worker` | Carry out the started jobs |
 | `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
@@ -206,6 +206,7 @@ Decide by the `name`, because the wording of the message can change:
 | `sign_in_failed` | Bluesky or the user refused the sign-in, or it was for another account |
 | `sign_in_unreadable` | The saved sign-in is damaged. A new `sign-in` replaces it |
 | `terminal_required` | `sign-in` needs a person at a terminal |
+| `unknown_connection`, `connect_unavailable` | The website has no such connection, or cannot connect the account |
 | `web_not_installed` | `web` needs an installation with the `web` extra |
 | `ledger_unavailable` | The ledger is locked or cannot be written |
 | `rate_limited` | Bluesky refuses requests until `retry_at` |
@@ -267,6 +268,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |
 | `POST /api/jobs/JOB/resume` | `resume JOB`, as a task | |
 | `POST /api/jobs/JOB/revert` | `revert JOB`, as a task | `post_url`, `include_overlapping` |
+| `POST /api/connections`, `GET /api/connections/CONNECTION` | None. The first asks the worker for a `link`, where the owner of the account gives it the right to block | |
 | `GET /health` | None. It needs no token, and says only that the service answers | |
 
 - A request fails with 400 if it is not valid, 401 without a valid token, 404 if something does not
@@ -293,7 +295,12 @@ does not store them.
 
 A browser signs in with Bluesky, and only the account of the ledger may come in. Bluesky tells the
 website who the user is, and nothing else. The website cannot read or change the account with that
-sign-in, and never sees a password. The right to block comes from the command `sign-in`, as before.
+sign-in, and never sees a password.
+
+The right to block is separate. On the page "Account", you give it to the worker, on another page of
+Bluesky. The website only passes the answer on: the worker alone can use it, and keeps the result in
+the directory `oauth`. The command `sign-in` does the same for a computer without the website. The
+first sign-in of a ledger must be that command, because it decides which account may come in.
 
 To try it on one computer, without HTTPS, open `http://127.0.0.1:8080` after this:
 
@@ -308,12 +315,21 @@ For other devices, the website needs a name with HTTPS and a public file:
    | Variable | Meaning |
    | --- | --- |
    | `BLUESKY_BLOCKER_WEB_ORIGIN` | The address of the website, such as `https://blocker.example.com`. Bluesky does not have to reach it, but it refuses names that end in `.local` or `.test` |
-   | `BLUESKY_BLOCKER_WEB_CLIENT_ID` | The address of the public file, which can be on any other server |
+   | `BLUESKY_BLOCKER_WEB_CLIENT_ID` | The address of the first public file, which can be on any other server |
+   | `BLUESKY_BLOCKER_CONNECT_CLIENT_ID` | The address of the second public file. Without it, only the command `sign-in` connects the account |
 
+   Set them for `worker` too, because it does its part of the second sign-in.
 2. Run `bluesky-blocker client-metadata` with the same variables, and publish its output at the
-   second address. Bluesky must get it with the status 200, the type `application/json`, and no
-   redirect. The file has no secret, but it shows the name of the website to everybody.
+   first file's address. Bluesky must get it with the status 200, the type `application/json`, and no
+   redirect. The files have no secret, but they show the name of the website to everybody.
+   Do the same with `client-metadata --connect` for the second file. Run that where the worker runs,
+   because it makes the key `oauth/client-key.pem`. The file has only the public part. If the key is
+   lost, print and publish the file again, and connect the account again.
 3. Let the proxy pass the `Host` header on unchanged.
+
+A connection from the website lasts two years, and the worker renews it every week, also without a
+job. If the worker is off for three months, Bluesky ends it. A connection from the command, or from a
+website on `127.0.0.1`, has no key and lasts two weeks.
 
 A browser stays signed in for 30 days. `sign-out-browsers` ends that for every browser, such as after
 the loss of a phone. A request with a cookie is refused if it has another host than the website

@@ -39,6 +39,7 @@ _HEADER = """<header>
 <nav>
 <a href="/"{block_mark}>Block</a>
 <a href="/jobs"{jobs_mark}>Jobs</a>
+<a href="/account"{account_mark}>Account</a>
 </nav>
 <form method="post" action="/sign-out"><button class="plain">Sign out</button></form>
 </header>
@@ -70,6 +71,7 @@ def _make_app_page(name: str) -> str:
         header=_HEADER.format(
             block_mark=_CURRENT if name == "block" else "",
             jobs_mark=_CURRENT if name == "jobs" else "",
+            account_mark=_CURRENT if name == "account" else "",
         ),
         content=(_STATIC_FILES / f"{name}.html").read_text(encoding="utf-8").strip(),
     )
@@ -78,3 +80,4 @@ def _make_app_page(name: str) -> str:
 BLOCK_PAGE = _make_app_page("block")
 JOBS_PAGE = _make_app_page("jobs")
 JOB_PAGE = _make_app_page("job")
+ACCOUNT_PAGE = _make_app_page("account")

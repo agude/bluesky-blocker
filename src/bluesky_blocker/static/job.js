@@ -9,6 +9,7 @@ import {
   replaceContent,
   runAction,
   show,
+  showObstacle,
 } from "./common.js";
 import {
   askToStart,
@@ -128,7 +129,7 @@ const refresh = keepFresh(async () => {
   const task = findJobTask(tasks, job);
   const isOpen = job.status === "preview" || isActive(job);
   showJob(report.jobs);
-  show(find("obstacle"), isOpen ? describeObstacle(report) : null);
+  showObstacle(find("obstacle"), isOpen ? describeObstacle(report) : null);
   show(find("task"), task === null ? null : describeJobTask(task));
   showActions(listActions(job, report.jobs, task));
   const canChange = job.status === "preview" && task?.status !== "pending";

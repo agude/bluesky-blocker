@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from datetime import datetime
 
 from bluesky_blocker.api_tokens import ApiToken
+from bluesky_blocker.connections import Connection
 from bluesky_blocker.jobs import ItemPage, JobItem, JobSummary
 from bluesky_blocker.ledger import JobAction, JobStatus
 from bluesky_blocker.oauth import Account, SignIn
@@ -101,6 +102,16 @@ def make_tokens_document(tokens: Iterable[ApiToken]) -> Document:
         "tokens": [
             {"name": token.name, "created_at": _format_time(token.created_at)} for token in tokens
         ]
+    }
+
+
+def make_connection_document(connection: Connection) -> Document:
+    """Describe a connection. Its link, which only a ready one has, leads to Bluesky's page."""
+    return {
+        "connection_id": connection.connection_id,
+        "status": connection.status,
+        "link": connection.link,
+        "error": connection.error,
     }
 
 

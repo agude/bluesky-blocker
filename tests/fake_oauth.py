@@ -201,12 +201,15 @@ class FakeOAuthServer:
         if name in self.answers:
             return self.answers.pop(name)
         claims, key = _read_proof(request.headers["DPoP"])
+        form = dict(parse_qsl(request.content.decode(), strict_parsing=True))
+        # Before the nonce, so that a proof of the client that is sent twice is noticed.
+        if not self._is_client(form, session_key=key):
+            return _refuse("invalid_client")
         if claims.get("nonce") != self._nonce:
             return _refuse("use_dpop_nonce")
         self._check_proof(claims, request)
 
         self.before_form(name)
-        form = dict(parse_qsl(request.content.decode(), strict_parsing=True))
         self.forms.append((name, form))
         match name:
             case "par":
@@ -242,13 +245,39 @@ class FakeOAuthServer:
         uri = f"urn:request:{len(self._sign_ins) - 1}"
         return httpx.Response(201, json={"request_uri": uri, "expires_in": 299})
 
+    def _is_client(self, form: dict[str, str], *, session_key: str) -> bool:
+        """Check the proof of a client with a key, as the real server does."""
+        client = self._describe_client(form["client_id"])
+        if client["token_endpoint_auth_method"] == "none":
+            assert "client_assertion" not in form
+            return True
+        assert client["token_endpoint_auth_signing_alg"] == "ES256"
+        assert form["client_assertion_type"] == (
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        )
+        header = json.loads(_decode(form["client_assertion"].split(".")[0]))
+        keys = {public_key["kid"]: public_key for public_key in client["jwks"]["keys"]}
+        if header["kid"] not in keys:
+            return False
+        jwk = {name: keys[header["kid"]][name] for name in ("kty", "crv", "x", "y")}
+        # One key must not serve both purposes.
+        assert json.dumps(jwk, sort_keys=True) != session_key
+        claims = _read_signed(form["client_assertion"], jwk)
+        time = int(self._clock.now().timestamp())
+        assert claims["iss"] == claims["sub"] == form["client_id"]
+        assert claims["aud"] == self.issuer
+        assert claims["iat"] == time < claims["exp"] <= time + 60
+        assert claims["jti"] not in self._used_proofs
+        self._used_proofs.add(claims["jti"])
+        return True
+
     def _describe_client(self, client_id: str) -> dict[str, Any]:
         """Return the public file of a client, or what the server assumes about a local one."""
         if client_id in self.client_files:
             client = self.client_files[client_id]
             assert client["client_id"] == client_id
             assert client["dpop_bound_access_tokens"] is True
-            assert client["token_endpoint_auth_method"] == "none"
+            assert client["token_endpoint_auth_method"] in ("none", "private_key_jwt")
             assert "code" in client["response_types"]
             assert "authorization_code" in client["grant_types"]
             assert all(uri.startswith("https://") for uri in client["redirect_uris"])
@@ -259,6 +288,7 @@ class FakeOAuthServer:
         assert all(uri.startswith("http://127.0.0.1/") for uri in declared["redirect_uri"])
         return {
             "application_type": "native",
+            "token_endpoint_auth_method": "none",
             "redirect_uris": declared["redirect_uri"],
             "scope": declared["scope"][0],
             "grant_types": ["authorization_code", "refresh_token"],
@@ -329,11 +359,17 @@ def _refuse(name: str) -> httpx.Response:
 
 def _read_proof(proof: str) -> tuple[dict[str, Any], str]:
     """Check the signature of a DPoP proof with the key in it. Return its claims and the key."""
-    header_text, claims_text, signature_text = proof.split(".")
-    header = json.loads(_decode(header_text))
+    header = json.loads(_decode(proof.split(".")[0]))
     assert (header["typ"], header["alg"]) == ("dpop+jwt", "ES256")
     jwk = header["jwk"]
     assert set(jwk) == {"kty", "crv", "x", "y"}, "the proof must not hold the private key"
+    return _read_signed(proof, jwk), json.dumps(jwk, sort_keys=True)
+
+
+def _read_signed(text: str, jwk: dict[str, str]) -> dict[str, Any]:
+    """Return the claims of a signed token, whose signature must fit the key."""
+    header_text, claims_text, signature_text = text.split(".")
+    assert json.loads(_decode(header_text))["alg"] == "ES256"
     x, y = (int.from_bytes(_decode(jwk[name]), "big") for name in ("x", "y"))
     signature = _decode(signature_text)
     assert len(signature) == 64
@@ -344,7 +380,9 @@ def _read_proof(proof: str) -> tuple[dict[str, Any], str]:
         )
     except InvalidSignature:
         raise AssertionError("the proof has a wrong signature") from None
-    return json.loads(_decode(claims_text)), json.dumps(jwk, sort_keys=True)
+    claims = json.loads(_decode(claims_text))
+    assert isinstance(claims, dict)
+    return claims
 
 
 def _decode(text: str) -> bytes:
