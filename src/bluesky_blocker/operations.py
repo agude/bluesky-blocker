@@ -103,6 +103,7 @@ class CollectRequest:
     """Save the accounts that a page of bsky.app leads to as a preview."""
 
     url: str
+    author: bool = False
     likers: bool = False
     reposters: bool = False
     followers: bool = False
@@ -113,6 +114,7 @@ class CollectRequest:
     def kinds(self) -> frozenset[SourceKind]:
         """The kinds of account that were asked for."""
         choices = {
+            SourceKind.AUTHOR: self.author,
             SourceKind.LIKE: self.likers,
             SourceKind.REPOST: self.reposters,
             SourceKind.FOLLOWER: self.followers,
@@ -243,7 +245,7 @@ def _make_candidates(collected: CollectedPage, kinds: AbstractSet[SourceKind]) -
     return Candidates(
         rule=description,
         target_author_dids=frozenset(),
-        posts=(Post(url=url, reason=description),),
+        posts=(Post(url=url, reason=description, content=collected.post),),
         accounts=tuple(
             Account(
                 did=account.did,

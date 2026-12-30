@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from bluesky_blocker.did import DID_PATTERN, DOMAIN_NAME
+from bluesky_blocker.saved_posts import SavedPost
 
 _FORMAT = "bluesky-block-candidates"
 _VERSION = 1
@@ -33,6 +34,7 @@ class SourceKind(StrEnum):
     REPOST = "repost"
     LIKE = "like"
     # Only a page of bsky.app leads to these, and not a candidates file.
+    AUTHOR = "author"
     FOLLOWER = "follower"
     MEMBER = "member"
 
@@ -42,10 +44,14 @@ _FILE_KINDS = (SourceKind.REPLY, SourceKind.QUOTE, SourceKind.REPOST, SourceKind
 
 @dataclass(frozen=True, kw_only=True)
 class Post:
-    """A post that matches the rule, or a profile or a list whose accounts were collected."""
+    """A post that matches the rule, or a profile or a list whose accounts were collected.
+
+    `content` is None if nobody has read the post.
+    """
 
     url: str
     reason: str
+    content: SavedPost | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -53,8 +59,8 @@ class Source:
     """One reason to block an account.
 
     For a reply or quote, the post is the account's own. For a like or repost, it is the
-    post that the account liked or reposted. For a follower or member, it is the profile or
-    the list.
+    post that the account liked or reposted. For an author, it is the account's own post, whose
+    likers or reposters the job can have. For a follower or member, it is the profile or the list.
     """
 
     kind: SourceKind

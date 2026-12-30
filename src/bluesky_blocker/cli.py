@@ -36,6 +36,7 @@ from bluesky_blocker.documents import (
     make_job_status_document,
     make_new_token_document,
     make_outcome_document,
+    make_posts_document,
     make_rebuilt_job_document,
     make_shared_times_document,
     make_sign_in_document,
@@ -50,6 +51,7 @@ from bluesky_blocker.errors import (
 )
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.health import describe_silence
+from bluesky_blocker.job_posts import JobPost, list_job_posts
 from bluesky_blocker.jobs import (
     ItemFilter,
     JobItem,
@@ -114,6 +116,7 @@ _BACKGROUND_COMMANDS = ("preview", "collect", "start", "resume", "revert")
 _TASK_COUNT = 20
 
 _COLLECTED_ACCOUNTS = {
+    "author": "a post",
     "likers": "a post",
     "reposters": "a post",
     "followers": "a profile",
@@ -145,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_preview_command(commands)
     _add_collect_command(commands)
     _add_items_command(commands)
+    _add_posts_command(commands)
     _add_status_command(commands)
     _add_choice_command(commands, "select", Choice.SELECTED, "block accounts of a preview")
     _add_choice_command(commands, "deselect", Choice.DESELECTED, "leave accounts out of a preview")
@@ -397,6 +401,7 @@ def _add_collect_command(commands: "argparse._SubParsersAction[argparse.Argument
 def _run_collect(arguments: argparse.Namespace, session: _Session) -> int:
     request = CollectRequest(
         url=arguments.url,
+        author=arguments.author,
         likers=arguments.likers,
         reposters=arguments.reposters,
         followers=arguments.followers,
@@ -561,6 +566,27 @@ def describe_rebuilt_job(rebuilt: RebuiltJob, created_at: str) -> str:
         )
     sections.append(f"To undo this job, save a preview: bluesky-blocker revert {rebuilt.job_id}")
     return "\n\n".join(sections)
+
+
+def _add_posts_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    posts = commands.add_parser("posts", help="show the posts whose likers or reposters a job has")
+    posts.add_argument("job", metavar="JOB", type=int)
+    posts.set_defaults(handle_command=_run_posts)
+
+
+def _run_posts(arguments: argparse.Namespace, session: _Session) -> int:
+    posts = list_job_posts(session.connection, arguments.job)
+    text = "\n\n".join(_describe_post(post) for post in posts) or "No post is saved for this job."
+    _print_result(arguments, text, make_posts_document(arguments.job, posts))
+    return 0
+
+
+def _describe_post(post: JobPost) -> str:
+    content = post.content
+    # A stranger wrote it, and a terminal obeys some characters that are not printable.
+    words = "".join(char if char.isprintable() else " " for char in content.text)
+    author = content.author_handle if content.author_handle.isprintable() else content.author_did
+    return f"{post.url}\n{author}: {words}"
 
 
 def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:

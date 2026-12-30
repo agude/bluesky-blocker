@@ -15,6 +15,7 @@ import {
   describeTask,
   describeTaskState,
   findPageType,
+  summarizePosts,
 } from "./logic.js";
 
 const form = find("collect");
@@ -33,7 +34,11 @@ function showChoices() {
 function readKinds(pageType) {
   switch (pageType) {
     case "post":
-      return { likers: form.elements.likers.checked, reposters: form.elements.reposters.checked };
+      return {
+        author: form.elements.author.checked,
+        likers: form.elements.likers.checked,
+        reposters: form.elements.reposters.checked,
+      };
     case "profile":
       return { followers: true };
     case "list":
@@ -46,7 +51,7 @@ function readKinds(pageType) {
 async function startSearch() {
   const kinds = readKinds(findPageType(urlInput.value));
   if (!Object.values(kinds).includes(true)) {
-    throw new Error("Choose the people who liked it, the people who reposted it, or both");
+    throw new Error("Choose the author, the people who liked it, or the people who reposted it");
   }
   const task = await callApi("collections", {
     url: urlInput.value.trim(),
@@ -60,9 +65,11 @@ async function startSearch() {
   await refresh();
 }
 
-function makeSearch(task) {
+function makeSearch(task, jobs) {
   // The same words as for the job that the search becomes.
   const { title, url } = describeJob({ action: "block", description: describeTask(task) }, []);
+  const job = jobs.find((candidate) => candidate.job_id === task.result?.job_id);
+  const summary = (job === undefined ? null : summarizePosts(job, jobs)) ?? url;
   const state = [describeTaskState(task)];
   if (task.status === "pending") {
     state.push("You can close this page");
@@ -79,7 +86,7 @@ function makeSearch(task) {
     "li",
     {},
     make("div", {}, title),
-    url === null ? null : make("div", { className: "quiet small clip" }, url),
+    summary === null ? null : make("bdi", { className: "quiet small lines" }, summary),
     make("div", { className: "quiet small" }, `${formatTime(task.created_at)}. ${state.join(". ")}.`),
     link === null ? null : make("div", { className: "actions" }, link),
   );
@@ -96,7 +103,10 @@ const refresh = keepFresh(async () => {
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
   }
-  replaceContent(find("searches"), ...searches.slice(0, 10).map(makeSearch));
+  replaceContent(
+    find("searches"),
+    ...searches.slice(0, 10).map((task) => makeSearch(task, report.jobs)),
+  );
   find("recent").hidden = searches.length === 0;
   return searches.some((task) => task.status === "pending") ? 1 : 30;
 }, find("refresh-problem"));

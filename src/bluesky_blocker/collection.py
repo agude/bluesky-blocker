@@ -1,13 +1,13 @@
 """Collect the accounts that the URL of a bsky.app page leads to.
 
-These are the likers and reposters of a post, the followers of a profile, or the members of a
-list. Bluesky's public API gives all of them without a sign-in.
+These are the likers and reposters of a post and its author, the followers of a profile, or the
+members of a list. Bluesky's public API gives all of them without a sign-in.
 
 Nothing here reads or changes the ledger.
 """
 
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -16,11 +16,13 @@ from bluesky_blocker.candidates import CandidatesError, SourceKind, normalize_ac
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import resolve_handle
 from bluesky_blocker.repository import retry_read
+from bluesky_blocker.saved_posts import SavedPost, parse_post
 from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient, XrpcError
 
 _APP_VIEW = "https://public.api.bsky.app"
 # The most that the API allows.
 _PAGE_SIZE = 100
+MAXIMUM_POSTS = 25
 
 _URL_PATTERN = re.compile(
     r"https://bsky\.app/profile/(?P<account>[^/?#]+)"
@@ -101,11 +103,13 @@ class CollectedAccount:
 class CollectedPage:
     """The accounts that a page leads to, each once. There can be none.
 
-    The page names its account by the DID, because a handle can move to another account.
+    The page names its account by the DID, because a handle can move to another account. `post` is
+    what a post said. It is None for another page, and if the post has a form that is unknown here.
     """
 
     page: Page
     accounts: tuple[CollectedAccount, ...]
+    post: SavedPost | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -159,6 +163,16 @@ _READERS: Mapping[SourceKind, _Reader] = {
 }
 
 
+# What people call each kind of account, by the type of its page. No list gives the author.
+_NAMES: Mapping[PageType, Mapping[SourceKind, str]] = {
+    page_type: {
+        **({SourceKind.AUTHOR: "author"} if page_type == PageType.POST else {}),
+        **{kind: reader.name for kind, reader in _READERS.items() if reader.page_type == page_type},
+    }
+    for page_type in PageType
+}
+
+
 def parse_page_url(text: str) -> Page:
     """Return the page that a URL leads to, and ignore a query or a fragment.
 
@@ -176,16 +190,25 @@ def parse_page_url(text: str) -> Page:
 
 def check_kinds(page: Page, kinds: Collection[SourceKind]) -> None:
     """Raise CandidatesError if there is no kind, or one that this type of page does not have."""
-    readers = {kind: reader for kind, reader in _READERS.items() if reader.page_type == page.type}
-    if not kinds or not set(kinds) <= readers.keys():
-        names = " or ".join(reader.name for reader in readers.values())
-        raise CandidatesError(f"a {page.type} needs a choice of its {names}, and of nothing else")
+    names = _NAMES[page.type]
+    if not kinds or not set(kinds) <= names.keys():
+        raise CandidatesError(
+            f"a {page.type} needs a choice of its {_join(names.values(), 'or')}, and of nothing else"
+        )
 
 
 def describe_accounts(page: Page, kinds: Collection[SourceKind]) -> str:
     """Say which accounts a collection has, such as `likers and reposters of` a URL."""
-    names = " and ".join(reader.name for kind, reader in _READERS.items() if kind in kinds)
-    return f"{names} of {page.url}"
+    names = [name for kind, name in _NAMES[page.type].items() if kind in kinds]
+    return f"{_join(names, 'and')} of {page.url}"
+
+
+def _join(names: Iterable[str], word: str) -> str:
+    """Write a list, such as `author, likers, and reposters`."""
+    *first_names, last_name = names
+    if len(first_names) < 2:
+        return f" {word} ".join([*first_names, last_name])
+    return f"{', '.join(first_names)}, {word} {last_name}"
 
 
 def collect_accounts(
@@ -208,9 +231,12 @@ def collect_accounts(
     accounts. Raises XrpcError or IdentityError if Bluesky keeps failing.
     """
     check_kinds(page, kinds)
-    page = _find_page(client, page, wait_to_retry)
+    page, post = _find_page(client, page, wait_to_retry)
     handles: dict[str, str | None] = {}
     found_kinds: dict[str, set[SourceKind]] = {}
+    if SourceKind.AUTHOR in kinds:
+        handles[page.account] = None if post is None else _check_handle(post.author_handle)
+        found_kinds[page.account] = {SourceKind.AUTHOR}
     # In a fixed order, so that the order of the result does not depend on the caller.
     for kind in (kind for kind in _READERS if kind in kinds):
         for part in _read_parts(client, page, _READERS[kind], wait_to_retry):
@@ -227,34 +253,56 @@ def collect_accounts(
             CollectedAccount(did=did, handle=handle, kinds=frozenset(found_kinds[did]))
             for did, handle in handles.items()
         ),
+        post=post,
     )
 
 
 def _find_page(
     client: XrpcClient, page: Page, wait_to_retry: Callable[[XrpcError, int], None]
-) -> Page:
-    """Return the page with the DID of its account. Raises PageNotFoundError if it is gone."""
+) -> tuple[Page, SavedPost | None]:
+    """Return the page with the DID of its account, and what it says if it is a post.
+
+    Raises PageNotFoundError if it is gone.
+    """
     did: str | None = page.account
     if not DID_PATTERN.fullmatch(page.account):
         did = retry_read(lambda: resolve_handle(client, page.account), wait_to_retry)
     if did is None:
         raise PageNotFoundError(f"nobody has the handle {page.account}")
     page = replace(page, account=did)
+    if page.type != PageType.POST:
+        return page, None
+    posts = retry_read(lambda: read_posts(client, [page]), wait_to_retry)
     # For a post that is gone, the API returns no likers instead of an error.
-    if page.type == PageType.POST and not retry_read(
-        lambda: _is_post_shown(client, page), wait_to_retry
-    ):
+    if page not in posts:
         raise _make_not_found_error(page)
-    return page
+    return page, posts[page]
 
 
-def _is_post_shown(client: XrpcClient, page: Page) -> bool:
+def read_posts(client: XrpcClient, pages: Sequence[Page]) -> dict[Page, SavedPost | None]:
+    """Return what these posts say, without those that Bluesky does not show.
+
+    The pages must name their accounts by the DID, and there can be at most `MAXIMUM_POSTS`. A post
+    has None if its form is unknown here.
+
+    Raises XrpcError. A RejectedError can come from only one of several addresses.
+    """
     method = "app.bsky.feed.getPosts"
-    result = client.query(_APP_VIEW, method, {"uris": _name_page(page)})
-    posts = result.body.get("posts")
-    if not isinstance(posts, list):
+    result = client.query(_APP_VIEW, method, {"uris": [_name_page(page) for page in pages]})
+    views = result.body.get("posts")
+    if not isinstance(views, list) or not all(isinstance(view, dict) for view in views):
         raise UncertainError(f"{method}: the response has no list of posts", result.limit)
-    return bool(posts)
+    view_by_uri = {view.get("uri"): view for view in views}
+    found = {page: view_by_uri.get(_name_page(page)) for page in pages}
+    return {page: _parse_post(view) for page, view in found.items() if view is not None}
+
+
+def _parse_post(view: object) -> SavedPost | None:
+    # Nobody may miss the likers of a post because of its words.
+    try:
+        return parse_post(view)
+    except ValueError:
+        return None
 
 
 def _read_parts(
@@ -317,10 +365,13 @@ def _parse_profile(entry: object, member: str | None) -> _Profile:
     did = entry.get("did") if isinstance(entry, dict) else None
     if not isinstance(entry, dict) or not isinstance(did, str) or not DID_PATTERN.fullmatch(did):
         raise ValueError("an entry has no valid DID")
-    handle = entry.get("handle")
+    return did, _check_handle(entry.get("handle"))
+
+
+def _check_handle(handle: object) -> str | None:
     if not isinstance(handle, str) or handle == _INVALID_HANDLE:
-        return did, None
-    return did, normalize_account(handle)
+        return None
+    return normalize_account(handle)
 
 
 def _name_page(page: Page) -> str:

@@ -18,6 +18,7 @@ from bluesky_blocker.jobs import UnknownJobError
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, read_snapshot
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
 from bluesky_blocker.oauth import SignIn
+from bluesky_blocker.saved_posts import SavedPost, load_post
 
 _MINUTE = timedelta(minutes=1)
 _HOUR = timedelta(hours=1)
@@ -37,6 +38,9 @@ class JobReport:
     target_job_id: int | None
     # Where the accounts of a block job came from, or the rule of a candidates file.
     description: str | None
+    # The posts whose words are known, and the first of them. An undo has none of its own.
+    post_count: int
+    first_post: SavedPost | None
     # Only for a revert, and only correct while it is a preview.
     blocks_to_delete: int | None
     counts: Mapping[ItemStatus, int]
@@ -113,6 +117,16 @@ def read_report(
         job_ids = [job_id for job_id, *_ in job_rows]
         counts, followed_counts = _read_item_counts(connection, job_ids)
         excluded = _read_exclusion_counts(connection, job_ids)
+        # With min(), SQLite takes the other columns from the row that has the minimum.
+        posts = {
+            job_id: (count, load_post(content))
+            for job_id, count, content, _ in connection.execute(
+                """
+                SELECT job_id, count(*), content, min(id) FROM posts
+                WHERE content <> 'null' GROUP BY job_id
+                """
+            )
+        }
         history = read_history(connection, now)
 
     active_jobs = [
@@ -142,6 +156,8 @@ def read_report(
             status=JobStatus(status),
             target_job_id=target_job_id,
             description=description,
+            post_count=posts.get(job_id, (0, None))[0],
+            first_post=posts.get(job_id, (0, None))[1],
             blocks_to_delete=blocks_to_delete,
             counts=counts[job_id],
             excluded=excluded[job_id],

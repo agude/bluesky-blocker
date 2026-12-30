@@ -8,17 +8,25 @@ import {
   replaceContent,
   showObstacle,
 } from "./common.js";
-import { describeJob, describeObstacle, describeState, groupJobs, isActive } from "./logic.js";
+import {
+  describeJob,
+  describeObstacle,
+  describeState,
+  groupJobs,
+  isActive,
+  summarizePosts,
+} from "./logic.js";
 
 function makeJob(job, jobs) {
   const { title, url } = describeJob(job, jobs);
+  const summary = summarizePosts(job, jobs) ?? url;
   const parts = [describeState(job)];
   if (job.finish_estimate !== null) parts.push(`Ends at about ${formatTime(job.finish_estimate)}`);
   return make(
     "li",
     {},
     make("a", { href: `/jobs/${job.job_id}`, key: job.job_id }, title),
-    url === null ? null : make("div", { className: "quiet small clip" }, url),
+    summary === null ? null : make("bdi", { className: "quiet small lines" }, summary),
     make("div", {}, `${parts.join(". ")}.`),
     isActive(job) ? makeProgress(job) : null,
     make("div", { className: "quiet small" }, `Job ${job.job_id}, ${formatTime(job.created_at)}`),

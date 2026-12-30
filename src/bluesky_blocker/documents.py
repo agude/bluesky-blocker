@@ -5,16 +5,19 @@ A program relies on these names, so add members, but do not rename or remove any
 """
 
 from collections.abc import Iterable
+from dataclasses import asdict
 from datetime import datetime
 
 from bluesky_blocker.api_tokens import ApiToken
 from bluesky_blocker.connections import Connection
+from bluesky_blocker.job_posts import JobPost
 from bluesky_blocker.jobs import ItemPage, JobItem, JobSummary
 from bluesky_blocker.ledger import JobAction, JobStatus
 from bluesky_blocker.oauth import Account, SignIn
 from bluesky_blocker.operations import Outcome, QueuedJob, Request, RevertRequest
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
+from bluesky_blocker.saved_posts import SavedPost
 from bluesky_blocker.status import JobReport, Overview, find_job
 
 Document = dict[str, object]
@@ -54,6 +57,14 @@ def make_outcome_document(request: Request, outcome: Outcome) -> Document:
 def make_items_document(job_id: int, page: ItemPage) -> Document:
     """Describe some or all accounts of a job. `next_cursor` is null at the end."""
     return {"job_id": job_id, "items": _make_items(page.items), "next_cursor": page.next_cursor}
+
+
+def make_posts_document(job_id: int, posts: Iterable[JobPost]) -> Document:
+    """Describe the posts that led to a job. Every text and every address comes from a stranger."""
+    return {
+        "job_id": job_id,
+        "posts": [{"url": post.url, **asdict(post.content)} for post in posts],
+    }
 
 
 def make_choice_document(summary: JobSummary, items: Iterable[JobItem]) -> Document:
@@ -170,6 +181,8 @@ def _make_job(job: JobReport) -> Document:
         "status": job.status,
         "target_job_id": job.target_job_id,
         "description": job.description,
+        "post_count": job.post_count,
+        "first_post": None if job.first_post is None else _make_short_post(job.first_post),
         "blocks_to_delete": job.blocks_to_delete,
         "counts": dict(job.counts),
         "excluded": dict(job.excluded),
@@ -181,6 +194,15 @@ def _make_job(job: JobReport) -> Document:
         "finished_at": _format_time(job.finished_at),
         "finish_estimate": _format_time(job.finish_estimate),
         "preview_estimate": _format_time(job.preview_estimate),
+    }
+
+
+def _make_short_post(post: SavedPost) -> Document:
+    return {
+        "author_did": post.author_did,
+        "author_handle": post.author_handle,
+        "author_name": post.author_name,
+        "text": post.text,
     }
 
 

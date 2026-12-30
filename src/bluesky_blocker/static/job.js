@@ -1,4 +1,5 @@
 import { showAccounts } from "./accounts.js";
+import { showPosts } from "./posts.js";
 import {
   callApi,
   find,
@@ -23,6 +24,7 @@ import {
   findUndo,
   isActive,
   listActions,
+  summarizePosts,
 } from "./logic.js";
 
 const jobId = Number(location.pathname.split("/").at(-1));
@@ -60,7 +62,9 @@ function showJob(jobs) {
   show(find("title"), title);
   document.title = `${title} - bluesky-blocker`;
   const source = [`Job ${jobId}, made ${formatTime(job.created_at)}`];
-  if (url !== null) source.push(" for ", makeLink(url, url, "source"));
+  // The card of a post has its own link.
+  const isPostShown = summarizePosts(job, jobs) !== null;
+  if (url !== null && !isPostShown) source.push(" for ", makeLink(url, url, "source"));
   replaceContent(find("source"), ...source);
 
   const state = [describeState(job)];
@@ -109,6 +113,7 @@ function confirm(question, answer, extra = null) {
 }
 
 const accounts = showAccounts(jobId, () => refresh());
+const posts = showPosts(jobId, find("posts"));
 
 const refresh = keepFresh(async () => {
   const { choiceNumber } = accounts;
@@ -134,6 +139,7 @@ const refresh = keepFresh(async () => {
   showActions(listActions(job, report.jobs, task));
   const canChange = job.status === "preview" && task?.status !== "pending";
   accounts.update(job, { canChange, choiceNumber });
+  await posts.update(job, report.jobs);
   if (task?.status === "pending") return 1;
   // A small job takes only a few seconds.
   return isActive(job) ? 3 : 60;

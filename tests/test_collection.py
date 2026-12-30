@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from fake_app_view import FOLLOWERS, LIKES, LIST, POSTS, REPOSTS, RESOLVE, FakeAppView
+from fake_app_view import FOLLOWERS, LIKES, LIST, POSTS, REPOSTS, RESOLVE, FakeAppView, make_post
 from fake_clock import FakeClock
 
 from bluesky_blocker.candidates import CandidatesError, SourceKind
@@ -16,6 +16,7 @@ from bluesky_blocker.collection import (
     PageType,
     TooManyAccountsError,
     collect_accounts,
+    describe_accounts,
     parse_page_url,
 )
 from bluesky_blocker.errors import make_error_document
@@ -144,6 +145,51 @@ def test_only_the_chosen_kind_is_read(api: FakeAppView) -> None:
 
     assert dids_of(collect(api, POST_URL, SourceKind.REPOST)) == [CAROL]
     assert [method for method, _ in api.requests] == [POSTS, REPOSTS]
+
+
+def test_author_comes_first_and_only_when_asked_for(api: FakeAppView) -> None:
+    api.likers[POST_URI] = PEOPLE | {AUTHOR: "author.example"}
+    api.posts[POST_URI] = make_post(AUTHOR, "author.example", "Hello")
+    author, like = SourceKind.AUTHOR, SourceKind.LIKE
+
+    with_author = collect(api, POST_URL, author, like)
+    only_author = collect(api, POST_URL, author)
+
+    assert dids_of(with_author) == [AUTHOR, ALICE, BOB]
+    assert with_author.accounts[0].kinds == {author, like}
+    assert only_author.accounts == (
+        CollectedAccount(did=AUTHOR, handle="author.example", kinds=frozenset({author})),
+    )
+    assert dids_of(collect(api, POST_URL, like)) == [ALICE, BOB, AUTHOR]
+
+
+def test_words_of_the_post_are_collected(api: FakeAppView) -> None:
+    api.likers[POST_URI] = PEOPLE
+    unknown_form = collect(api, POST_URL, SourceKind.LIKE, SourceKind.AUTHOR)
+    api.posts[POST_URI] = make_post(AUTHOR, "author.example", "Hello")
+
+    collected = collect(api, POST_URL, SourceKind.LIKE)
+
+    assert collected.post is not None
+    assert collected.post.text == "Hello"
+    # Its people still count, and so does its author, who is in the address.
+    assert unknown_form.post is None
+    assert dids_of(unknown_form) == [AUTHOR, ALICE, BOB]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "expected"),
+    [
+        ([SourceKind.LIKE], "likers"),
+        ([SourceKind.REPOST, SourceKind.AUTHOR], "author and reposters"),
+        (
+            [SourceKind.LIKE, SourceKind.REPOST, SourceKind.AUTHOR],
+            "author, likers, and reposters",
+        ),
+    ],
+)
+def test_description_names_the_accounts(kinds: list[SourceKind], expected: str) -> None:
+    assert describe_accounts(parse_page_url(POST_URL), kinds) == f"{expected} of {POST_URL}"
 
 
 def test_followers_of_a_profile_are_collected(api: FakeAppView) -> None:

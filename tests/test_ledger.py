@@ -53,6 +53,8 @@ POST_ROW = {
     "job_id": BLOCK_JOB,
     "url": "https://bsky.app/profile/did:plc:alice/post/3alicereply",
     "reason": "A synthetic reply.",
+    # The post is the account's own, so it is not shown.
+    "content": "null",
 }
 BATCH_ROW = {"job_id": BLOCK_JOB, "sent_at": SENT_AT, "points": 3}
 CREATE_ROW = {"job_id": BLOCK_JOB, "operation": "create", "subject_did": BOB, "status": "pending"}
@@ -127,7 +129,7 @@ def test_ledger_refuses_different_account_did(path: Path) -> None:
 @pytest.mark.parametrize(
     ("statement", "version"),
     [
-        pytest.param("PRAGMA user_version = 4", 4, id="newer-ledger"),
+        pytest.param("PRAGMA user_version = 5", 5, id="newer-ledger"),
         pytest.param("CREATE TABLE notes (text)", 0, id="another-program's-database"),
     ],
 )
@@ -150,7 +152,7 @@ def read_schema(connection: sqlite3.Connection) -> list[tuple[str, str]]:
     return [(name, re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.split()))) for name, sql in rows]
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 def test_older_ledger_is_upgraded_and_keeps_its_rows(
     path: Path, filled_ledger: sqlite3.Connection, tmp_path: Path, version: int
 ) -> None:
@@ -180,6 +182,24 @@ def test_older_ledger_is_upgraded_and_keeps_its_rows(
 
     with closing(open_ledger(old_path, NOW)) as reopened:
         assert read_schema(reopened) == read_schema(filled_ledger)
+
+
+def test_upgrade_leaves_only_the_posts_that_matter_to_the_worker(tmp_path: Path) -> None:
+    old_path = tmp_path / "old.db"
+    post_rows = {"liked": "like", "reposted": "repost", "written": "reply", "followed": "follower"}
+    with closing(sqlite3.connect(old_path)) as connection:
+        connection.executescript((FIXTURES / "ledger-v3.sql").read_text(encoding="utf-8"))
+        add_row(connection, "jobs", BLOCK_JOB_ROW)
+        add_row(connection, "items", CREATE_ROW)
+        for post_id, (url, kind) in enumerate(post_rows.items(), start=1):
+            add_row(connection, "posts", {"job_id": BLOCK_JOB, "url": url, "reason": "synthetic"})
+            add_row(connection, "item_sources", {"item_id": 1, "post_id": post_id, "kind": kind})
+        connection.commit()
+
+    with closing(open_ledger(old_path, NOW)) as upgraded:
+        contents = dict(upgraded.execute("SELECT url, content FROM posts"))
+
+    assert contents == {"liked": None, "reposted": None, "written": "null", "followed": "null"}
 
 
 def test_upgraded_preview_knows_why_it_left_accounts_out(tmp_path: Path) -> None:
@@ -449,6 +469,7 @@ def test_impossible_row_is_refused(
         pytest.param("items", DELETE_ROW | {"status": "applied"}, id="record-already-absent"),
         pytest.param("items", DELETE_ROW | {"status": "skipped"}, id="delete-no-longer-needed"),
         pytest.param("item_sources", SOURCE_ROW | {"kind": "quote"}, id="second-kind-of-source"),
+        pytest.param("item_sources", SOURCE_ROW | {"kind": "author"}, id="author"),
         pytest.param("item_sources", SOURCE_ROW | {"kind": "follower"}, id="follower"),
         pytest.param("item_sources", SOURCE_ROW | {"kind": "member"}, id="member"),
         pytest.param("batches", BATCH_ROW | {"resend_of": BATCH}, id="resend-of-an-unknown-result"),

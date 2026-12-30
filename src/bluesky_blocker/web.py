@@ -51,11 +51,13 @@ from bluesky_blocker.documents import (
     make_connection_document,
     make_items_document,
     make_job_status_document,
+    make_posts_document,
     make_status_document,
 )
 from bluesky_blocker.errors import USER_ERRORS, ConnectUnavailableError, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.identity import IdentityError
+from bluesky_blocker.job_posts import list_job_posts
 from bluesky_blocker.jobs import ItemFilter, cancel_job, find_items, read_item_page, set_choices
 from bluesky_blocker.ledger import ItemStatus, open_ledger
 from bluesky_blocker.oauth import NotSignedInError, SignInError
@@ -205,6 +207,7 @@ def make_app(
             add_route("GET", "/api/tasks/{task_id:int}", _read_task),
             add_route("GET", "/api/jobs/{job_id:int}", _read_job),
             add_route("GET", "/api/jobs/{job_id:int}/items", _read_items),
+            add_route("GET", "/api/jobs/{job_id:int}/posts", _read_posts),
             add_route("GET", "/api/connections/{connection_id:int}", _read_connection),
             add_route("POST", "/api/connections", _connect, task),
             add_route("POST", "/api/previews", _preview, task),
@@ -490,6 +493,12 @@ def _read_items(call: _Call) -> Document:
         limit=_read_number(query, "limit", _DEFAULT_PAGE_SIZE, 1, _MAXIMUM_PAGE_SIZE),
     )
     return make_items_document(job_id, page)
+
+
+def _read_posts(call: _Call) -> Document:
+    _check_names(call.query, set())
+    job_id = call.path["job_id"]
+    return make_posts_document(job_id, list_job_posts(call.connection, job_id))
 
 
 def _preview(call: _Call) -> Document:

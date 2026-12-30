@@ -11,13 +11,14 @@ from typing import Any
 
 import httpx
 import pytest
-from fake_app_view import LIKES, RELATIONSHIPS
+from fake_app_view import LIKES, POSTS, RELATIONSHIPS, make_post
 from fake_clock import FakeClock
 from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
 
 from bluesky_blocker import worker as worker_module
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, Settings
+from bluesky_blocker.job_posts import list_job_posts
 from bluesky_blocker.jobs import AccountLists, JobStateError, cancel_job, start_job
 from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger
 from bluesky_blocker.operations import (
@@ -815,3 +816,43 @@ def test_new_task_is_pending(ledger: sqlite3.Connection) -> None:
     assert read_task(ledger, task_id).status == "pending"
     with pytest.raises(UnknownTaskError):
         read_task(ledger, task_id + 1)
+
+
+def test_posts_that_cannot_be_read_hold_up_no_job(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    source = {"kind": "like", "post": POST_URL}
+    candidates = {
+        "format": "bluesky-block-candidates",
+        "version": 1,
+        "rule": "synthetic rule",
+        "targets": [],
+        "posts": [{"url": POST_URL, "reason": "synthetic"}],
+        "accounts": [{"did": ALICE, "handle": None, "sources": [source]}],
+    }
+    add_task(ledger, PreviewRequest(text=json.dumps(candidates)), NOW)
+    clock.at(
+        NOW + MINUTE,
+        lambda: add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time),
+    )
+    app_view = bluesky.app_view
+    app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "Hello")
+    read_times: list[datetime] = []
+
+    def fail_once(method: str) -> None:
+        if method == POSTS:
+            read_times.append(clock.time)
+            if len(read_times) == 1:
+                app_view.answers.append(httpx.Response(502))
+
+    app_view.before_request = fail_once
+    # Each task wakes up the worker, which then looks again at what there is to do.
+    for minutes in (40, 61):
+        clock.at(NOW + minutes * MINUTE, lambda: add_task(ledger, preview(BOB), clock.time))
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 62 * MINUTE)
+
+    assert list(bluesky.blocks.values()) == [ALICE]
+    assert len(read_times) == 2
+    assert read_times[1] - read_times[0] >= HOUR
+    assert [post.content.text for post in list_job_posts(ledger, 1)] == ["Hello"]

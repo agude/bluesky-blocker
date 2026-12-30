@@ -23,6 +23,7 @@ RESOLVE = "com.atproto.identity.resolveHandle"
 
 _MAXIMUM_PAGE_SIZE = 100
 _MAXIMUM_PROFILES = 25
+_MAXIMUM_POSTS = 25
 _MAXIMUM_RELATIONSHIPS = 30
 # A reading that never ends fails its test here.
 _MAXIMUM_REQUESTS = 500
@@ -35,6 +36,8 @@ class FakeAppView:
         self.handles: dict[str, str] = {}
         # By the URI of the post or the list, or by the DID of the profile.
         self.likers: dict[str, dict[str, str]] = {}
+        # What the API says about a post beside its URI. A post without it has an unknown form.
+        self.posts: dict[str, dict[str, Any]] = {}
         self.reposters: dict[str, dict[str, str]] = {}
         self.followers: dict[str, dict[str, str]] = {}
         self.members: dict[str, dict[str, str]] = {}
@@ -68,8 +71,12 @@ class FakeAppView:
                 did = self.handles.get(parameters["handle"])
                 return make_error("Unable to resolve handle") if did is None else _ok(did=did)
             case "app.bsky.feed.getPosts":
-                uri = parameters["uris"]
-                return _ok(posts=[{"uri": uri}] if uri in self.likers else [])
+                uris = all_values.get_list("uris")
+                assert 1 <= len(uris) <= _MAXIMUM_POSTS
+                if not all(uri.startswith("at://did:") for uri in uris):
+                    return make_error("Invalid at-uri")
+                shown_uris = [uri for uri in uris if uri in self.likers or uri in self.posts]
+                return _ok(posts=[{"uri": uri, **self.posts.get(uri, {})} for uri in shown_uris])
             case "app.bsky.feed.getLikes":
                 # A post that is gone has no likers, and is not an error.
                 likers = self.likers.get(parameters["uri"], {})
@@ -141,6 +148,15 @@ class FakeAppView:
         end = start + size
         cursor = {"cursor": str(end)} if end < len(accounts) else {}
         return _ok(**{name: entries}, **cursor)
+
+
+def make_post(did: str, handle: str, text: str, **more: object) -> dict[str, Any]:
+    """Return what the API says about a post, without its numbers."""
+    return {
+        "author": {"did": did, "handle": handle, "displayName": f"Name of {handle}"},
+        "record": {"text": text, "createdAt": "2026-01-02T03:04:05.678Z"},
+        **more,
+    }
 
 
 def make_error(message: str) -> httpx.Response:

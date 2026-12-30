@@ -11,10 +11,11 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from bluesky_blocker.candidates import Account, Candidates
+from bluesky_blocker.candidates import Account, Candidates, SourceKind
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion, KnownAccounts, find_exclusion
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, Operation, transaction
+from bluesky_blocker.saved_posts import dump_post
 
 _NOBODY: frozenset[str] = frozenset()
 _MILLISECOND = timedelta(milliseconds=1)
@@ -599,9 +600,26 @@ def _select_followed(
 
 
 def _add_sources(connection: sqlite3.Connection, job_id: int, candidates: Candidates) -> None:
+    # Only these are shown with the job, so the worker has to read those that nobody has read.
+    shown_urls = {
+        source.post_url
+        for account in candidates.accounts
+        for source in account.sources
+        if source.kind in (SourceKind.LIKE, SourceKind.REPOST)
+    }
     connection.executemany(
-        "INSERT INTO posts (job_id, url, reason) VALUES (?, ?, ?)",
-        ((job_id, post.url, post.reason) for post in candidates.posts),
+        "INSERT INTO posts (job_id, url, reason, content) VALUES (?, ?, ?, ?)",
+        (
+            (
+                job_id,
+                post.url,
+                post.reason,
+                None
+                if post.content is None and post.url in shown_urls
+                else dump_post(post.content),
+            )
+            for post in candidates.posts
+        ),
     )
     post_ids = dict(connection.execute("SELECT url, id FROM posts WHERE job_id = ?", (job_id,)))
     item_ids = dict(

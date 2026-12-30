@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fake_app_view import make_post
 from fake_clock import FakeClock
 from fake_oauth import FakeOAuthServer
 from fake_pds import FakeBluesky, FakePds
@@ -41,6 +42,7 @@ NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 ALICE = "did:plc:alice"
 BOB = "did:plc:bob"
 CAROL = "did:plc:carol"
+AUTHOR = "did:plc:author"
 POST_URL = "https://bsky.app/profile/did:plc:author/post/3aaaaaaaaaaaa"
 POST_URI = "at://did:plc:author/app.bsky.feed.post/3aaaaaaaaaaaa"
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
@@ -185,6 +187,7 @@ class Side:
         self.server = FakeOAuthServer(FakeBluesky(self.clock), self.clock)
         self.server.bluesky.follow(CAROL)
         self.server.bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", CAROL: "c.example"}
+        self.server.bluesky.app_view.posts[POST_URI] = make_post(AUTHOR, "author.example", "Hello")
         self.api = Api(directory, self.clock)
         with closing(open_ledger(directory / LEDGER_FILE, NOW)) as connection:
             connect_account(
@@ -281,14 +284,19 @@ def test_documents_are_those_of_the_command_line(
     assert work_and_compare(3)["blocks_to_delete"] == 2
     compare("cancel 2", "POST", "/api/jobs/2/cancel")
 
-    collection = {"url": POST_URL, "likers": True, "include_followed": True}
+    collection = {"url": POST_URL, "author": True, "likers": True, "include_followed": True}
     compare(
-        f"collect {POST_URL} --likers --include-followed --background",
+        f"collect {POST_URL} --author --likers --include-followed --background",
         "POST",
         "/api/collections",
         collection,
     )
-    assert work_and_compare(4)["accounts_to_block"] == 1
+    assert work_and_compare(4)["accounts_to_block"] == 2
+    (post,) = compare("posts 3", "GET", "/api/jobs/3/posts")["posts"]
+    assert (post["url"], post["text"]) == (POST_URL, "Hello")
+    assert compare("posts 1", "GET", "/api/jobs/1/posts")["posts"] == []
+    (job,) = compare("status 3", "GET", "/api/jobs/3")["jobs"]
+    assert (job["post_count"], job["first_post"]["author_did"]) == (1, AUTHOR)
     assert len(compare("task", "GET", "/api/tasks")["tasks"]) == 4
 
 

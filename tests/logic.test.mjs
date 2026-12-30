@@ -166,10 +166,25 @@ test("a job has a title, and a link only to bsky.app", () => {
   assert.equal(logic.describeJob({ ...PREVIEW, description: null }, []).title, "A list of accounts");
 });
 
+test("a job shows the words of its post, and an undo those of its job", () => {
+  const post = { author_did: "did:plc:author", author_handle: "author.example", text: " Hello\n you " };
+  const job = { ...DONE, first_post: post, post_count: 1 };
+  const summary = "@author.example: Hello you";
+  assert.equal(logic.summarizePosts(job, [job, UNDO]), summary);
+  assert.equal(logic.summarizePosts(UNDO, [job, UNDO]), summary);
+  assert.equal(logic.summarizePosts({ ...job, post_count: 3 }, []), `${summary} (and 2 more posts)`);
+  const picture = { ...post, author_handle: "handle.invalid", text: "" };
+  const silent = logic.summarizePosts({ ...job, first_post: picture }, []);
+  assert.equal(silent, "did:plc:author: a post without words");
+  assert.equal(logic.summarizePosts({ ...job, first_post: null, post_count: 0 }, []), null);
+});
+
 test("a task says what it was asked, also after an upgrade", () => {
   const request = { url: POST, likers: true, reposters: false, members: false };
   const collect = { operation: "collect", status: "done", request, result: { accounts_to_block: 1 } };
   assert.equal(logic.describeTask(collect), `likers of ${POST}`);
+  const all = { ...collect, request: { ...collect.request, author: true, reposters: true } };
+  assert.equal(logic.describeTask(all), `author, likers, and reposters of ${POST}`);
   assert.equal(logic.describeTaskState(collect), "Found 1 account to block");
   assert.equal(logic.describeTask({ operation: "start", request: null }), "start job");
   assert.equal(logic.describeTask({ operation: "collect", request: null }), "a page on bsky.app");

@@ -89,6 +89,10 @@ It stops if the page leads to more accounts than `BLUESKY_BLOCKER_MAX_SEARCH_SIZ
 nothing. Accounts that you already block count too. Bluesky leaves some accounts out, so a post can
 show a few more likes than `collect` finds.
 
+The job keeps what the post said, with the post that it quotes, so that you can still see it after
+you have blocked the author. For a candidates file, the worker reads the posts whose likers or
+reposters the file has. `posts` shows them. The ledger has only the addresses of their pictures.
+
 `--include-followed` turns off the check for accounts that you follow, for that job only.
 The preview names each of them. The authors of the target posts, and accounts that you follow
 later, are still left out.
@@ -148,8 +152,9 @@ with `items`, because another program can also give several blocks one time.
 | `sign-out` | End the sign-in, and delete it |
 | `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
 | `preview --dids FILE` | The same for a plain list of DIDs or handles |
-| `collect URL` | The same for the `--likers` and `--reposters` of a post, the `--followers` of a profile, or the `--members` of a list |
+| `collect URL` | The same for the `--likers` and `--reposters` of a post and its `--author`, the `--followers` of a profile, or the `--members` of a list |
 | `items JOB` | List the accounts of a job, or only those with an `--excluded` reason, a `--status`, or `--followed` |
+| `posts JOB` | Show what the posts say whose likers or reposters a job has |
 | `select JOB ACCOUNT...`, `deselect JOB ACCOUNT...` | Put accounts into a preview, or leave them out |
 | `clear-choice JOB ACCOUNT...` | Undo `select` or `deselect` |
 | `start JOB --expect N` | Queue a preview of a block job or of a revert |
@@ -262,9 +267,10 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | --- | --- | --- |
 | `GET /api/status`, `GET /api/jobs/JOB` | `status`, `status JOB` | |
 | `GET /api/jobs/JOB/items` | `items JOB`, at most 100 accounts at a time | In the query: `status`, `excluded`, `followed=true`, `limit` up to 1,000, `after` |
+| `GET /api/jobs/JOB/posts` | `posts JOB` | |
 | `GET /api/tasks`, `GET /api/tasks/TASK` | `task`, `task TASK` | |
 | `POST /api/previews` | `preview`, as a task | `text`, `is_plain_list`, `include_followed` |
-| `POST /api/collections` | `collect`, as a task | `url`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
+| `POST /api/collections` | `collect`, as a task | `url`, `author`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
 | `POST /api/jobs/JOB/choices` | `select`, `deselect`, `clear-choice` | `dids`, and `choice`: `selected`, `deselected`, or null |
 | `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count`, `allow_large` |
 | `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |

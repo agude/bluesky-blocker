@@ -50,7 +50,33 @@ function capitalize(text) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-const KINDS = ["likers", "reposters", "followers", "members"];
+const KINDS = ["author", "likers", "reposters", "followers", "members"];
+
+/** Write a list as `describe_accounts` in collection.py does. */
+function joinWords(words) {
+  if (words.length < 3) return words.join(" and ");
+  return `${words.slice(0, -1).join(", ")}, and ${words.at(-1)}`;
+}
+
+/**
+ * Say in one line which post a job is about, or return null if nobody knows its words.
+ *
+ * `jobs` has the job that an undo is for.
+ */
+export function summarizePosts(job, jobs) {
+  const { first_post: post, post_count: count } =
+    jobs.find((candidate) => candidate.job_id === job.target_job_id) ?? job;
+  if (!post) return null;
+  const text = post.text.trim().replace(/\s+/g, " ") || "a post without words";
+  const others = count > 1 ? ` (and ${countWords(count - 1, "more post")})` : "";
+  return `${nameAuthor(post)}: ${text}${others}`;
+}
+
+/** Return what to call the author of a post. An account without a valid handle has only a DID. */
+export function nameAuthor(post) {
+  const handle = post.author_handle;
+  return handle === "" || handle === "handle.invalid" ? post.author_did : `@${handle}`;
+}
 
 /** Say what a task was asked to do. `request` is null for a task of an older version. */
 export function describeTask(task) {
@@ -58,7 +84,7 @@ export function describeTask(task) {
   switch (task.operation) {
     case "collect":
       if (request.url === undefined) return "a page on bsky.app";
-      return `${KINDS.filter((kind) => request[kind]).join(" and ")} of ${request.url}`;
+      return `${joinWords(KINDS.filter((kind) => request[kind]))} of ${request.url}`;
     case "preview":
       return "a list of accounts";
     default:

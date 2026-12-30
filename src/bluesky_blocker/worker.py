@@ -53,6 +53,7 @@ from bluesky_blocker.connections import ConnectionService
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handles
+from bluesky_blocker.job_posts import read_missing_posts
 from bluesky_blocker.jobs import AccountLists
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
@@ -106,6 +107,8 @@ LOCK_FILE = "worker.lock"
 # Somebody waits in front of the website for the worker to notice a task.
 _LONGEST_SLEEP = timedelta(seconds=1)
 _LONGEST_LISTING_AGE = timedelta(hours=6)
+# How long a failure to read what the posts of the jobs say keeps the worker from another try.
+_POSTS_PAUSE = timedelta(hours=1)
 # How often a task shows its progress.
 _PROGRESS_INTERVAL = timedelta(seconds=2)
 # A wait until this time ends only when a command changes the ledger, or when the worker stops.
@@ -413,6 +416,8 @@ class _JobLoop:
     read_failures: int = field(default=0, init=False)
     # An unsettled batch that can be sent again without a look at its records.
     batch_to_resend: Batch | None = field(default=None, init=False)
+    # When to try again to read the posts of the jobs, after a failure.
+    next_posts_time: datetime | None = field(default=None, init=False)
     # Why the last write has to be sent again, unless it is only because of the rate limit.
     write_problem: str | None = field(default=None, init=False)
 
@@ -432,6 +437,7 @@ class _JobLoop:
         self.snapshots.save_if_due()
         if has_pending_tasks(self.connection):
             self._carry_out_tasks()
+        self._read_posts()
 
         batch = load_unsettled_batch(self.connection)
         if batch is not None:
@@ -486,6 +492,23 @@ class _JobLoop:
                 self._read_ledger_version() != ledger_version or has_pending_tasks(self.connection)
             ),
         )
+
+    def _read_posts(self) -> None:
+        """Read what the posts of a candidates file or of an older version say.
+
+        They are only shown to people, so a failure never holds up a job.
+        """
+        if self.next_posts_time is not None and self.clock.now() < self.next_posts_time:
+            return
+        self.next_posts_time = None
+        try:
+            count = read_missing_posts(self.connection, self.client, self.lifecycle.check_in)
+        except (XrpcError, IdentityError) as error:
+            self.next_posts_time = self.clock.now() + _POSTS_PAUSE
+            _LOGGER.warning("Could not read the posts of the jobs (%s)", type(error).__name__)
+            return
+        if count > 0:
+            _LOGGER.info("Read %d posts of the jobs", count)
 
     # Tasks
 

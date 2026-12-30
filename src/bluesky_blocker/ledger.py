@@ -19,7 +19,7 @@ from bluesky_blocker.candidates import SourceKind
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _BUSY_TIMEOUT_SECONDS = 30
 
 
@@ -134,6 +134,11 @@ _ITEM_SOURCES_TABLE = f"""
     ) STRICT, WITHOUT ROWID
 """
 
+# What a post said, in the form of `saved_posts.py`. NULL stands for a post that the worker has yet
+# to read. The JSON null stands for one that Bluesky does not show, and for one that does not matter:
+# only the posts whose likers or reposters a job has are shown with it.
+_CONTENT_COLUMN = "content TEXT"
+
 # What the last listing showed, also if an earlier reason hides it. Only a preview needs them, so
 # that a changed choice has its effect at once.
 _IS_FOLLOWED_COLUMN = "is_followed INTEGER NOT NULL DEFAULT 0 CHECK (is_followed IN (0, 1))"
@@ -225,12 +230,13 @@ _SCHEMA = (
     ) STRICT
     """,
     # The URL can also be that of a profile or a list, whose followers or members were collected.
-    """
+    f"""
     CREATE TABLE posts (
         id INTEGER PRIMARY KEY,
         job_id INTEGER NOT NULL REFERENCES jobs (id),
         url TEXT NOT NULL,
         reason TEXT NOT NULL,
+        {_CONTENT_COLUMN},
         UNIQUE (job_id, url)
     ) STRICT
     """,
@@ -307,15 +313,19 @@ _SCHEMA = (
     _CONNECTIONS_TABLE,
 )
 
+# SQLite cannot change the list of allowed kinds in a table.
+_REPLACE_ITEM_SOURCES = (
+    "ALTER TABLE item_sources RENAME TO old_item_sources",
+    _ITEM_SOURCES_TABLE,
+    "INSERT INTO item_sources SELECT * FROM old_item_sources",
+    "DROP TABLE old_item_sources",
+)
+
 # The statements that bring a ledger from each older version to the next one.
 _UPGRADES = {
     1: (_TASKS_TABLE.format(more_columns=""),),
-    # SQLite cannot change the list of allowed kinds in a table.
     2: (
-        "ALTER TABLE item_sources RENAME TO old_item_sources",
-        _ITEM_SOURCES_TABLE,
-        "INSERT INTO item_sources SELECT * FROM old_item_sources",
-        "DROP TABLE old_item_sources",
+        *_REPLACE_ITEM_SOURCES,
         f"ALTER TABLE items ADD COLUMN {_IS_FOLLOWED_COLUMN}",
         f"ALTER TABLE items ADD COLUMN {_IS_BLOCKED_COLUMN}",
         "UPDATE items SET is_followed = 1 WHERE exclusion = 'following'",
@@ -329,6 +339,14 @@ _UPGRADES = {
         _API_TOKENS_TABLE,
         _BROWSER_SESSIONS_TABLE,
         _CONNECTIONS_TABLE,
+    ),
+    3: (
+        *_REPLACE_ITEM_SOURCES,
+        f"ALTER TABLE posts ADD COLUMN {_CONTENT_COLUMN}",
+        """
+        UPDATE posts SET content = 'null'
+        WHERE id NOT IN (SELECT post_id FROM item_sources WHERE kind IN ('like', 'repost'))
+        """,
     ),
 }
 
