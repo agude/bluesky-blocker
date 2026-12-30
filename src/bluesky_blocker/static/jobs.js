@@ -1,4 +1,13 @@
-import { callApi, find, formatTime, keepFresh, make, makeProgress, show } from "./common.js";
+import {
+  callApi,
+  find,
+  formatTime,
+  keepFresh,
+  make,
+  makeProgress,
+  replaceContent,
+  show,
+} from "./common.js";
 import { describeJob, describeObstacle, describeState, groupJobs, isActive } from "./logic.js";
 
 function makeJob(job, jobs) {
@@ -8,7 +17,7 @@ function makeJob(job, jobs) {
   return make(
     "li",
     {},
-    make("a", { href: `/jobs/${job.job_id}` }, title),
+    make("a", { href: `/jobs/${job.job_id}`, key: job.job_id }, title),
     url === null ? null : make("div", { className: "quiet small clip" }, url),
     make("div", {}, `${parts.join(". ")}.`),
     isActive(job) ? makeProgress(job) : null,
@@ -21,7 +30,8 @@ keepFresh(async () => {
   const groups = groupJobs(report.jobs);
   const isWorkOpen = report.jobs.some(isActive);
   show(find("obstacle"), isWorkOpen ? describeObstacle(report) : null);
-  find("groups").replaceChildren(
+  replaceContent(
+    find("groups"),
     ...groups.flatMap((group) => [
       make("h2", {}, group.title),
       make("ul", { className: "list" }, ...group.jobs.map((job) => makeJob(job, report.jobs))),

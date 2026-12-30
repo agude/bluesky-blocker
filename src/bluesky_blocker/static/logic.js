@@ -56,6 +56,7 @@ export function describeTask(task) {
   const request = task.request ?? {};
   switch (task.operation) {
     case "collect":
+      if (request.url === undefined) return "a page on bsky.app";
       return `${KINDS.filter((kind) => request[kind]).join(" and ")} of ${request.url}`;
     case "preview":
       return "a list of accounts";
@@ -82,8 +83,12 @@ export const REASONS = {
   not_found: "Not found",
 };
 
-/** Return the filters for the accounts of a job, with their counts, without the empty ones. */
-export function listFilters(job) {
+/**
+ * Return the filters for the accounts of a job, with their counts, without the empty ones.
+ *
+ * The filter that is in use stays, also when a change has just made it empty.
+ */
+export function listFilters(job, currentQuery = null) {
   const { pending, in_flight: inFlight, applied, failed, reverted } = job.counts;
   // The accounts of a preview that was discarded were never going to be blocked.
   const isPreview = job.started_at === null;
@@ -92,18 +97,46 @@ export function listFilters(job) {
   const reasons = Object.entries(REASONS).filter(([reason]) => reason !== "following");
   const filters = [
     { label: isPreview ? "To block" : "Waiting", query: "status=pending", count: pending },
-    followed,
     { label: "Being blocked", query: "status=in_flight", count: inFlight },
     { label: "Blocked", query: "status=applied", count: applied },
     { label: "Failed", query: "status=failed", count: failed },
     { label: "Unblocked", query: "status=reverted", count: reverted },
+    followed,
     ...reasons.map(([reason, label]) => ({
       label,
       query: `excluded=${reason}`,
       count: job.excluded[reason] ?? 0,
     })),
   ];
-  return filters.filter((filter, index) => filter.count > 0 || (isPreview && index === 0));
+  return filters.filter(
+    (filter, index) =>
+      filter.count > 0 || filter.query === currentQuery || (isPreview && index === 0),
+  );
+}
+
+/** Return the number of accounts of a job by what happens to them. */
+export function countAccounts(job) {
+  const counts = {};
+  for (const [status, count] of Object.entries(job.counts)) {
+    if (status !== "skipped") counts[status] = count;
+  }
+  for (const [reason, count] of Object.entries(job.excluded)) counts[`out:${reason}`] = count;
+  return counts;
+}
+
+/** Return the counts after a change of one account that this page made itself. */
+export function countChange(counts, before, after) {
+  const findKey = (item) => (item.exclusion === null ? item.status : `out:${item.exclusion}`);
+  const changed = { ...counts };
+  changed[findKey(before)] = (changed[findKey(before)] ?? 0) - 1;
+  changed[findKey(after)] = (changed[findKey(after)] ?? 0) + 1;
+  return changed;
+}
+
+/** Say whether two results of `countAccounts` have the same numbers. */
+export function haveSameCounts(first, second) {
+  const keys = new Set([...Object.keys(first), ...Object.keys(second)]);
+  return [...keys].every((key) => (first[key] ?? 0) === (second[key] ?? 0));
 }
 
 /**

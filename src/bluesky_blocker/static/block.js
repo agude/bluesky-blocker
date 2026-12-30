@@ -1,4 +1,13 @@
-import { callApi, find, formatTime, keepFresh, make, runAction, show } from "./common.js";
+import {
+  callApi,
+  find,
+  formatTime,
+  keepFresh,
+  make,
+  replaceContent,
+  runAction,
+  show,
+} from "./common.js";
 import { describeObstacle, describeTask, describeTaskState, findPageType } from "./logic.js";
 
 const form = find("collect");
@@ -48,7 +57,11 @@ function makeSearch(task) {
   }
   const link =
     task.status === "done"
-      ? make("a", { href: `/jobs/${task.result.job_id}`, className: "button" }, "Look at them")
+      ? make(
+          "a",
+          { href: `/jobs/${task.result.job_id}`, className: "button", key: task.task_id },
+          "Look at them",
+        )
       : null;
   return make(
     "li",
@@ -65,10 +78,12 @@ const refresh = keepFresh(async () => {
   const searches = tasks.filter((task) => ["collect", "preview"].includes(task.operation));
   const ownTask = searches.find((task) => task.task_id === ownTaskId);
   if (ownTask?.status === "done") {
+    // Otherwise, the way back to this page would lead to the accounts again.
+    ownTaskId = null;
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
   }
-  find("searches").replaceChildren(...searches.slice(0, 10).map(makeSearch));
+  replaceContent(find("searches"), ...searches.slice(0, 10).map(makeSearch));
   find("recent").hidden = searches.length === 0;
   return searches.some((task) => task.status === "pending") ? 2 : 30;
 }, find("refresh-problem"));

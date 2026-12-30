@@ -6,6 +6,7 @@ import {
   keepFresh,
   makeLink,
   makeProgress,
+  replaceContent,
   runAction,
   show,
 } from "./common.js";
@@ -53,14 +54,14 @@ function showJob(jobs) {
   show(find("title"), title);
   document.title = `${title} - bluesky-blocker`;
   const source = [`Job ${jobId}, made ${formatTime(job.created_at)}`];
-  if (url !== null) source.push(" for ", makeLink(url, url));
-  find("source").replaceChildren(...source);
+  if (url !== null) source.push(" for ", makeLink(url, url, "source"));
+  replaceContent(find("source"), ...source);
 
   const state = [describeState(job)];
   if (job.finish_estimate !== null) state.push(`Ends at about ${formatTime(job.finish_estimate)}`);
   if (job.error !== null) state.push(job.error);
   show(find("state"), `${state.join(". ")}.`);
-  find("progress").replaceChildren(...(job.started_at === null ? [] : [makeProgress(job)]));
+  replaceContent(find("progress"), ...(job.started_at === null ? [] : [makeProgress(job)]));
 
   const undo = findUndo(job, jobs);
   find("undo-link").hidden = undo === null;
@@ -84,10 +85,15 @@ function confirm(question, answer) {
   });
 }
 
+const accounts = showAccounts(jobId, () => refresh());
+
 const refresh = keepFresh(async () => {
+  const { choiceNumber } = accounts;
   const [report, { tasks }] = await Promise.all([callApi("status"), callApi("tasks?limit=100")]);
   const ownTask = tasks.find((task) => task.task_id === ownTaskId);
   if (ownTask?.status === "done") {
+    // Otherwise, the way back to this page would lead to the undo again.
+    ownTaskId = null;
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
   }
@@ -102,12 +108,12 @@ const refresh = keepFresh(async () => {
   show(find("obstacle"), isOpen ? describeObstacle(report) : null);
   show(find("task"), task === null ? null : describeJobTask(task));
   showActions(listActions(job, report.jobs, task));
-  accounts.update(job, { canChange: job.status === "preview" && task?.status !== "pending" });
+  const canChange = job.status === "preview" && task?.status !== "pending";
+  accounts.update(job, { canChange, choiceNumber });
   if (task?.status === "pending") return 2;
   return isActive(job) ? 10 : 60;
 }, find("refresh-problem"));
 
-const accounts = showAccounts(jobId, () => refresh());
 for (const [name, act] of Object.entries(ACTIONS)) {
   const button = find(name);
   button.addEventListener("click", () => {

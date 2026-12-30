@@ -141,6 +141,7 @@ test("a task says what it was asked, also after an upgrade", () => {
   assert.equal(logic.describeTask(collect), `likers of ${POST}`);
   assert.equal(logic.describeTaskState(collect), "Found 1 account to block");
   assert.equal(logic.describeTask({ operation: "start", request: null }), "start job");
+  assert.equal(logic.describeTask({ operation: "collect", request: null }), "a page on bsky.app");
   const failed = { status: "failed", error: { message: "there are no likers" } };
   assert.equal(logic.describeTaskState(failed), "Failed: there are no likers");
 });
@@ -216,4 +217,28 @@ test("the state of a job is in words", () => {
   assert.match(logic.describeState({ ...DONE, counts: { ...COUNTS, reverted: 3 } }), /^Undone/);
   assert.equal(logic.describeState({ ...PREVIEW, status: "cancelled" }), "Discarded");
   assert.match(logic.describeState({ ...UNDO, blocks_to_delete: null }), /undo the job again/);
+});
+
+test("a change on this page is told apart from one elsewhere", () => {
+  const job = {
+    ...PREVIEW,
+    counts: { ...COUNTS, pending: 5, skipped: 2 },
+    excluded: { following: 2, deselected: 0 },
+  };
+  const leftOut = { ...ITEM, status: "skipped", exclusion: "deselected", choice: "deselected" };
+  const expected = logic.countChange(logic.countAccounts(job), ITEM, leftOut);
+  const after = (pending, excluded) =>
+    logic.countAccounts({ ...job, counts: { ...COUNTS, pending, skipped: 7 - pending }, excluded });
+  assert.ok(logic.haveSameCounts(expected, after(4, { following: 2, deselected: 1 })));
+  assert.ok(!logic.haveSameCounts(expected, after(5, { following: 2, deselected: 0 })));
+  // The same number to block, but another browser swapped the reasons.
+  assert.ok(!logic.haveSameCounts(expected, after(4, { following: 1, deselected: 2 })));
+  const back = logic.countChange(expected, leftOut, ITEM);
+  assert.ok(logic.haveSameCounts(back, logic.countAccounts(job)));
+});
+
+test("the filter in use stays when it becomes empty", () => {
+  const labels = (query) => logic.listFilters(PREVIEW, query).map(({ label }) => label);
+  assert.deepEqual(labels("excluded=deselected"), ["To block", "You left out"]);
+  assert.deepEqual(labels(null), ["To block"]);
 });

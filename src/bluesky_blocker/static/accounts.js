@@ -1,5 +1,21 @@
-import { callApi, find, make, makeLink, runAction, show } from "./common.js";
-import { describeItem, findChange, formatCount, listFilters } from "./logic.js";
+import {
+  callApi,
+  find,
+  make,
+  makeLink,
+  replaceContent,
+  runAction,
+  show,
+} from "./common.js";
+import {
+  countAccounts,
+  countChange,
+  describeItem,
+  findChange,
+  formatCount,
+  haveSameCounts,
+  listFilters,
+} from "./logic.js";
 import { findPicture, readProfiles } from "./profiles.js";
 
 const PAGE_SIZE = 50;
@@ -15,12 +31,16 @@ export function showAccounts(jobId, onChange) {
   const moreButton = find("more");
   const problem = find("item-problem");
   const rows = new Map();
+  let job = null;
+  // The counts that belong to the rows on the page.
+  let shownCounts = {};
   let filterQuery = null;
   let nextCursor = null;
   let canChange = false;
-  let lastStatus = null;
   // Grows with each new list, so that a late answer for an earlier one is dropped.
   let listNumber = 0;
+  // Grows before and after each choice of this page.
+  let choiceNumber = 0;
 
   async function readMore() {
     const number = listNumber;
@@ -37,64 +57,96 @@ export function showAccounts(jobId, onChange) {
     });
   }
 
-  function startList(query) {
+  async function startList(query) {
     filterQuery = query;
+    shownCounts = countAccounts(job);
     nextCursor = null;
     listNumber += 1;
     rows.clear();
     list.replaceChildren();
     find("empty").hidden = true;
-    return runAction(moreButton, problem, readMore);
+    // The next part has no place before the first one is there.
+    moreButton.hidden = true;
+    showFilters();
+    const number = listNumber;
+    try {
+      show(problem, null);
+      await readMore();
+    } catch (error) {
+      if (number !== listNumber) return;
+      // Then the button reads the first part again.
+      moreButton.hidden = false;
+      show(problem, `${error.message}.`);
+    }
   }
 
-  function addRow(item) {
-    const row = makeRow(item, async (did, choice) => {
-      const { items } = await callApi(`jobs/${jobId}/choices`, { dids: [did], choice });
-      // The account stays where it is, so that a wrong tap is easy to undo.
-      row.showItem(items[0], canChange);
-      onChange();
-    }, problem);
+  function addRow(firstItem) {
+    let item = firstItem;
+    const row = makeRow(item, problem, async (did, choice) => {
+      choiceNumber += 1;
+      try {
+        const { items } = await callApi(`jobs/${jobId}/choices`, { dids: [did], choice });
+        shownCounts = countChange(shownCounts, item, items[0]);
+        [item] = items;
+        // The account stays where it is, so that a wrong tap is easy to undo.
+        row.showItem(item, canChange);
+      } finally {
+        choiceNumber += 1;
+        // After a failure too, because another browser can have started the job.
+        onChange();
+      }
+    });
     row.showItem(item, canChange);
     if (item.did !== null) rows.set(item.did, row);
     list.append(row.element);
   }
 
-  function showFilters(job) {
-    const buttons = listFilters(job).map(({ label, query, count }) => {
-      const button = make("button", { type: "button" }, `${label} (${formatCount(count)})`);
+  function showFilters() {
+    const buttons = listFilters(job, filterQuery).map(({ label, query, count }) => {
+      const text = `${label} (${formatCount(count)})`;
+      const button = make("button", { type: "button", key: query }, text);
       button.setAttribute("aria-pressed", String(query === filterQuery));
-      button.addEventListener("click", () => {
-        startList(query);
-        showFilters(job);
-      });
+      button.addEventListener("click", () => startList(query));
       return button;
     });
-    find("filters").replaceChildren(...buttons);
+    replaceContent(find("filters"), ...buttons);
+  }
+
+  /** Say whether the rows can be wrong now, because something else changed the job. */
+  function isOutdated(newJob) {
+    if (job === null || job.status !== newJob.status) return true;
+    // A job that runs changes all the time. A new list each time would move under the reader.
+    return newJob.status === "preview" && !haveSameCounts(shownCounts, countAccounts(newJob));
   }
 
   moreButton.addEventListener("click", () => runAction(moreButton, problem, readMore));
 
   return {
-    update(job, options) {
-      find("accounts").hidden = job.action !== "block";
-      if (job.action !== "block") return;
+    /** Read this before the job is read, and pass it to `update`. */
+    get choiceNumber() {
+      return choiceNumber;
+    },
+    update(newJob, options) {
+      find("accounts").hidden = newJob.action !== "block";
+      if (newJob.action !== "block") return;
+      // If a choice was made while the job was read, nobody knows whether it is in the numbers.
+      // The job is read again after the choice.
+      if (options.choiceNumber !== choiceNumber) return;
+      const mustStart = isOutdated(newJob);
+      const hasNewStatus = job?.status !== newJob.status;
+      job = newJob;
       if (canChange !== options.canChange) {
         canChange = options.canChange;
         for (const row of rows.values()) row.showItem(null, canChange);
       }
-      // Most accounts of a job change when it starts. Later, only a new list shows what is new.
-      const hasStarted = lastStatus === "preview" && job.status !== "preview";
-      lastStatus = job.status;
-      if (filterQuery === null || hasStarted) {
-        startList(listFilters(job)[0]?.query ?? "status=pending");
-      }
-      showFilters(job);
+      if (mustStart) startList(hasNewStatus ? listFilters(job)[0]?.query ?? "status=pending" : filterQuery);
+      else showFilters();
     },
   };
 }
 
 /** Make the row of one account. `change` sends a choice for it. */
-function makeRow(firstItem, change, problem) {
+function makeRow(firstItem, problem, change) {
   let item = firstItem;
   const { did, handle } = item;
   const picture = make("img", { className: "avatar", alt: "", loading: "lazy", width: 44, height: 44 });

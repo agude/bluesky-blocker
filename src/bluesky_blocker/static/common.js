@@ -34,9 +34,10 @@ export async function callApi(path, body) {
   return document;
 }
 
-/** Make an element. Children are elements or text, and text stays text. */
-export function make(name, properties = {}, ...children) {
+/** Make an element. Children are elements or text, and text stays text. `key` is its data-key. */
+export function make(name, { key, ...properties } = {}, ...children) {
   const element = Object.assign(document.createElement(name), properties);
+  if (key !== undefined) element.dataset.key = key;
   element.append(...children.filter((child) => child !== null));
   return element;
 }
@@ -51,9 +52,23 @@ export function show(element, text) {
   element.textContent = text ?? "";
 }
 
+/**
+ * Replace the content of an element, unless it would stay the same.
+ *
+ * The new element with the same `data-key` gets the focus back. Otherwise, a person who uses a
+ * keyboard or a screen reader would start again at the top each time that the page is refreshed.
+ */
+export function replaceContent(parent, ...children) {
+  if (make("div", {}, ...children).innerHTML === parent.innerHTML) return;
+  const focused = parent.contains(document.activeElement) ? document.activeElement : null;
+  const key = focused?.dataset.key;
+  parent.replaceChildren(...children);
+  if (key !== undefined) parent.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
 /** Make a link to a page of bsky.app, which opens in a new tab. */
-export function makeLink(url, text) {
-  return make("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text);
+export function makeLink(url, text, key) {
+  return make("a", { href: url, target: "_blank", rel: "noopener noreferrer", key }, text);
 }
 
 /** Make a bar that shows how much of a started job is done. */
@@ -121,6 +136,8 @@ export function keepFresh(refresh, problem) {
   }
 
   document.addEventListener("visibilitychange", () => document.hidden || run());
+  // Safari and Firefox keep a page that was left, and show it again as it was.
+  window.addEventListener("pageshow", (event) => event.persisted && run());
   run();
   return run;
 }

@@ -280,6 +280,9 @@ Paste the address of a post, a profile, or a list. The website finds the account
 its name and picture, and lets you leave some out. Nobody is blocked until you confirm the number. The
 worker does all of the work, so you can close the page at any time and go on in another browser.
 
+The page "Jobs" has every job, also those of commands and bots. From there, you can stop a job, let it
+go on, or undo it. An undo first shows how many accounts it would unblock, and waits until you confirm.
+
 Names, pictures, and descriptions come straight from Bluesky's public API to the browser. The website
 does not store them.
 
