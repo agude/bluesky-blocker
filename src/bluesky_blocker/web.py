@@ -57,7 +57,7 @@ from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import ItemFilter, cancel_job, find_items, read_item_page, set_choices
 from bluesky_blocker.ledger import ItemStatus, open_ledger
 from bluesky_blocker.oauth import NotSignedInError, SignInError
-from bluesky_blocker.pages import ASSETS, BLOCK_PAGE, JOB_PAGE, make_sign_in_page
+from bluesky_blocker.pages import ASSETS, BLOCK_PAGE, JOB_PAGE, JOBS_PAGE, make_sign_in_page
 from bluesky_blocker.shown_sign_in import read_shown_sign_in
 from bluesky_blocker.status import read_overview
 from bluesky_blocker.tasks import (
@@ -297,6 +297,9 @@ def _make_pages(
     async def show_block_page(_: Request) -> Response:
         return _make_page(BLOCK_PAGE)
 
+    async def show_jobs_page(_: Request) -> Response:
+        return _make_page(JOBS_PAGE)
+
     async def show_job_page(_: Request) -> Response:
         return _make_page(JOB_PAGE)
 
@@ -334,6 +337,7 @@ def _make_pages(
     # Starlette runs a function that is not `async` in a thread.
     return [
         Route(_HOME_PATH, show_block_page, methods=["GET"]),
+        Route("/jobs", show_jobs_page, methods=["GET"]),
         # The script of the page finds out whether the job exists.
         Route("/jobs/{job_id:int}", show_job_page, methods=["GET"]),
         Route(_ASSET_DIRECTORY + "{name}", _send_asset, methods=["GET"]),

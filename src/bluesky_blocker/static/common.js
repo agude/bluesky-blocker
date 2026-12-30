@@ -3,6 +3,8 @@
 // Names and descriptions come from strangers. They only ever become text, never HTML. The
 // Content-Security-Policy of the pages makes a browser refuse the other way too.
 
+import { countProgress } from "./logic.js";
+
 /** An error with the name that the API gives it. */
 export class ApiError extends Error {
   constructor({ name, message }) {
@@ -52,6 +54,14 @@ export function show(element, text) {
 /** Make a link to a page of bsky.app, which opens in a new tab. */
 export function makeLink(url, text) {
   return make("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text);
+}
+
+/** Make a bar that shows how much of a started job is done. */
+export function makeProgress(job) {
+  const { done, total } = countProgress(job);
+  const progress = make("progress", { max: Math.max(total, 1), value: done });
+  progress.setAttribute("aria-label", "Progress");
+  return progress;
 }
 
 export function formatTime(text) {

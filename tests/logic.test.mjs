@@ -16,6 +16,24 @@ const PREVIEW = {
   excluded: {},
   followed_count: 0,
   followed_pending_count: 0,
+  target_job_id: null,
+  blocks_to_delete: null,
+  started_at: null,
+};
+const DONE = {
+  ...PREVIEW,
+  status: "completed",
+  counts: { ...COUNTS, applied: 3 },
+  started_at: "2026-01-02T00:00:00+00:00",
+};
+const UNDO = {
+  ...PREVIEW,
+  job_id: 2,
+  action: "revert",
+  description: null,
+  counts: COUNTS,
+  target_job_id: 1,
+  blocks_to_delete: 3,
 };
 const ITEM = {
   did: "did:plc:alice",
@@ -73,8 +91,8 @@ test("a preview without accounts to block still says so", () => {
 });
 
 test("the question before a block names the number and the followed accounts", () => {
-  assert.equal(logic.askToBlock(PREVIEW).question, "Block 1,234 accounts? You can undo it later.");
-  const { question } = logic.askToBlock({ ...PREVIEW, followed_pending_count: 1 });
+  assert.equal(logic.askToStart(PREVIEW).question, "Block 1,234 accounts? You can undo it later.");
+  const { question } = logic.askToStart({ ...PREVIEW, followed_pending_count: 1 });
   assert.match(question, /You follow 1 of them/);
 });
 
@@ -108,11 +126,13 @@ test("the obstacle is the worker first, and then the sign-in", () => {
 });
 
 test("a job has a title, and a link only to bsky.app", () => {
-  assert.deepEqual(logic.describeJob(PREVIEW), { title: "Likers and reposters of a post", url: POST });
+  const title = "Likers and reposters of a post";
+  assert.deepEqual(logic.describeJob(PREVIEW, []), { title, url: POST });
+  assert.deepEqual(logic.describeJob(UNDO, [DONE, UNDO]), { title: `Undo: ${title}`, url: POST });
   for (const description of ["see https://evil.example/", "javascript:alert(1)", null]) {
-    assert.equal(logic.describeJob({ ...PREVIEW, description }).url, null);
+    assert.equal(logic.describeJob({ ...PREVIEW, description }, []).url, null);
   }
-  assert.equal(logic.describeJob({ ...PREVIEW, description: null }).title, "A list of accounts");
+  assert.equal(logic.describeJob({ ...PREVIEW, description: null }, []).title, "A list of accounts");
 });
 
 test("a task says what it was asked, also after an upgrade", () => {
@@ -128,4 +148,72 @@ test("a task says what it was asked, also after an upgrade", () => {
 test("the progress counts what is settled", () => {
   const counts = { pending: 5, in_flight: 1, applied: 2, skipped: 9, failed: 1, reverted: 1 };
   assert.deepEqual(logic.countProgress({ counts }), { done: 4, total: 10 });
+});
+
+test("a preview is started with the number that the person saw", () => {
+  assert.equal(logic.countChanges(PREVIEW), 1234);
+  assert.equal(logic.countChanges(UNDO), 3);
+  assert.equal(logic.askToStart(UNDO).answer, "Unblock 3 accounts");
+  assert.match(logic.describeState(UNDO), /would unblock 3 accounts/);
+});
+
+test("a job offers only what the server would accept", () => {
+  const actions = (job, ...others) => logic.listActions(job, [job, ...others], null);
+  const stopped = { ...DONE, status: "cancelled", counts: { ...COUNTS, applied: 1, pending: 2 } };
+  assert.deepEqual(actions(PREVIEW), ["start", "discard"]);
+  assert.deepEqual(actions({ ...PREVIEW, counts: COUNTS }), ["discard"]);
+  assert.deepEqual(actions(UNDO), ["start", "discard"]);
+  assert.deepEqual(actions({ ...UNDO, blocks_to_delete: null }), ["discard"]);
+  assert.deepEqual(actions({ ...DONE, status: "running" }), ["stop"]);
+  assert.deepEqual(actions({ ...DONE, status: "cancelling" }), []);
+  assert.deepEqual(actions(stopped), ["resume", "undo"]);
+  assert.deepEqual(actions(DONE), ["undo"]);
+  // Nothing is left to undo, and a discarded preview never did anything.
+  assert.deepEqual(actions({ ...DONE, counts: { ...COUNTS, reverted: 3 } }), []);
+  assert.deepEqual(actions({ ...PREVIEW, status: "cancelled" }), []);
+  assert.deepEqual(actions({ ...UNDO, status: "completed", started_at: "x" }), []);
+});
+
+test("a job with an open undo or a waiting task offers nothing else", () => {
+  assert.equal(logic.findUndo(DONE, [DONE, UNDO]), UNDO);
+  assert.deepEqual(logic.listActions(DONE, [DONE, UNDO], null), []);
+  const discarded = { ...UNDO, status: "cancelled" };
+  assert.equal(logic.findUndo(DONE, [DONE, discarded]), null);
+  assert.deepEqual(logic.listActions(DONE, [DONE, discarded], null), ["undo"]);
+  assert.deepEqual(logic.listActions(PREVIEW, [PREVIEW], { status: "pending" }), []);
+});
+
+test("a failed task is shown only while it can be tried again", () => {
+  const failed = (operation) => ({
+    operation,
+    status: "failed",
+    request: { job_id: 1 },
+    error: { name: "wrong_job_state", message: "m" },
+  });
+  const isShown = (operation, status) =>
+    logic.findJobTask([failed(operation)], { ...DONE, status }) !== null;
+  assert.ok(isShown("resume", "cancelled"));
+  assert.ok(!isShown("resume", "running"));
+  assert.ok(isShown("revert", "completed"));
+  assert.ok(!isShown("revert", "preview"));
+  assert.match(logic.describeJobTask(failed("resume")), /did not continue/);
+});
+
+test("the list has each job once, the newest first, without the discarded ones", () => {
+  const running = { ...DONE, job_id: 3, status: "running" };
+  const discarded = { ...PREVIEW, job_id: 4, status: "cancelled" };
+  const stopped = { ...DONE, job_id: 5, status: "cancelled" };
+  const groups = logic.groupJobs([DONE, UNDO, running, discarded, stopped]);
+  assert.deepEqual(
+    groups.map(({ title, jobs }) => [title, jobs.map((job) => job.job_id)]),
+    [["Running", [3]], ["Not started", [2]], ["Earlier", [5, 1]]],
+  );
+  assert.deepEqual(logic.groupJobs([]), []);
+});
+
+test("the state of a job is in words", () => {
+  assert.equal(logic.describeState(DONE), "Finished, 3 of 3 done");
+  assert.match(logic.describeState({ ...DONE, counts: { ...COUNTS, reverted: 3 } }), /^Undone/);
+  assert.equal(logic.describeState({ ...PREVIEW, status: "cancelled" }), "Discarded");
+  assert.match(logic.describeState({ ...UNDO, blocks_to_delete: null }), /undo the job again/);
 });

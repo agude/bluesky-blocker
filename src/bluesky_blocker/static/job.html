@@ -1,15 +1,21 @@
 <p id="refresh-problem" class="card notice" hidden></p>
+<p id="unknown" hidden>There is no such job.</p>
 <div id="job" hidden>
   <h1 id="title"></h1>
   <p id="source" class="quiet"></p>
   <p id="obstacle" class="card notice" hidden></p>
   <section class="card">
     <p id="state"></p>
-    <progress id="progress" hidden></progress>
+    <div id="progress"></div>
     <p id="task" role="status" hidden></p>
     <p id="action-problem" class="card notice" role="alert" hidden></p>
+    <p id="undo-link" hidden><a href="/jobs">Look at the undo of this job</a></p>
     <div class="actions">
       <button id="start" class="danger" hidden></button>
+      <button id="stop" hidden>Stop</button>
+      <button id="resume" class="main" hidden>Continue</button>
+      <button id="undo" hidden>Undo</button>
+      <button id="discard" class="plain" hidden>Discard</button>
     </div>
   </section>
   <section id="accounts" hidden>

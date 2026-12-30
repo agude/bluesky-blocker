@@ -448,7 +448,7 @@ def test_stranger_sees_only_the_sign_in(browser: Browser) -> None:
     stranger = Browser(browser.website)
     browser.sign_in()
 
-    for path in ("/", "/jobs/1", "/unknown"):
+    for path in ("/", "/jobs", "/jobs/1", "/unknown"):
         response = stranger.send("GET", path)
         assert response.status_code == 401
         assert 'action="/sign-in"' in response.text
@@ -456,6 +456,7 @@ def test_stranger_sees_only_the_sign_in(browser: Browser) -> None:
     for path in ("/api/status", "/api/unknown"):
         assert stranger.send("GET", path).json()["error"]["name"] == "unauthorized"
     assert 'src="/static/block.js"' in browser.send("GET", "/").text
+    assert 'src="/static/jobs.js"' in browser.send("GET", "/jobs").text
     assert 'src="/static/job.js"' in browser.send("GET", "/jobs/1").text
 
 

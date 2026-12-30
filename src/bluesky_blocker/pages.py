@@ -38,6 +38,7 @@ _PAGE = """<!doctype html>
 _HEADER = """<header>
 <nav>
 <a href="/"{block_mark}>Block</a>
+<a href="/jobs"{jobs_mark}>Jobs</a>
 </nav>
 <form method="post" action="/sign-out"><button class="plain">Sign out</button></form>
 </header>
@@ -66,10 +67,14 @@ def _make_app_page(name: str) -> str:
     """Return a page whose script has the same name as its content."""
     return _PAGE.format(
         script=f'<script type="module" src="/static/{name}.js"></script>\n',
-        header=_HEADER.format(block_mark=_CURRENT if name == "block" else ""),
+        header=_HEADER.format(
+            block_mark=_CURRENT if name == "block" else "",
+            jobs_mark=_CURRENT if name == "jobs" else "",
+        ),
         content=(_STATIC_FILES / f"{name}.html").read_text(encoding="utf-8").strip(),
     )
 
 
 BLOCK_PAGE = _make_app_page("block")
+JOBS_PAGE = _make_app_page("jobs")
 JOB_PAGE = _make_app_page("job")

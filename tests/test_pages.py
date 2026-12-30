@@ -65,7 +65,7 @@ def test_scripts_decide_as_the_documents_say(tmp_path: Path) -> None:
     assert re.search(r"pass [1-9]\d", result.stdout)
 
 
-@pytest.mark.parametrize("page", [pages.BLOCK_PAGE, pages.JOB_PAGE])
+@pytest.mark.parametrize("page", [pages.BLOCK_PAGE, pages.JOBS_PAGE, pages.JOB_PAGE])
 def test_page_has_every_file_and_element_that_it_uses(page: str) -> None:
     """A wrong name would show only in a browser, as a page that stays empty."""
     names = set(re.findall(r'"/static/([^"]+)"', page))
@@ -82,6 +82,24 @@ def test_page_has_every_file_and_element_that_it_uses(page: str) -> None:
     assert "common.js" in names
     assert used_ids
     assert used_ids <= set(re.findall(r'\bid="([^"]+)"', page))
+
+
+def test_job_page_has_a_button_for_each_action() -> None:
+    script = ASSETS["job.js"][0].decode()
+    actions = re.findall(
+        r"^  (?:async )?(\w+)(?:\(\)|:)", script.partition("const ACTIONS")[2], re.M
+    )
+
+    assert set(actions) >= {"start", "discard", "stop", "resume", "undo"}
+    assert set(re.findall(r'<button id="(\w+)"', pages.JOB_PAGE)) == {
+        "start",
+        "discard",
+        "stop",
+        "resume",
+        "undo",
+        "more",
+        "yes",
+    }
 
 
 def test_problem_cannot_change_the_page() -> None:

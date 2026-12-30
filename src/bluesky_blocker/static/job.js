@@ -1,54 +1,75 @@
 import { showAccounts } from "./accounts.js";
-import { callApi, find, formatTime, keepFresh, makeLink, runAction, show } from "./common.js";
 import {
-  STATUS_WORDS,
-  askToBlock,
-  countProgress,
-  countWords,
+  callApi,
+  find,
+  formatTime,
+  keepFresh,
+  makeLink,
+  makeProgress,
+  runAction,
+  show,
+} from "./common.js";
+import {
+  askToStart,
+  countChanges,
   describeJob,
   describeJobTask,
   describeObstacle,
+  describeState,
   findJobTask,
-  formatCount,
+  findUndo,
   isActive,
+  listActions,
 } from "./logic.js";
 
 const jobId = Number(location.pathname.split("/").at(-1));
-const startButton = find("start");
 let job = null;
+// The count for an undo that was asked for on this page. When it ends, the page goes to the undo.
+let ownTaskId = null;
 
-function showHeader() {
-  const { title, url } = describeJob(job);
+const ACTIONS = {
+  async start() {
+    // What the person sees now, even if another browser changes the job during the question.
+    const count = countChanges(job);
+    const { question, answer } = askToStart(job);
+    if (await confirm(question, answer)) {
+      await callApi(`jobs/${jobId}/start`, { expected_count: count });
+    }
+  },
+  async discard() {
+    const question = "Discard this? Nothing was changed yet, and you can make it again.";
+    if (await confirm(question, "Discard")) await callApi(`jobs/${jobId}/cancel`, {});
+  },
+  stop: () => callApi(`jobs/${jobId}/cancel`, {}),
+  resume: () => callApi(`jobs/${jobId}/resume`, {}),
+  async undo() {
+    const task = await callApi(`jobs/${jobId}/revert`, {});
+    ownTaskId = task.task_id;
+  },
+};
+
+function showJob(jobs) {
+  const { title, url } = describeJob(job, jobs);
   show(find("title"), title);
-  const parts = [`Job ${jobId}, made ${formatTime(job.created_at)}`];
-  if (url !== null) parts.push(" for ", makeLink(url, url));
-  find("source").replaceChildren(...parts);
+  document.title = `${title} - bluesky-blocker`;
+  const source = [`Job ${jobId}, made ${formatTime(job.created_at)}`];
+  if (url !== null) source.push(" for ", makeLink(url, url));
+  find("source").replaceChildren(...source);
+
+  const state = [describeState(job)];
+  if (job.finish_estimate !== null) state.push(`Ends at about ${formatTime(job.finish_estimate)}`);
+  if (job.error !== null) state.push(job.error);
+  show(find("state"), `${state.join(". ")}.`);
+  find("progress").replaceChildren(...(job.started_at === null ? [] : [makeProgress(job)]));
+
+  const undo = findUndo(job, jobs);
+  find("undo-link").hidden = undo === null;
+  if (undo !== null) find("undo-link").firstElementChild.href = `/jobs/${undo.job_id}`;
 }
 
-function describeState() {
-  if (job.status === "preview") {
-    const count = countWords(job.counts.pending, "account");
-    return `Not started. It would block ${count}.`;
-  }
-  const { done, total } = countProgress(job);
-  const parts = [`${STATUS_WORDS[job.status]}, ${formatCount(done)} of ${formatCount(total)} done`];
-  if (job.finish_estimate !== null) parts.push(`Ends at about ${formatTime(job.finish_estimate)}`);
-  if (job.error !== null) parts.push(job.error);
-  return `${parts.join(". ")}.`;
-}
-
-function showProgress() {
-  const progress = find("progress");
-  const { done, total } = countProgress(job);
-  progress.hidden = job.status === "preview" || total === 0;
-  progress.max = Math.max(total, 1);
-  progress.value = done;
-}
-
-function showActions(task) {
-  const count = job.counts.pending;
-  startButton.hidden = job.status !== "preview" || count === 0 || task?.status === "pending";
-  startButton.textContent = `Block ${countWords(count, "account")}`;
+function showActions(actions) {
+  for (const name of Object.keys(ACTIONS)) find(name).hidden = !actions.includes(name);
+  if (actions.includes("start")) find("start").textContent = askToStart(job).answer;
 }
 
 /** Ask before something that is hard to take back. Return whether the answer was yes. */
@@ -63,36 +84,39 @@ function confirm(question, answer) {
   });
 }
 
-async function start() {
-  // The number that the person sees now, even if another browser changes the job meanwhile.
-  const count = job.counts.pending;
-  const { question, answer } = askToBlock(job);
-  if (!(await confirm(question, answer))) return;
-  await callApi(`jobs/${jobId}/start`, { expected_count: count });
-  await refresh();
-}
-
 const refresh = keepFresh(async () => {
-  const [report, { tasks }] = await Promise.all([
-    callApi(`jobs/${jobId}`),
-    callApi("tasks?limit=100"),
-  ]);
-  [job] = report.jobs;
+  const [report, { tasks }] = await Promise.all([callApi("status"), callApi("tasks?limit=100")]);
+  const ownTask = tasks.find((task) => task.task_id === ownTaskId);
+  if (ownTask?.status === "done") {
+    location.assign(`/jobs/${ownTask.result.job_id}`);
+    return null;
+  }
+  job = report.jobs.find((candidate) => candidate.job_id === jobId) ?? null;
+  find("unknown").hidden = job !== null;
+  find("job").hidden = job === null;
+  if (job === null) return null;
+
   const task = findJobTask(tasks, job);
-  showHeader();
-  show(find("obstacle"), describeObstacle(report));
-  show(find("state"), describeState());
-  showProgress();
+  const isOpen = job.status === "preview" || isActive(job);
+  showJob(report.jobs);
+  show(find("obstacle"), isOpen ? describeObstacle(report) : null);
   show(find("task"), task === null ? null : describeJobTask(task));
-  showActions(task);
+  showActions(listActions(job, report.jobs, task));
   accounts.update(job, { canChange: job.status === "preview" && task?.status !== "pending" });
-  find("job").hidden = false;
-  document.title = `${find("title").textContent} - bluesky-blocker`;
   if (task?.status === "pending") return 2;
   return isActive(job) ? 10 : 60;
 }, find("refresh-problem"));
 
 const accounts = showAccounts(jobId, () => refresh());
-startButton.addEventListener("click", () => {
-  runAction(startButton, find("action-problem"), start);
-});
+for (const [name, act] of Object.entries(ACTIONS)) {
+  const button = find(name);
+  button.addEventListener("click", () => {
+    runAction(button, find("action-problem"), async () => {
+      try {
+        await act();
+      } finally {
+        await refresh();
+      }
+    });
+  });
+}

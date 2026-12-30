@@ -29,12 +29,20 @@ export function splitDescription(description) {
   return { text: match[1], url: match[2] };
 }
 
-/** Return the name of a job for people, and the page that its accounts came from, or null. */
-export function describeJob(job) {
+/**
+ * Return the name of a job for people, and the page that its accounts came from, or null.
+ *
+ * `jobs` has the job that an undo is for.
+ */
+export function describeJob(job, jobs) {
+  if (job.action === "revert") {
+    const target = jobs.find((candidate) => candidate.job_id === job.target_job_id);
+    const { title, url } = describeJob(target, jobs);
+    return { title: `Undo: ${title}`, url };
+  }
   const { text, url } = splitDescription(job.description);
   if (url !== null) return { title: capitalize(`${text} a ${findPageType(url)}`), url };
-  const fallback = job.action === "revert" ? `Undo job ${job.target_job_id}` : "A list of accounts";
-  return { title: capitalize(text) || fallback, url: null };
+  return { title: capitalize(text) || "A list of accounts", url: null };
 }
 
 function capitalize(text) {
@@ -77,7 +85,8 @@ export const REASONS = {
 /** Return the filters for the accounts of a job, with their counts, without the empty ones. */
 export function listFilters(job) {
   const { pending, in_flight: inFlight, applied, failed, reverted } = job.counts;
-  const isPreview = job.status === "preview";
+  // The accounts of a preview that was discarded were never going to be blocked.
+  const isPreview = job.started_at === null;
   // All that the user follows, with those that are blocked anyway, because nobody may miss them.
   const followed = { label: "You follow", query: "followed=true", count: job.followed_count };
   const reasons = Object.entries(REASONS).filter(([reason]) => reason !== "following");
@@ -129,9 +138,18 @@ export function describeItem(item) {
 export function findJobTask(tasks, job) {
   const task = tasks.find((candidate) => candidate.request?.job_id === job.job_id);
   if (task === undefined || task.status === "done") return null;
-  if (task.status === "failed" && task.operation === "start" && job.status !== "preview") return null;
+  if (task.status === "failed" && !STATES_BEFORE[task.operation]?.includes(job.status)) return null;
   return task;
 }
+
+// The states in which each operation can be tried again.
+const STATES_BEFORE = {
+  start: ["preview"],
+  resume: ["cancelled", "failed"],
+  revert: ["completed", "cancelled", "failed"],
+};
+
+const VERBS = { start: "start", resume: "continue", revert: "count what to undo" };
 
 /** Say what a task does to its job now, or why it failed. */
 export function describeJobTask(task) {
@@ -143,7 +161,7 @@ export function describeJobTask(task) {
     const numbers = `from ${formatCount(expected)} to ${formatCount(actual)}`;
     return `It did not start, because the number changed ${numbers}. Check it, and start again.`;
   }
-  return `It did not ${task.operation}: ${message}.`;
+  return `It did not ${VERBS[task.operation]}: ${message}.`;
 }
 
 /** Say what keeps every job from going on, or return null. */
@@ -156,9 +174,21 @@ export function describeObstacle(report) {
   return report.worker.problem;
 }
 
-/** Ask whether to block the accounts of a preview, and name the ones that are easy to miss. */
-export function askToBlock(job) {
-  const accounts = countWords(job.counts.pending, "account");
+/**
+ * Return the number that a preview must be started with. It is null for an undo of an older
+ * version, which has to be made again.
+ */
+export function countChanges(job) {
+  return job.action === "block" ? job.counts.pending : job.blocks_to_delete;
+}
+
+/** Ask whether to start a preview, and name what is easy to miss. */
+export function askToStart(job) {
+  const accounts = countWords(countChanges(job), "account");
+  if (job.action === "revert") {
+    const question = `Unblock ${accounts}? An account that another job blocks too stays blocked.`;
+    return { question, answer: `Unblock ${accounts}` };
+  }
   const followedCount = job.followed_pending_count;
   const warning =
     followedCount === 0 ? "" : ` You follow ${formatCount(followedCount)} of them.`;
@@ -172,7 +202,7 @@ export function countProgress(job) {
   return { done, total: done + pending + inFlight };
 }
 
-export const STATUS_WORDS = {
+const STATUS_WORDS = {
   preview: "Not started",
   queued: "Waiting for its turn",
   running: "Running",
@@ -182,7 +212,64 @@ export const STATUS_WORDS = {
   failed: "Failed",
 };
 
+/** Say how far a job is, without the time at which it may end. */
+export function describeState(job) {
+  const { applied, reverted } = job.counts;
+  if (job.status === "preview") {
+    const count = countChanges(job);
+    if (count === null) return "Not started. Discard it, and undo the job again";
+    const verb = job.action === "block" ? "block" : "unblock";
+    return `Not started. It would ${verb} ${countWords(count, "account")}`;
+  }
+  if (job.started_at === null) return "Discarded";
+  if (job.action === "block" && !isActive(job) && applied === 0 && reverted > 0) {
+    return "Undone. None of its blocks is left";
+  }
+  const { done, total } = countProgress(job);
+  return `${STATUS_WORDS[job.status]}, ${formatCount(done)} of ${formatCount(total)} done`;
+}
+
 /** Say whether a job can still change by itself. */
 export function isActive(job) {
   return ["queued", "running", "cancelling"].includes(job.status);
+}
+
+/** Return the undo of a job that has not ended yet, or null. */
+export function findUndo(job, jobs) {
+  const isOpen = (other) => other.status === "preview" || isActive(other);
+  return jobs.findLast((other) => other.target_job_id === job.job_id && isOpen(other)) ?? null;
+}
+
+/**
+ * Return what a person can do with a job now: start, discard, stop, resume, or undo.
+ *
+ * While a task for the job waits, nothing, because the task would then fail or surprise.
+ */
+export function listActions(job, jobs, task) {
+  if (task?.status === "pending") return [];
+  if (job.status === "preview") return countChanges(job) > 0 ? ["start", "discard"] : ["discard"];
+  if (job.status === "queued" || job.status === "running") return ["stop"];
+  if (job.started_at === null || job.status === "cancelling") return [];
+
+  const canChange = findUndo(job, jobs) === null;
+  const actions = [];
+  const hasStopped = job.status === "cancelled" || job.status === "failed";
+  const itemsLeft = job.counts.pending + job.counts.failed;
+  if (hasStopped && itemsLeft > 0 && canChange) actions.push("resume");
+  if (job.action === "block" && job.counts.applied > 0 && canChange) actions.push("undo");
+  return actions;
+}
+
+/** Sort the jobs into groups for the list, the newest first, without those that were discarded. */
+export function groupJobs(jobs) {
+  const kept = jobs.filter((job) => job.status !== "cancelled" || job.started_at !== null).reverse();
+  const groups = [
+    { title: "Running", jobs: kept.filter(isActive) },
+    { title: "Not started", jobs: kept.filter((job) => job.status === "preview") },
+    {
+      title: "Earlier",
+      jobs: kept.filter((job) => !isActive(job) && job.status !== "preview"),
+    },
+  ];
+  return groups.filter((group) => group.jobs.length > 0);
 }
