@@ -519,7 +519,7 @@ def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
     items.add_argument(
         "--followed",
         action="store_true",
-        help="list only the accounts that you followed at the last listing",
+        help="list only the accounts that you followed before the job started",
     )
     items.add_argument(
         "--limit", metavar="N", type=_positive_number, help="list at most this many accounts"

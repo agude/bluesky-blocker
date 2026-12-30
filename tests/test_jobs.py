@@ -352,10 +352,11 @@ def test_accounts_are_read_in_pages(ledger: sqlite3.Connection) -> None:
     job_id = preview_dids(ledger, *dids)
     preview_dids(ledger, *dids)
 
+    pending = ItemFilter(status=ItemStatus.PENDING)
     pages: list[list[str | None]] = []
     cursor = 0
     while True:
-        page = read_item_page(ledger, job_id, ItemFilter(), cursor=cursor, limit=2)
+        page = read_item_page(ledger, job_id, pending, cursor=cursor, limit=2)
         pages.append([item.did for item in page.items])
         # An account that leaves the list must not shift the ones after it.
         set_choices(ledger, job_id, {dids[0]}, Choice.DESELECTED)
@@ -364,9 +365,10 @@ def test_accounts_are_read_in_pages(ledger: sqlite3.Connection) -> None:
         cursor = page.next_cursor
 
     assert pages == [dids[0:2], dids[2:4], dids[4:]]
-    pending = ItemFilter(status=ItemStatus.PENDING)
     assert read_item_page(ledger, job_id, pending, limit=4).next_cursor is None
     assert read_item_page(ledger, job_id, pending, limit=3).next_cursor is not None
+    with pytest.raises(ValueError, match="at least 1"):
+        read_item_page(ledger, job_id, pending, limit=0)
 
 
 def test_accounts_are_read_by_status_reason_or_follow(ledger: sqlite3.Connection) -> None:

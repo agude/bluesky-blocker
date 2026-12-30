@@ -87,6 +87,7 @@ class JobItem:
     status: ItemStatus
     exclusion: Exclusion | None
     choice: Choice | None
+    # At the last listing before the job started.
     is_followed: bool = False
 
 
@@ -252,8 +253,10 @@ def read_item_page(
     A choice that changes between two pages can change which items the filter lets through, but no
     other item is missed or repeated.
 
-    Raises UnknownJobError if there is no such job.
+    Raises UnknownJobError if there is no such job, and ValueError if the limit is less than 1.
     """
+    if limit is not None and limit < 1:
+        raise ValueError(f"the limit is {limit}, but must be at least 1")
     _read_job_status(connection, job_id)
     rows = connection.execute(
         """
