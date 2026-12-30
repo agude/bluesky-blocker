@@ -550,6 +550,7 @@ class _JobLoop:
         last_listing = self.last_listing
         if last_listing is None or self._is_outdated(last_listing.began_at):
             return self._list_accounts()
+        began_at = self.clock.now()
         followed_dids = self._list(
             lambda wait_to_retry, on_page: list_followed_dids(
                 self.repository, wait_to_retry, on_page
@@ -558,7 +559,8 @@ class _JobLoop:
         )
         if followed_dids is None:
             return None
-        return replace(last_listing, lists=replace(last_listing.lists, followed_dids=followed_dids))
+        lists = replace(last_listing.lists, followed_dids=followed_dids)
+        return CurrentLists(lists=lists, began_at=began_at)
 
     def _list(
         self,

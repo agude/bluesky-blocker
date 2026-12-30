@@ -203,7 +203,7 @@ def test_tasks_that_wait_together_share_one_listing(
     run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
 
     assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [1, 2, 3]
-    assert count_listings(bluesky) == 1
+    assert (count_listings(bluesky), count_listings(bluesky, "follow")) == (1, 1)
 
 
 def test_preview_reads_the_follows_but_not_the_blocks_again(
@@ -242,6 +242,34 @@ def test_preview_reads_the_follows_but_not_the_blocks_again(
     after_revert = read_result(ledger, task_ids[5])
     assert (after_revert["accounts_to_block"], after_revert["excluded"]["following"]) == (1, 1)
     assert after_revert["excluded"]["already_blocked"] == 1
+
+
+def test_revert_preview_knows_a_follow_after_the_start_of_another_job(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """The other job wants the same block, until the user follows the account."""
+    task_ids: list[int] = []
+    requests: list[Request] = [
+        preview(ALICE),
+        StartRequest(job_id=1, expected_count=1),
+        preview(ALICE, BOB),
+        StartRequest(job_id=2, expected_count=1),
+        RevertRequest(job_id=1),
+    ]
+
+    def add(request: Request) -> Callable[[], None]:
+        return lambda: task_ids.append(add_task(ledger, request, clock.time))
+
+    for minute, request in enumerate(requests, start=1):
+        clock.at(NOW + minute * MINUTE, add(request))
+    clock.at(NOW + 6 * MINUTE, lambda: bluesky.follow(ALICE))
+    clock.at(NOW + 7 * MINUTE, add(RevertRequest(job_id=1)))
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 8 * MINUTE)
+
+    before, after = (read_result(ledger, task_id) for task_id in task_ids[-2:])
+    assert (before["blocks_to_delete"], before["blocks_to_hand_over"]) == (0, 1)
+    assert (after["blocks_to_delete"], after["blocks_to_hand_over"]) == (1, 0)
 
 
 @pytest.mark.parametrize(("age", "listing_count"), [(6 * HOUR, 1), (6 * HOUR + MINUTE, 2)])

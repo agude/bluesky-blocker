@@ -52,7 +52,10 @@ from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert
 
 @dataclass(frozen=True, kw_only=True)
 class CurrentLists:
-    """The follows and blocks of the account, and the time when the older listing began."""
+    """The follows and blocks of the account, and the time when the listing of the follows began.
+
+    For a request that only saves a preview, the blocks can be hours older.
+    """
 
     lists: AccountLists
     began_at: datetime
