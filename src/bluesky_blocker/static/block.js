@@ -8,7 +8,13 @@ import {
   runAction,
   show,
 } from "./common.js";
-import { describeObstacle, describeTask, describeTaskState, findPageType } from "./logic.js";
+import {
+  describeJob,
+  describeObstacle,
+  describeTask,
+  describeTaskState,
+  findPageType,
+} from "./logic.js";
 
 const form = find("collect");
 const urlInput = find("url");
@@ -51,6 +57,8 @@ async function startSearch() {
 }
 
 function makeSearch(task) {
+  // The same words as for the job that the search becomes.
+  const { title, url } = describeJob({ action: "block", description: describeTask(task) }, []);
   const state = [describeTaskState(task)];
   if (task.status === "pending") {
     state.push("The first search after a while takes a few minutes. You can close this page");
@@ -66,7 +74,8 @@ function makeSearch(task) {
   return make(
     "li",
     {},
-    make("div", {}, describeTask(task)),
+    make("div", {}, title),
+    url === null ? null : make("div", { className: "quiet small clip" }, url),
     make("div", { className: "quiet small" }, `${formatTime(task.created_at)}. ${state.join(". ")}.`),
     link === null ? null : make("div", { className: "actions" }, link),
   );
