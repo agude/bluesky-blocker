@@ -535,3 +535,15 @@ def test_connection_from_before_a_restart_ends(home: Home, monkeypatch: pytest.M
 
     with home.service.running():
         wait_for(lambda: home.read(connection_id)["status"] == "failed")
+
+
+def test_failure_to_prepare_the_thread_ends_the_worker(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(connections_module, "_fail_unfinished", fail)
+
+    with pytest.raises(sqlite3.OperationalError), home.service.running():
+        pass

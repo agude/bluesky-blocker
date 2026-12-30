@@ -67,6 +67,7 @@ OWN_BLOCK = f"at://{FakePds.did}/app.bsky.graph.block"
         pytest.param({}, id="no-list"),
         pytest.param({"relationships": [ALICE]}, id="not-an-entry"),
         pytest.param({"relationships": [{"did": BOB}]}, id="another-account"),
+        pytest.param({"actor": BOB, "relationships": [{"did": ALICE}]}, id="another-user"),
         pytest.param({"relationships": [{"did": ALICE, "blocking": f"{OWN_BLOCK}/"}]}, id="no-key"),
         pytest.param({"relationships": [{"did": ALICE, "blocking": 7}]}, id="not-an-address"),
         pytest.param(

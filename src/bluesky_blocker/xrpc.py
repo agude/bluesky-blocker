@@ -33,9 +33,10 @@ _TIMEOUT_SECONDS = 30
 
 # At most this many reads from one server in any window. A PDS allows 1,200 per minute, and this
 # is half of that, because the user's own apps share the limit. Most tasks need fewer reads than
-# this in all, so they never wait.
-MAXIMUM_READS = 100
-READ_WINDOW = timedelta(seconds=10)
+# this in all, so they never wait. The window is short, because a worker that has to stop finishes
+# its wait first.
+MAXIMUM_READS = 20
+READ_WINDOW = timedelta(seconds=2)
 
 # The parameters of a query. One with several values appears several times in the address.
 Parameters = Mapping[str, str | int | Sequence[str]]
@@ -265,9 +266,12 @@ class XrpcClient:
         times = self._read_times[origin]
         if len(times) == MAXIMUM_READS:
             wait = times[0] + READ_WINDOW - self._clock.now()
+            if wait > READ_WINDOW:
+                # The clock was set back. After one window, none of these reads counts any more.
+                times.clear()
+                wait = READ_WINDOW
             if wait > timedelta(0):
-                # If the clock was set back, the difference can be hours.
-                self._clock.sleep(min(wait, READ_WINDOW).total_seconds())
+                self._clock.sleep(wait.total_seconds())
         # This pushes out the oldest time.
         times.append(self._clock.now())
 

@@ -234,6 +234,25 @@ def test_active_jobs_are_checked_with_a_request(
     assert ledger.execute("SELECT listed_at FROM ledger_meta").fetchone() != (None,)
 
 
+def test_job_that_starts_during_a_check_keeps_the_listing_due(
+    ledger: sqlite3.Connection, bluesky: FakeBluesky
+) -> None:
+    client = bluesky.make_client()
+    repository = Repository(client, bluesky.origin, bluesky.did)
+    has_started = False
+
+    def start_another_job(count: int) -> None:
+        nonlocal has_started
+        if not has_started:
+            has_started = True
+            start(ledger, BOB)
+
+    check_started_jobs(ledger, client, repository, {ALICE}, LATER, give_up, start_another_job)
+
+    assert has_started
+    assert ledger.execute("SELECT listed_at FROM ledger_meta").fetchone() == (None,)
+
+
 def test_follow_counts_for_an_account_whose_block_was_not_checked(
     ledger: sqlite3.Connection, bluesky: FakeBluesky
 ) -> None:

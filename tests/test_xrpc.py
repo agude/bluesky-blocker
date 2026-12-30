@@ -453,20 +453,21 @@ def test_slow_reads_do_not_wait() -> None:
         return httpx.Response(200, json={})
 
     client = make_client(respond_slowly, clock)
-    read(client)
-    read(client)
+    for _ in range(2 * MAXIMUM_READS):
+        read(client)
 
-    assert clock.time - NOW == 2 * SECOND
+    assert clock.time - NOW == 2 * MAXIMUM_READS * SECOND
 
 
-def test_clock_set_back_does_not_delay_reads() -> None:
+def test_clock_set_back_delays_reads_only_once() -> None:
     clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(200, json={}), clock)
     for _ in range(MAXIMUM_READS):
         read(client)
     clock.time = NOW - HOUR
 
-    read(client)
+    for _ in range(MAXIMUM_READS):
+        read(client)
 
     assert clock.time == NOW - HOUR + READ_WINDOW
 

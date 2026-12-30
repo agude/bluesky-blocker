@@ -151,7 +151,7 @@ def check_started_jobs(
     """Do the same as `reconcile_started_jobs`, but with `check_accounts`.
 
     This checks the given accounts, and those that an active job has yet to block. So no active job
-    needs a listing soon.
+    needs a listing soon, unless a command has started one in the meantime.
 
     Raises XrpcError, and changes nothing, if a request keeps failing.
     """
@@ -172,6 +172,8 @@ def _apply_to_started_jobs(
 ) -> None:
     with transaction(connection):
         apply_new_exclusions(connection, lists, listing_began_at=now)
+        if not (lists.checked_dids is None or _read_waiting_dids(connection) <= lists.checked_dids):
+            return
         connection.execute(
             """
             UPDATE ledger_meta SET listed_at = ? WHERE NOT EXISTS (

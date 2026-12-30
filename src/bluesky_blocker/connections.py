@@ -210,6 +210,9 @@ class ConnectionService:
     @contextmanager
     def running(self) -> Iterator[None]:
         """Run the thread during the block. The caller must have the worker's lock."""
+        # Here and not in the thread, so that a failure ends the worker instead of only the thread.
+        with closing(open_ledger(self._ledger_path, self._clock.now())) as connection:
+            _fail_unfinished(connection, "the worker was started again. Start again too")
         thread = Thread(target=self._run, name="connections", daemon=True)
         thread.start()
         try:
@@ -220,7 +223,6 @@ class ConnectionService:
 
     def _run(self) -> None:
         with closing(open_ledger(self._ledger_path, self._clock.now())) as connection:
-            _fail_unfinished(connection, "the worker was started again. Start again too")
             while not self._must_stop.wait(_SECONDS_BETWEEN_LOOKS):
                 try:
                     self.act(connection)

@@ -56,6 +56,8 @@ def _read_part(client: XrpcClient, owner_did: str, dids: Sequence[str]) -> dict[
 
 def _parse_blocks(body: dict[str, Any], owner_did: str, dids: Collection[str]) -> dict[str, str]:
     """Read the answer, which must have an entry for every account."""
+    if body.get("actor", owner_did) != owner_did:
+        raise ValueError("the response is about another user")
     entries = body.get("relationships")
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
         raise ValueError("the response has no list of relationships")
