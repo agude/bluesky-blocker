@@ -118,16 +118,15 @@ class TieReader:
         return source, due_times[source]
 
     def _read(self, source: TieSource) -> _Reading:
-        began_at = self._clock.now()
         match source:
             case TieSource.FOLLOWERS:
-                yield from self._read_followers(began_at)
+                yield from self._read_followers()
             case TieSource.CIRCLE:
-                yield from self._read_circle(began_at)
+                yield from self._read_circle()
             case _:
-                yield from self._read_activity(source, began_at)
+                yield from self._read_activity(source)
 
-    def _read_activity(self, source: TieSource, began_at: datetime) -> _Reading:
+    def _read_activity(self, source: TieSource) -> _Reading:
         """Count the likes, reposts, or posts that are newer than the last reading.
 
         One that the user has taken back since still counts.
@@ -156,9 +155,9 @@ class TieReader:
         with transaction(self._connection):
             for column, count_by_did in counts.items():
                 self._add(column, count_by_did)
-            self._finish(source, began_at, newest_key)
+            self._finish(source, newest_key)
 
-    def _read_followers(self, began_at: datetime) -> _Reading:
+    def _read_followers(self) -> _Reading:
         followers: set[str] = set()
         cursor: str | None = None
         for _ in range(_MAXIMUM_FOLLOWER_PAGES):
@@ -178,9 +177,9 @@ class TieReader:
                 """,
                 ((did,) for did in sorted(followers - {self._repository.did})),
             )
-            self._finish(TieSource.FOLLOWERS, began_at)
+            self._finish(TieSource.FOLLOWERS)
 
-    def _read_circle(self, began_at: datetime) -> _Reading:
+    def _read_circle(self) -> _Reading:
         followed_dids: set[str] = set()
         follow_cursor: str | None = None
         last_records: list[Record] = []
@@ -211,7 +210,13 @@ class TieReader:
         with transaction(self._connection):
             self._connection.execute("UPDATE ties SET shared_follows = 0 WHERE shared_follows > 0")
             self._add("shared_follows", shared_follows)
-            self._finish(TieSource.CIRCLE, began_at)
+            self._connection.execute(
+                """
+                DELETE FROM ties
+                WHERE follows_user + likes + reposts + replies + quotes + shared_follows = 0
+                """
+            )
+            self._finish(TieSource.CIRCLE)
 
     def _read_people(
         self, method: str, member: str, did: str, cursor: str | None
@@ -251,14 +256,15 @@ class TieReader:
             ),
         )
 
-    def _finish(self, source: TieSource, began_at: datetime, newest_key: str | None = None) -> None:
+    def _finish(self, source: TieSource, newest_key: str | None = None) -> None:
+        """Save when a reading ended. A long one is then not due again at once."""
         self._connection.execute(
             """
             INSERT INTO tie_sources (name, newest_key, read_at) VALUES (?, ?, ?)
             ON CONFLICT (name) DO UPDATE SET
                 newest_key = excluded.newest_key, read_at = excluded.read_at
             """,
-            (source, newest_key, to_microseconds(began_at)),
+            (source, newest_key, to_microseconds(self._clock.now())),
         )
 
 

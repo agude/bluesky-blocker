@@ -141,9 +141,8 @@ const refresh = keepFresh(async () => {
   show(find("task"), task === null ? null : describeJobTask(task));
   showActions(listActions(job, report.jobs, task));
   const canChange = job.status === "preview" && task?.status !== "pending";
-  const areTiesComplete = report.are_ties_complete;
-  accounts.update(job, { canChange, choiceNumber, areTiesComplete });
-  const mustWait = job.status === "preview" && !areTiesComplete;
+  accounts.update(job, { canChange, choiceNumber });
+  const mustWait = job.status === "preview" && !report.are_ties_complete;
   show(find("ties"), mustWait ? INCOMPLETE_TIES : null);
   await posts.update(job);
   if (task?.status === "pending") return 1;

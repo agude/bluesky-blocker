@@ -107,6 +107,8 @@ test("an account that the user may know comes with the reasons", () => {
   const tie = { ...TIE, follows_user: true, likes: 1234, replies: 2, shared_follows: 5 };
   const words = "They follow you, you answered 2 of their posts, you liked 1,234 of their posts";
   assert.equal(describeTie(tie), `${words}, 5 people you follow follow them`);
+  const other = "You quoted one of their posts, you reposted 3 of their posts";
+  assert.equal(describeTie({ ...TIE, quotes: 1, reposts: 3 }), other);
 });
 
 test("the accounts that the user may know have a filter and are in the question", () => {

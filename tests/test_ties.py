@@ -15,6 +15,7 @@ from fake_pds import FakeBluesky, give_up
 from test_tasks import POST_URI, POST_URL, ActingClock, run_worker
 
 from bluesky_blocker import ledger as ledger_module
+from bluesky_blocker import worker as worker_module
 from bluesky_blocker.account_lists import check_accounts
 from bluesky_blocker.exclusions import Choice
 from bluesky_blocker.jobs import (
@@ -22,6 +23,7 @@ from bluesky_blocker.jobs import (
     ItemFilter,
     NamedAccount,
     TieKind,
+    find_items,
     preview_accounts,
     read_item_page,
     set_choices,
@@ -140,7 +142,7 @@ def test_circle_needs_several_shared_follows(
     clock.time += timedelta(days=8)
     read_all(reader, clock)
     assert read_ties(ledger)[BOB] == {"shared_follows": MINIMUM_SHARED_FOLLOWS}
-    assert read_ties(ledger)[ALICE] == {}
+    assert ALICE not in read_ties(ledger)
 
 
 def test_only_new_records_are_read_again(
@@ -297,6 +299,34 @@ def test_tie_leaves_nobody_out_but_is_counted(ledger: sqlite3.Connection, job_id
     assert (summary.accounts_to_block, summary.tie_count, count_pending()) == (2, 1, 1)
 
 
+def test_only_the_accounts_asked_for_are_found(ledger: sqlite3.Connection, job_id: int) -> None:
+    found = find_items(ledger, job_id, {ALICE, DAVE, "did:plc:unknown"})
+
+    assert [(item.did, item.tie is None) for item in found] == [(DAVE, True), (ALICE, False)]
+
+
+def test_undo_shows_no_ties(ledger: sqlite3.Connection, job_id: int) -> None:
+    ledger.execute(
+        """
+        INSERT INTO jobs (id, action, status, reverts_job_id, created_at)
+        VALUES (99, 'revert', 'preview', ?, 1)
+        """,
+        (job_id,),
+    )
+    ledger.execute(
+        """
+        INSERT INTO items (job_id, operation, source_item_id, subject_did, rkey, status)
+        SELECT 99, 'delete', id, subject_did, 'key', 'pending' FROM items WHERE subject_did = ?
+        """,
+        (ALICE,),
+    )
+
+    (item,) = read_item_page(ledger, 99, ItemFilter()).items
+
+    assert (item.did, item.tie) == (ALICE, None)
+    assert read_item_page(ledger, 99, ItemFilter(tie=TieKind.ANY)).items == ()
+
+
 # The worker
 
 
@@ -336,6 +366,28 @@ def test_waiting_worker_finds_ties_but_a_search_goes_first(
     assert read_report(ledger, Caps(hourly=4500, daily=30000), NOW).are_ties_complete
 
 
+def test_clock_set_back_while_ties_are_read_does_not_make_a_wait_longer(
+    tmp_path: Path, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    lifecycle = worker_module._Lifecycle(tmp_path / "heartbeat", clock)
+    with closing(open_ledger(tmp_path / "state.db", NOW)) as ledger:
+        waits = worker_module._Waits(ledger, clock, lifecycle)
+        steps = 0
+
+        def read_slowly() -> bool:
+            nonlocal steps
+            steps += 1
+            clock.time += timedelta(seconds=10)
+            if steps == 5:
+                clock.time -= DAY
+            return True
+
+        waits.wait(NOW + 2 * MINUTE, meanwhile=read_slowly)
+
+    # Twelve steps of ten seconds, and one more for the step in which the clock went back.
+    assert steps == 13
+
+
 def test_outage_delays_only_the_ties(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
@@ -347,9 +399,15 @@ def test_outage_delays_only_the_ties(
             bluesky.app_view.answers.append(httpx.Response(502))
 
     bluesky.app_view.before_request = fail
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    request = CollectRequest(url=POST_URL, likers=True)
+    clock.at(NOW + MINUTE, lambda: add_task(ledger, request, clock.time))
 
     run_worker(tmp_path, bluesky, clock, until=NOW + 35 * MINUTE)
 
+    finished_at = read_task(ledger, 1).finished_at
+    assert finished_at is not None
+    assert finished_at - NOW < MINUTE + timedelta(seconds=5)
     assert 3 <= len(times) <= 4
     assert all(later - earlier >= 10 * MINUTE for earlier, later in pairwise(times))
     (error,) = ledger.execute("SELECT worker_error FROM ledger_meta").fetchone()

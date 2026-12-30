@@ -131,6 +131,10 @@ class _StopRequested(Exception):
     """The worker must end. No request is under way."""
 
 
+class _TaskWaits(Exception):
+    """A task is there, so what no job needs has to wait. No request is under way."""
+
+
 def run_worker(settings: Settings, web_settings: WebSettings | None) -> None:
     """Run jobs until the process receives SIGTERM.
 
@@ -316,13 +320,15 @@ class _Waits:
         time_left = until - self._clock.now()
         while time_left > timedelta(0) and not is_over():
             self._lifecycle.check_in()
+            began_at = self._clock.now()
             sleep = timedelta(0)
             if not meanwhile():
                 sleep = min(time_left, _LONGEST_SLEEP)
                 self._clock.sleep(sleep.total_seconds())
-            # If the clock is set back during the wait, count only the sleeps. Otherwise, the
-            # wait would grow by the same amount, which can be years.
-            time_left = min(time_left - sleep, until - self._clock.now())
+            # If the clock is set back during the wait, count only the time spent here. Otherwise,
+            # the wait would grow by the same amount, which can be years.
+            time_spent = max(sleep, self._clock.now() - began_at)
+            time_left = min(time_left - time_spent, until - self._clock.now())
         self._lifecycle.check_in()
 
     def wait_to_retry(self, error: Exception, failure_count: int) -> None:
@@ -525,7 +531,9 @@ class _JobLoop:
             return False
         self.next_posts_time = None
         try:
-            count = read_missing_posts(self.connection, self.client, self.lifecycle.check_in)
+            count = read_missing_posts(self.connection, self.client, self._check_for_tasks)
+        except _TaskWaits:
+            return False
         except (XrpcError, IdentityError, sqlite3.OperationalError) as error:
             # Another program can hold the ledger for a while.
             self.next_posts_time = self.clock.now() + _POSTS_PAUSE
@@ -534,6 +542,12 @@ class _JobLoop:
         if count > 0:
             _LOGGER.info("Read %d posts of the jobs", count)
         return count > 0
+
+    def _check_for_tasks(self) -> None:
+        """Raise _TaskWaits if somebody waits for a task. Many posts can take many requests."""
+        self.lifecycle.check_in()
+        if has_pending_tasks(self.connection):
+            raise _TaskWaits
 
     def _read_ties(self) -> bool:
         """Send one request to find out whom the user may know."""

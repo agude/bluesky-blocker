@@ -37,12 +37,12 @@ export function showAccounts(jobId, onChange) {
   let job = null;
   // The counts that belong to the rows on the page.
   let shownCounts = {};
+  let shownTieCount = 0;
   let filterQuery = null;
   let nextCursor = null;
   // The kinds of tie that are still to be listed, one after the other. The first is under way.
   let tieKinds = [];
   let canChange = false;
-  let areTiesComplete = false;
   // Grows with each new list, so that a late answer for an earlier one is dropped.
   let listNumber = 0;
   // Grows before and after each choice of this page.
@@ -51,6 +51,22 @@ export function showAccounts(jobId, onChange) {
   async function readMore() {
     const number = listNumber;
     const items = [];
+    // Also after a failure, for the rows that are there already.
+    const showProfiles = () => {
+      const dids = items.map((item) => item.did).filter((did) => did !== null);
+      readProfiles(dids, (part, profiles) => {
+        for (const did of number === listNumber ? part : []) rows.get(did)?.showProfile(profiles);
+      });
+    };
+    try {
+      await readParts(number, items);
+    } finally {
+      if (number === listNumber) showProfiles();
+    }
+  }
+
+  /** Read until the page is full or the list ends, and add each account to `items`. */
+  async function readParts(number, items) {
     do {
       const query = [filterQuery, `limit=${PAGE_SIZE - items.length}`];
       if (tieKinds.length > 0) query.push(`tie=${tieKinds[0]}`);
@@ -65,15 +81,12 @@ export function showAccounts(jobId, onChange) {
     } while (items.length < PAGE_SIZE && tieKinds.length > 0);
     moreButton.hidden = nextCursor === null && tieKinds.length === 0;
     find("empty").hidden = list.children.length > 0;
-    const dids = items.map((item) => item.did).filter((did) => did !== null);
-    readProfiles(dids, (part, profiles) => {
-      for (const did of number === listNumber ? part : []) rows.get(did)?.showProfile(profiles);
-    });
   }
 
   async function startList(query) {
     filterQuery = query;
     shownCounts = countAccounts(job);
+    shownTieCount = countTies(job);
     nextCursor = null;
     tieKinds = countTies(job) > 0 && !query.includes("tie=") ? [...TIE_KINDS] : [];
     listNumber += 1;
@@ -106,6 +119,8 @@ export function showAccounts(jobId, onChange) {
   }
 
   function addRow(firstItem) {
+    // If the worker learns something between two parts, an account can be in both.
+    if (rows.has(firstItem.did)) return;
     let item = firstItem;
     const row = makeRow(item, problem, async (did, choice) => {
       choiceNumber += 1;
@@ -141,7 +156,10 @@ export function showAccounts(jobId, onChange) {
   function isOutdated(newJob) {
     if (job === null || job.status !== newJob.status) return true;
     // A job that runs changes all the time. A new list each time would move under the reader.
-    return newJob.status === "preview" && !haveSameCounts(shownCounts, countAccounts(newJob));
+    if (newJob.status !== "preview") return false;
+    // When the worker finds more people whom the user may know, they belong at the top.
+    if (countTies(newJob) !== shownTieCount) return true;
+    return !haveSameCounts(shownCounts, countAccounts(newJob));
   }
 
   moreButton.addEventListener("click", () => runAction([moreButton], problem, readMore));
@@ -157,10 +175,7 @@ export function showAccounts(jobId, onChange) {
       // If a choice was made while the job was read, nobody knows whether it is in the numbers.
       // The job is read again after the choice.
       if (options.choiceNumber !== choiceNumber) return;
-      // Once, when the worker has found out whom the user may know. Others then belong at the top.
-      const hasNewTies = job !== null && options.areTiesComplete && !areTiesComplete;
-      areTiesComplete = options.areTiesComplete;
-      const mustStart = isOutdated(newJob) || hasNewTies;
+      const mustStart = isOutdated(newJob);
       const hasNewStatus = job?.status !== newJob.status;
       job = newJob;
       if (canChange !== options.canChange) {

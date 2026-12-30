@@ -5,6 +5,7 @@ This module makes no requests. Its callers pass in the account's follows and blo
 A job has a finish time only while it is cancelled, completed, or failed.
 """
 
+import json
 import sqlite3
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
@@ -22,7 +23,7 @@ from bluesky_blocker.saved_posts import dump_post
 # the user, and an account that the user follows has a stronger protection than a tie.
 TIE_KIND = """
     CASE
-        WHEN ties.did IS NULL OR items.is_followed OR items.exclusion IS 'self' THEN 'none'
+        WHEN ties.did IS NULL OR items.operation <> 'create' OR items.is_followed OR items.exclusion IS 'self' THEN 'none'
         WHEN follows_user + likes + reposts + replies + quotes > 0 THEN 'direct'
         WHEN shared_follows > 0 THEN 'circle'
         ELSE 'none'
@@ -144,6 +145,7 @@ class ItemFilter:
     exclusion: Exclusion | None = None
     is_followed: bool | None = None
     tie: TieKind | None = None
+    dids: AbstractSet[str] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -358,6 +360,7 @@ def read_item_page(
             AND (:status IS NULL OR status = :status)
             AND (:exclusion IS NULL OR exclusion = :exclusion)
             AND (:is_followed IS NULL OR is_followed = :is_followed)
+            AND (:dids IS NULL OR subject_did IN (SELECT value FROM json_each(:dids)))
             AND (:tie IS NULL OR {TIE_KIND} = :tie OR (:tie = 'any' AND {TIE_KIND} <> 'none'))
         ORDER BY id LIMIT :row_limit
         """,
@@ -368,6 +371,7 @@ def read_item_page(
             "exclusion": item_filter.exclusion,
             "is_followed": item_filter.is_followed,
             "tie": item_filter.tie,
+            "dids": None if item_filter.dids is None else json.dumps(sorted(item_filter.dids)),
             # One more than asked for shows whether another page follows. SQLite reads -1 as all.
             "row_limit": -1 if limit is None else limit + 1,
         },
@@ -401,7 +405,7 @@ def find_items(
     connection: sqlite3.Connection, job_id: int, dids: AbstractSet[str]
 ) -> list[JobItem]:
     """Return the items of these accounts, in the order saved, without those not in the job."""
-    return [item for item in list_items(connection, job_id) if item.did in dids]
+    return list(read_item_page(connection, job_id, ItemFilter(dids=dids)).items)
 
 
 def find_did(connection: sqlite3.Connection, job_id: int, handle: str) -> str:

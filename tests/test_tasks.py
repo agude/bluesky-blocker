@@ -20,7 +20,7 @@ from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, Settings
 from bluesky_blocker.job_posts import list_job_posts
 from bluesky_blocker.jobs import AccountLists, JobStateError, cancel_job, start_job
-from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger
+from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger, transaction
 from bluesky_blocker.operations import (
     CollectRequest,
     PreviewRequest,
@@ -862,4 +862,31 @@ def test_posts_that_cannot_be_read_hold_up_no_job(
     assert blocks_before_the_posts == [[ALICE]]
     assert len(read_times) == 2
     assert read_times[1] - read_times[0] >= HOUR
+    assert [post.content.text for post in list_job_posts(ledger, 1)] == ["Hello"]
+
+
+def test_task_does_not_wait_for_many_posts(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    # Bluesky shows no profile for these handles, so each one takes a request.
+    handles = [f"gone-{number}.example" for number in range(24)]
+    bluesky.other_handles = dict.fromkeys(handles)
+    urls = [f"https://bsky.app/profile/{handle}/post/3a" for handle in handles]
+    urls.append(POST_URL)
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "Hello")
+    with transaction(ledger):
+        ledger.execute(
+            "INSERT INTO jobs (action, status, created_at) VALUES ('block', 'preview', 1)"
+        )
+        ledger.executemany(
+            "INSERT INTO posts (job_id, url, reason) VALUES (1, ?, '')", ((url,) for url in urls)
+        )
+    asked_at = NOW + timedelta(seconds=2)
+    clock.at(asked_at, lambda: add_task(ledger, preview(BOB), clock.time))
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    finished_at = read_task(ledger, 1).finished_at
+    assert finished_at is not None
+    assert finished_at - asked_at < timedelta(seconds=2)
     assert [post.content.text for post in list_job_posts(ledger, 1)] == ["Hello"]
