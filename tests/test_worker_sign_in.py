@@ -126,6 +126,14 @@ def count_refreshes(server: FakeOAuthServer) -> int:
     return [form.get("grant_type") for _, form in server.forms].count("refresh_token")
 
 
+def add_preview_task(directory: Path, server: FakeOAuthServer, clock: ScriptedClock) -> None:
+    accounts_path = directory / "accounts.txt"
+    accounts_path.write_text(f"{CAROL}\n", encoding="utf-8")
+    arguments = ["preview", "--dids", str(accounts_path), "--background"]
+    environment = {DATA_DIRECTORY_VARIABLE: str(directory)}
+    assert run(arguments, environment, server.make_client(), clock) == 0
+
+
 def expire_access(server: FakeOAuthServer) -> None:
     """Refuse the access token, although its session goes on."""
     for session in server._sessions:
@@ -243,6 +251,25 @@ def test_account_followed_during_a_pause_is_not_blocked(
     assert read_worker_error(ledger) == (None, None)
 
 
+def test_job_that_has_sent_everything_is_completed_without_a_sign_in(
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ScriptedClock,
+    session_file: SessionFile,
+    worker: Worker,
+    sign_in: Callable[[], OAuthSession],
+) -> None:
+    sign_in()
+    job_id = start(ledger, ALICE)
+    act_before(bluesky, WRITE, 1, session_file.delete)
+
+    run_until(worker, clock, NOW + HOUR)
+
+    assert list(bluesky.blocks.values()) == [ALICE]
+    assert read_job_status(ledger, job_id) == "completed"
+    assert read_worker_error(ledger) == (None, None)
+
+
 def test_paused_worker_sends_nothing(
     ledger: sqlite3.Connection,
     server: FakeOAuthServer,
@@ -295,13 +322,16 @@ def test_sign_in_that_reaches_its_end_pauses_the_job(
     assert sorted(bluesky.blocks.values()) == dids[:-1]
 
 
+@pytest.mark.parametrize("has_task", [False, True])
 def test_batch_without_a_result_is_given_up_two_hours_after_a_sign_in_ends(
+    tmp_path: Path,
     ledger: sqlite3.Connection,
     server: FakeOAuthServer,
     bluesky: FakeBluesky,
     clock: ScriptedClock,
     worker: Worker,
     sign_in: Callable[[], OAuthSession],
+    has_task: bool,
 ) -> None:
     sign_in()
     job_id = start(ledger, ALICE, BOB)
@@ -320,9 +350,16 @@ def test_batch_without_a_result_is_given_up_two_hours_after_a_sign_in_ends(
         sign_in()
 
     clock.at(sign_in_time, return_to_program)
+    errors = watch_worker_error(clock, ledger, NOW + 20 * MINUTE, NOW + 50 * MINUTE)
+    if has_task:
+        # The listing for the task knows the follow, but the batch that is in flight does not.
+        clock.at(NOW + 40 * MINUTE, lambda: add_preview_task(tmp_path, server, clock))
 
     run_until(worker, clock, NOW + 4 * HOUR)
 
+    assert errors[0] == "The sign-in has ended. Run `bluesky-blocker sign-in` to continue"
+    assert errors[1] is not None
+    assert "sign-in" not in errors[1]
     first_write, second_write = find_requests(bluesky, WRITE)
     assert second_write.time - first_write.time >= 2 * HOUR
     assert read_write_subjects(bluesky) == [[ALICE, BOB], [ALICE]]
@@ -638,11 +675,7 @@ def test_task_is_carried_out_during_a_pause(
     sign_in()
     server.end_all_sessions()
     start(ledger, ALICE)
-    accounts_path = tmp_path / "accounts.txt"
-    accounts_path.write_text(f"{CAROL}\n", encoding="utf-8")
-    arguments = ["preview", "--dids", str(accounts_path), "--background"]
-    environment = {DATA_DIRECTORY_VARIABLE: str(tmp_path)}
-    clock.at(NOW + HOUR, lambda: run(arguments, environment, server.make_client(), clock))
+    clock.at(NOW + HOUR, lambda: add_preview_task(tmp_path, server, clock))
 
     def fail_listings(request: ReceivedRequest) -> None:
         if request.method == LIST and NOW + HOUR <= clock.time < NOW + 90 * MINUTE:

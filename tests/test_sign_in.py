@@ -17,6 +17,7 @@ from fake_pds import FakeBluesky
 
 from bluesky_blocker.cli import run
 from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE
+from bluesky_blocker.jobs import AccountLists, NamedAccount, preview_accounts, start_job
 from bluesky_blocker.ledger import bind_owner, open_ledger, read_owner
 from bluesky_blocker.oauth import OAuthSession
 from bluesky_blocker.session_file import SESSION_DIRECTORY, SESSION_FILE, SessionFile
@@ -24,6 +25,7 @@ from bluesky_blocker.worker import LEDGER_FILE
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 HANDLE = FakeBluesky.handle
+NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
 
 class Terminal:
@@ -278,6 +280,32 @@ def test_status_says_when_the_sign_in_ends(computer: Computer, days: int, messag
 def test_status_without_a_sign_in(computer: Computer) -> None:
     assert "igned in" not in computer.run("status")[1]
     assert json.loads(computer.run("status", "--json")[1])["sign_in"] is None
+
+
+def test_status_estimates_the_end_of_a_job_only_while_the_worker_can_send(
+    computer: Computer,
+) -> None:
+    computer.sign_in(HANDLE)
+    with closing(computer.open_ledger()) as connection:
+        accounts = [NamedAccount(did="did:plc:alice")]
+        job_id = preview_accounts(connection, accounts, NO_LISTS, START).job_id
+        start_job(connection, job_id, NO_LISTS, START, expected_count=1)
+
+    def read_estimates() -> tuple[str | None, str | None]:
+        document = json.loads(computer.run("status", "--json")[1])
+        return document["next_send_time"], document["jobs"][0]["finish_estimate"]
+
+    assert None not in read_estimates()
+
+    computer.clock.time += timedelta(days=15)
+    assert read_estimates() == (None, None)
+    assert "ends at about" not in computer.run("status")[1]
+
+    computer.sign_in()
+    assert None not in read_estimates()
+
+    computer.run("sign-out")
+    assert read_estimates() == (None, None)
 
 
 def test_no_command_shows_a_secret(computer: Computer) -> None:

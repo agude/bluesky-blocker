@@ -52,8 +52,13 @@ class Report:
     jobs: tuple[JobReport, ...]
 
 
-def read_report(connection: sqlite3.Connection, caps: Caps, now: datetime) -> Report:
-    """Read every job and the batch history in one transaction, and estimate when jobs end."""
+def read_report(
+    connection: sqlite3.Connection, caps: Caps, now: datetime, *, is_paused: bool = False
+) -> Report:
+    """Read every job and the batch history in one transaction, and estimate when jobs end.
+
+    While the jobs are paused for a sign-in, nobody knows when they end, so nothing is estimated.
+    """
     with transaction(connection):
         worker_error, worker_error_at = connection.execute(
             "SELECT worker_error, worker_error_at FROM ledger_meta"
@@ -74,7 +79,9 @@ def read_report(connection: sqlite3.Connection, caps: Caps, now: datetime) -> Re
         for job_id, action, status, *_ in job_rows
         if status in _ACTIVE_STATUSES
     ]
-    finish_estimates, next_send_time = _estimate_sends(active_jobs, history, caps, now)
+    finish_estimates, next_send_time = _estimate_sends(
+        [] if is_paused else active_jobs, history, caps, now
+    )
 
     jobs = tuple(
         JobReport(

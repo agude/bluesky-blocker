@@ -15,6 +15,7 @@ from pathlib import Path
 from bluesky_blocker.clock import from_microseconds, to_microseconds
 from bluesky_blocker.dpop import SessionKey
 from bluesky_blocker.oauth import Account, OAuthSession
+from bluesky_blocker.xrpc import is_https_origin, is_token
 
 SESSION_DIRECTORY = "oauth"
 SESSION_FILE = "session.json"
@@ -115,6 +116,14 @@ def _parse_session(text: str) -> OAuthSession | None:
         if values["version"] != _FORMAT_VERSION:
             return None
         ended_at = values["ended_at"]
+        if not (
+            isinstance(values["did"], str)
+            and isinstance(values["handle"], str)
+            and is_https_origin(values["issuer"])
+            and is_token(values["access_token"])
+            and is_token(values["refresh_token"])
+        ):
+            return None
         return OAuthSession(
             account=Account(did=values["did"], handle=values["handle"]),
             issuer=values["issuer"],

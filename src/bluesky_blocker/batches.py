@@ -160,6 +160,25 @@ def build_next_batch(
         return _add_batch(connection, job_id, action, size, now)
 
 
+def complete_finished_job(connection: sqlite3.Connection, clock: Clock) -> int | None:
+    """Complete an active job that has nothing left to send, and return its ID, if there is one.
+
+    This needs no sign-in, unlike the batch that `build_next_batch` can return.
+
+    Raises UnsettledBatchError, and changes nothing, if any job has items in flight.
+    """
+    with transaction(connection):
+        _refuse_unsettled_batch(connection)
+        job = _find_shortest_job(connection)
+        if job is None:
+            return None
+        job_id, _ = job
+        if _count_pending_items(connection, job_id) != 0:
+            return None
+        _complete_job(connection, job_id, clock.now())
+        return job_id
+
+
 def _refuse_unsettled_batch(connection: sqlite3.Connection) -> None:
     # Look in each job, because the index on the status of items starts with the job.
     unsettled_job = connection.execute(

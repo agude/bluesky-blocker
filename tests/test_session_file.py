@@ -105,6 +105,11 @@ def test_interrupted_write_does_not_stop_the_next_one(
         lambda text: json.dumps({**json.loads(text), "version": 2}),
         lambda text: json.dumps({**json.loads(text), "key": "synthetic-key"}),
         lambda text: json.dumps({**json.loads(text), "started_at": None}),
+        lambda text: json.dumps({**json.loads(text), "did": None}),
+        lambda text: json.dumps({**json.loads(text), "handle": None}),
+        lambda text: json.dumps({**json.loads(text), "issuer": "auth.example"}),
+        lambda text: json.dumps({**json.loads(text), "access_token": None}),
+        lambda text: json.dumps({**json.loads(text), "refresh_token": "two words"}),
         lambda text: text.replace("owner.example", "öwner.example"),
     ],
 )

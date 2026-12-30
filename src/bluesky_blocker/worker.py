@@ -35,6 +35,7 @@ from bluesky_blocker.batches import (
     SizeLimits,
     Wait,
     build_next_batch,
+    complete_finished_job,
 )
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.clock import Clock, SystemClock, from_microseconds, to_microseconds
@@ -387,12 +388,14 @@ class _JobLoop:
                 self._recover(batch)
             return
 
-        active_jobs = self._read_active_jobs()
-        if not active_jobs:
+        finished_job_id = complete_finished_job(self.connection, self.clock)
+        if finished_job_id is not None:
+            _LOGGER.info("Job %d: completed", finished_job_id)
+        elif not self._has_active_job():
             self._wait_for_job(ledger_version)
-        elif any(active_jobs) and not self._is_signed_in(ledger_version):
+        elif not self._is_signed_in(ledger_version):
             return
-        elif any(active_jobs) and self._is_listing_due():
+        elif self._is_listing_due():
             self._list_accounts()
         else:
             self._send_next_batch(ledger_version)
@@ -403,15 +406,11 @@ class _JobLoop:
         assert isinstance(version, int)
         return version
 
-    def _read_active_jobs(self) -> list[bool]:
-        """Return, for each job that can continue, whether it has items left to send."""
-        rows = self.connection.execute(
-            """
-            SELECT EXISTS (SELECT 1 FROM items WHERE job_id = jobs.id AND status = 'pending')
-            FROM jobs WHERE status IN ('queued', 'running')
-            """
-        )
-        return [bool(has_pending_items) for (has_pending_items,) in rows]
+    def _has_active_job(self) -> bool:
+        row = self.connection.execute(
+            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running') LIMIT 1"
+        ).fetchone()
+        return row is not None
 
     def _wait_for_job(self, ledger_version: int) -> None:
         _LOGGER.info("Waiting for a job")
@@ -604,10 +603,19 @@ class _JobLoop:
             _format_time(until),
             len(batch.writes),
         )
+        file_version = self.session_file.read_version()
+        problem = self.write_problem
+        try:
+            self.access.require_sign_in()
+        except SignInNeededError as error:
+            problem = str(error)
         self.waits.wait(
             until,
-            problem=self.write_problem,
-            is_over=lambda: has_pending_tasks(self.connection),
+            problem=problem,
+            is_over=lambda: (
+                self.session_file.read_version() != file_version
+                or has_pending_tasks(self.connection)
+            ),
         )
 
     def _wait_to_resend(self, batch: Batch, until: datetime) -> None:

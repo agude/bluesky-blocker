@@ -496,12 +496,15 @@ def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
     silence = describe_silence(session.settings.data_directory, session.clock.now())
     caps = Caps(hourly=session.settings.hourly_cap, daily=session.settings.daily_cap)
-    report = read_report(session.connection, caps, session.clock.now())
+    now = session.clock.now()
+    sign_in = SessionFile(session.settings.data_directory).read()
+    has_password = session.settings.app_password is not None
+    can_send = has_password if sign_in is None else now < sign_in.ends_at
+    report = read_report(session.connection, caps, now, is_paused=not can_send)
     if arguments.job is None:
         jobs, text = report.jobs, describe_report(report)
     else:
         jobs, text = (find_job(report, arguments.job),), describe_job(report, arguments.job)
-    sign_in = SessionFile(session.settings.data_directory).read()
     if sign_in is not None:
         text = f"{describe_sign_in(sign_in, report.now)}\n\n{text}"
     if silence is not None:

@@ -970,7 +970,8 @@ def test_json_status_has_the_worker_and_the_jobs(
 
     assert report["now"] == clock.now().isoformat()
     assert report["worker"] == {"is_running": False, "problem": None, "problem_at": None}
-    assert report["next_send_time"] == clock.now().isoformat()
+    # Nobody is signed in.
+    assert report["next_send_time"] is None
     assert [(job["job_id"], job["status"]) for job in report["jobs"]] == [
         (1, "queued"),
         (2, "preview"),

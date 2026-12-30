@@ -55,7 +55,8 @@ def reconcile_started_jobs(
 
     Only the worker calls this. It records the current time as the start of the listing, to
     show when the next one is due. A command must not do so, because it classifies only one
-    job.
+    job. While a batch is in flight, the time stays as it was, because the listing leaves out
+    none of its accounts, and the batch must not be sent again as if it did.
 
     Return the lists, for the tasks that wait.
 
@@ -64,7 +65,15 @@ def reconcile_started_jobs(
     lists = reconcile_ledger(connection, repository, wait_to_retry, on_page)
     with transaction(connection):
         apply_new_exclusions(connection, lists, listing_began_at=now)
-        connection.execute("UPDATE ledger_meta SET listed_at = ?", (to_microseconds(now),))
+        connection.execute(
+            """
+            UPDATE ledger_meta SET listed_at = ? WHERE NOT EXISTS (
+                SELECT 1 FROM jobs JOIN items ON items.job_id = jobs.id
+                WHERE items.status = 'in_flight'
+            )
+            """,
+            (to_microseconds(now),),
+        )
     return lists
 
 
