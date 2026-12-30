@@ -345,6 +345,16 @@ def transaction(connection: sqlite3.Connection) -> Iterator[None]:
 
 
 @contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """Let every read in the block see the ledger at one moment, without the write lock."""
+    connection.execute("BEGIN DEFERRED")
+    try:
+        yield
+    finally:
+        connection.execute("ROLLBACK")
+
+
+@contextmanager
 def _savepoint(connection: sqlite3.Connection) -> Iterator[None]:
     connection.execute("SAVEPOINT inner_transaction")
     try:

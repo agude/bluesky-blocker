@@ -29,7 +29,7 @@ from bluesky_blocker.cli import run
 from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE, read_settings
 from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.jobs import AccountLists, NamedAccount, preview_accounts
-from bluesky_blocker.ledger import bind_owner, open_ledger
+from bluesky_blocker.ledger import bind_owner, open_ledger, transaction
 from bluesky_blocker.oauth import read_code
 from bluesky_blocker.session_file import SESSION_DIRECTORY, SessionFile
 from bluesky_blocker.shown_sign_in import show_sign_in
@@ -390,6 +390,13 @@ def test_query_that_is_not_valid_is_refused(
         ("POST", "/api/jobs/1/choices", {"dids": [BOB], "choice": None}, 404, "unknown_account"),
         ("POST", "/api/jobs/1/resume", {}, 409, "wrong_job_state"),
         ("POST", "/api/jobs/1/revert", {}, 409, "wrong_job_state"),
+        (
+            "POST",
+            "/api/jobs/1/choices",
+            {"dids": ["\ud800"], "choice": None},
+            404,
+            "unknown_account",
+        ),
         ("GET", "/api/unknown", None, 404, "unknown_address"),
         ("DELETE", "/api/jobs/1", None, 405, "wrong_method"),
     ],
@@ -405,9 +412,42 @@ def test_error_has_the_name_of_the_command_line_and_a_fitting_status(
 ) -> None:
     preview_accounts(ledger, [NamedAccount(did=ALICE)], NO_LISTS, NOW)
 
-    response = api.send(method, path, json=body)
+    response = api.send(method, path, content=json.dumps(body or {}))
 
     assert (response.status_code, read_error_name(response)) == (status, name)
+
+
+def test_member_in_the_wrong_place_is_refused(api: Api, ledger: sqlite3.Connection) -> None:
+    """Otherwise, a revert of one post would undo the whole job."""
+    preview_accounts(ledger, [NamedAccount(did=ALICE)], NO_LISTS, NOW)
+    ledger.execute("UPDATE jobs SET status = 'completed', started_at = 1, finished_at = 1")
+
+    responses = [
+        api.send("POST", f"/api/jobs/1/revert?post_url={POST_URL}"),
+        api.send("GET", "/api/jobs/1/items", json={"status": "pending"}),
+    ]
+
+    assert [read_error_name(response) for response in responses] == ["invalid_input"] * 2
+    assert ledger.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+
+
+def test_reading_works_while_another_program_writes(api: Api, ledger: sqlite3.Connection) -> None:
+    preview_accounts(ledger, [NamedAccount(did=ALICE)], NO_LISTS, NOW)
+
+    with transaction(ledger):
+        ledger.execute("UPDATE jobs SET note = 'not committed yet'")
+        # With the write lock, each of these would wait for 30 seconds and then fail.
+        for path in ("/api/status", "/api/jobs/1", "/api/jobs/1/items", "/api/tasks"):
+            api.get(path)
+
+
+def test_long_list_is_checked_before_the_ledger_is_locked(
+    api: Api, ledger: sqlite3.Connection
+) -> None:
+    with transaction(ledger):
+        response = api.send("POST", "/api/previews", json={"text": "{}"})
+
+    assert (response.status_code, read_error_name(response)) == (400, "invalid_input")
 
 
 def test_body_that_is_too_large_is_not_kept(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,6 +591,7 @@ def test_command_answers_until_it_is_stopped(tmp_path: Path) -> None:
         process.send_signal(signal.SIGTERM)
         log, _ = process.communicate(timeout=10)
     assert "secret" not in log
+    assert process.returncode in (0, -signal.SIGTERM)
 
 
 def test_command_without_the_extra_says_what_to_install(

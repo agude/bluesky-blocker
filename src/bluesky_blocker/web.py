@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -155,7 +155,7 @@ def make_app(
 
     def add_route(method: str, path: str, handle: _Handler, status: int = HTTPStatus.OK) -> Route:
         async def answer(request: Request) -> Response:
-            body = _parse_body(await _read_body(request)) if method == "POST" else {}
+            body = await _read_body(request)
             document = await run_in_threadpool(_carry_out, settings, clock, handle, request, body)
             return _make_response(document, status)
 
@@ -457,9 +457,18 @@ def _open_ledger(settings: Settings, clock: Clock) -> "closing[sqlite3.Connectio
 
 
 def _carry_out(
-    settings: Settings, clock: Clock, handle: _Handler, request: Request, body: Document
+    settings: Settings, clock: Clock, handle: _Handler, request: Request, body: bytes
 ) -> Document:
-    """Run a handler with its own connection, because each request runs in some thread."""
+    """Run a handler with its own connection, because each request runs in some thread.
+
+    A large body takes a while to parse, so that also happens in the thread.
+    """
+    members = _parse_body(body)
+    if request.method == "POST":
+        # Without this, a revert with `?post_url=...` would undo the whole job.
+        _check_names(request.query_params, set())
+    else:
+        _check_names(members, set())
     with _open_ledger(settings, clock) as connection:
         call = _Call(
             connection=connection,
@@ -467,7 +476,7 @@ def _carry_out(
             clock=clock,
             path=request.path_params,
             query=request.query_params,
-            body=body,
+            body=members,
         )
         try:
             return handle(call)
@@ -587,4 +596,10 @@ def _make_http_error(status: int, message: str) -> Response:
 
 
 def _make_response(document: Document, status: int) -> Response:
-    return JSONResponse(document, status, headers={"Cache-Control": "no-store"})
+    # In ASCII, because a message can repeat text that is not valid Unicode.
+    return Response(
+        json.dumps(document),
+        status,
+        headers={"Cache-Control": "no-store"},
+        media_type="application/json",
+    )

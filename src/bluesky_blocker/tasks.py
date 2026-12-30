@@ -28,7 +28,8 @@ from bluesky_blocker.operations import (
     RevertRequest,
     StartRequest,
     carry_out,
-    check_request,
+    check_input,
+    check_job,
 )
 
 # The names are stored in the ledger.
@@ -74,10 +75,13 @@ def add_task(connection: sqlite3.Connection, request: Request, now: datetime) ->
 
     Raises CandidatesError or JobError, and adds nothing, if the request would fail anyway.
     """
+    # Before the transaction, so that a long list does not hold the ledger's write lock.
+    check_input(request)
+    arguments = asdict(request)
+    shown_arguments = {name: value for name, value in arguments.items() if name != "text"}
+    argument_text = json.dumps(arguments)
     with transaction(connection):
-        check_request(connection, request)
-        arguments = asdict(request)
-        shown_arguments = {name: value for name, value in arguments.items() if name != "text"}
+        check_job(connection, request)
         cursor = connection.execute(
             """
             INSERT INTO tasks (operation, arguments, request, status, created_at)
@@ -85,7 +89,7 @@ def add_task(connection: sqlite3.Connection, request: Request, now: datetime) ->
             """,
             (
                 _NAMES[type(request)],
-                json.dumps(arguments),
+                argument_text,
                 json.dumps(shown_arguments),
                 TaskStatus.PENDING,
                 to_microseconds(now),

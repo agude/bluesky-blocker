@@ -15,7 +15,7 @@ from bluesky_blocker.config import Settings
 from bluesky_blocker.exclusions import Exclusion
 from bluesky_blocker.health import describe_silence
 from bluesky_blocker.jobs import UnknownJobError
-from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, transaction
+from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, read_snapshot
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
 from bluesky_blocker.oauth import SignIn
 
@@ -87,7 +87,7 @@ def read_report(
 
     While the jobs are paused for a sign-in, nobody knows when they end, so nothing is estimated.
     """
-    with transaction(connection):
+    with read_snapshot(connection):
         worker_error, worker_error_at = connection.execute(
             "SELECT worker_error, worker_error_at FROM ledger_meta"
         ).fetchone()

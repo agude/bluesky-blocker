@@ -142,6 +142,15 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
 
     Raises CandidatesError or JobError.
     """
+    check_input(request)
+    check_job(connection, request)
+
+
+def check_input(request: Request) -> None:
+    """Refuse a list or a URL that is not valid. This can take a while for a long list.
+
+    Raises CandidatesError.
+    """
     texts = (value for value in vars(request).values() if isinstance(value, str))
     if not all(map(is_storable, texts)):
         raise CandidatesError("the text is not valid Unicode")
@@ -152,6 +161,11 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
             parse_candidates(request.text)
         case CollectRequest():
             check_kinds(parse_page_url(request.url), request.kinds)
+
+
+def check_job(connection: sqlite3.Connection, request: Request) -> None:
+    """Refuse a request that does not fit its job in the ledger. Raises JobError."""
+    match request:
         case StartRequest():
             require_status(connection, request.job_id, JobStatus.PREVIEW)
         case ResumeRequest():

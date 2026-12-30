@@ -22,14 +22,8 @@ def show_sign_in(connection: sqlite3.Connection, session_file: SessionFile) -> N
         if session is None
         else (session.account.handle, to_microseconds(session.ends_at))
     )
-    # A change of the ledger wakes the worker, so write only what is new.
-    connection.execute(
-        """
-        UPDATE ledger_meta SET sign_in_handle = ?1, sign_in_ends_at = ?2
-        WHERE sign_in_handle IS NOT ?1 OR sign_in_ends_at IS NOT ?2
-        """,
-        values,
-    )
+    # If nothing is new, SQLite writes nothing, and so does not wake the worker.
+    connection.execute("UPDATE ledger_meta SET sign_in_handle = ?, sign_in_ends_at = ?", values)
 
 
 def read_shown_sign_in(connection: sqlite3.Connection) -> SignIn | None:
