@@ -22,12 +22,13 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TypeVar
 
 from bluesky_blocker.access import SignInNeededError, WriteAccess
-from bluesky_blocker.account_lists import reconcile_started_jobs
+from bluesky_blocker.account_lists import list_followed_dids, reconcile_started_jobs
 from bluesky_blocker.backup import SnapshotSchedule
 from bluesky_blocker.batches import (
     Batch,
@@ -52,7 +53,12 @@ from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import SignInError
-from bluesky_blocker.operations import CollectRequest, CurrentLists, resolve_accounts
+from bluesky_blocker.operations import (
+    CollectRequest,
+    CurrentLists,
+    only_saves_preview,
+    resolve_accounts,
+)
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session, WrongAccountError
@@ -79,6 +85,8 @@ from bluesky_blocker.tasks import (
 from bluesky_blocker.xrpc import AccessToken, RateLimitedError, XrpcClient, XrpcError
 
 _LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # The files in the data directory.
 LEDGER_FILE = "state.db"
@@ -370,6 +378,8 @@ class _JobLoop:
     read_failures: int = field(default=0, init=False)
     # An unsettled batch that can be sent again without a look at its records.
     batch_to_resend: Batch | None = field(default=None, init=False)
+    # The last complete listing. The ledger does not store it, because it can have 100,000 blocks.
+    last_listing: CurrentLists | None = field(default=None, init=False)
     # Why the last write has to be sent again, unless it is only because of the rate limit.
     write_problem: str | None = field(default=None, init=False)
 
@@ -440,6 +450,8 @@ class _JobLoop:
     def _carry_out_tasks(self) -> None:
         """Read the account once, and then carry out the tasks that were waiting before.
 
+        If all of them only save a preview, the blocks of the last listing are enough.
+
         Collecting can take minutes, so the tasks from the second collection on wait for the
         next round, and a batch can go first. All tasks still wait after a listing that failed.
         """
@@ -458,7 +470,8 @@ class _JobLoop:
                 _LOGGER.info("Task %d: failed (%s)", task.task_id, name)
         if not ready_tasks:
             return
-        current = self._list_accounts()
+        may_reuse_blocks = all(only_saves_preview(task.request) for task, _ in ready_tasks)
+        current = self._list_follows() if may_reuse_blocks else self._list_accounts()
         if current is None:
             return
         for task, accounts in ready_tasks:
@@ -505,9 +518,10 @@ class _JobLoop:
 
     def _is_listing_due(self) -> bool:
         (listed_at,) = self.connection.execute("SELECT listed_at FROM ledger_meta").fetchone()
-        if listed_at is None:
-            return True
-        return self.clock.now() - from_microseconds(listed_at) > _LONGEST_LISTING_AGE
+        return listed_at is None or self._is_outdated(from_microseconds(listed_at))
+
+    def _is_outdated(self, listed_at: datetime) -> bool:
+        return self.clock.now() - listed_at > _LONGEST_LISTING_AGE
 
     def _list_accounts(self) -> CurrentLists | None:
         """Leave out accounts that the user has followed or blocked since the last listing.
@@ -515,6 +529,43 @@ class _JobLoop:
         Return the lists, or None after a wait if the listing failed.
         """
         began_at = self.clock.now()
+        lists = self._list(
+            lambda wait_to_retry, on_page: reconcile_started_jobs(
+                self.connection, self.repository, began_at, wait_to_retry, on_page
+            ),
+            "follows and blocks",
+        )
+        if lists is None:
+            return None
+        self.last_listing = CurrentLists(lists=lists, began_at=began_at)
+        return self.last_listing
+
+    def _list_follows(self) -> CurrentLists | None:
+        """Return the current follows with the blocks of the last listing.
+
+        Whoever classifies a job adds the blocks that the ledger has made or removed since. Without
+        a listing from the last hours, list the blocks too. Return None after a wait if the
+        listing failed.
+        """
+        last_listing = self.last_listing
+        if last_listing is None or self._is_outdated(last_listing.began_at):
+            return self._list_accounts()
+        followed_dids = self._list(
+            lambda wait_to_retry, on_page: list_followed_dids(
+                self.repository, wait_to_retry, on_page
+            ),
+            "follows",
+        )
+        if followed_dids is None:
+            return None
+        return replace(last_listing, lists=replace(last_listing.lists, followed_dids=followed_dids))
+
+    def _list(
+        self,
+        read: Callable[[Callable[[XrpcError, int], None], Callable[[int], None]], _T],
+        description: str,
+    ) -> _T | None:
+        """Run a listing, which takes `wait_to_retry` and `on_page`. Return None if it failed."""
         page_count = 0
 
         def wait_to_retry(error: XrpcError, _: int) -> None:
@@ -527,15 +578,13 @@ class _JobLoop:
             self.lifecycle.check_in()
 
         try:
-            lists = reconcile_started_jobs(
-                self.connection, self.repository, began_at, wait_to_retry, count_page
-            )
+            result = read(wait_to_retry, count_page)
         except XrpcError as error:
             self._wait_after_failed_read(error)
             return None
         self.read_failures = 0
-        _LOGGER.info("Listed the follows and blocks, in %d pages", page_count)
-        return CurrentLists(lists=lists, began_at=began_at)
+        _LOGGER.info("Listed the %s, in %d pages", description, page_count)
+        return result
 
     # Batches
 

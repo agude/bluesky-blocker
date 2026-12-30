@@ -217,6 +217,10 @@ exits with 0 in both cases. Tasks need a running worker, which `status --json` s
 `worker.is_running`. The worker carries out tasks during a rate limit too, but during an outage of
 Bluesky they wait.
 
+The worker keeps its last list of your blocks for up to 6 hours, so most previews with `--background`
+take seconds. They always read your follows again. `start` and `resume` always read everything, so
+`start` can fail with `unexpected_count` if you blocked or unblocked accounts elsewhere since then.
+
 A Python program can call the package instead. `operations.py` has the requests, and `tasks.py`
 adds them and reads their results.
 

@@ -52,7 +52,7 @@ from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert
 
 @dataclass(frozen=True, kw_only=True)
 class CurrentLists:
-    """The follows and blocks of the account, and the time when the listing began."""
+    """The follows and blocks of the account, and the time when the older listing began."""
 
     lists: AccountLists
     began_at: datetime
@@ -158,6 +158,14 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
                 JobStatus.FAILED,
             )
             require_action(connection, request.job_id, JobAction.BLOCK)
+
+
+def only_saves_preview(request: Request) -> bool:
+    """Say whether a request changes no job, and so can use an older listing of the blocks.
+
+    A wrong number in a preview does no harm, because the start checks it with a new listing.
+    """
+    return isinstance(request, (PreviewRequest, CollectRequest, RevertRequest))
 
 
 def resolve_accounts(

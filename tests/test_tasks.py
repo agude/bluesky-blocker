@@ -111,10 +111,10 @@ def preview(*entries: str) -> PreviewRequest:
     return PreviewRequest(text="\n".join(entries), is_plain_list=True)
 
 
-def count_listings(bluesky: FakeBluesky) -> int:
+def count_listings(bluesky: FakeBluesky, kind: str = "block") -> int:
     return sum(
         request.method == LIST
-        and request.parameters["collection"].endswith("follow")
+        and request.parameters["collection"].endswith(kind)
         and "cursor" not in request.parameters
         for request in bluesky.requests
     )
@@ -204,6 +204,102 @@ def test_tasks_that_wait_together_share_one_listing(
 
     assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [1, 2, 3]
     assert count_listings(bluesky) == 1
+
+
+def test_preview_reads_the_follows_but_not_the_blocks_again(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """It knows the block that a job has made since the listing, and the one it has removed."""
+    bluesky.block(CAROL)
+    accounts = preview(ALICE, BOB, CAROL)
+    task_ids: list[int] = []
+
+    def add_after(minutes: int, request: Request) -> None:
+        clock.at(
+            NOW + minutes * MINUTE,
+            lambda: task_ids.append(add_task(ledger, request, clock.time)),
+        )
+
+    add_after(1, preview(ALICE))
+    add_after(2, StartRequest(job_id=1, expected_count=1))
+    clock.at(NOW + 3 * MINUTE, lambda: bluesky.follow(BOB))
+    add_after(4, accounts)
+    add_after(5, RevertRequest(job_id=1))
+    clock.at(NOW + 6 * MINUTE, lambda: block_listings.append(count_listings(bluesky)))
+    add_after(7, StartRequest(job_id=3, expected_count=1))
+    add_after(8, accounts)
+    block_listings: list[int] = []
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 9 * MINUTE)
+
+    # One for the first preview, one for each start, and none for the other previews.
+    assert (block_listings, count_listings(bluesky)) == ([2], 3)
+    assert count_listings(bluesky, "follow") == 6
+    after_block = read_result(ledger, task_ids[2])
+    assert (after_block["accounts_to_block"], after_block["excluded"]["following"]) == (0, 1)
+    assert after_block["excluded"]["already_blocked"] == 2
+    assert read_result(ledger, task_ids[3])["blocks_to_delete"] == 1
+    after_revert = read_result(ledger, task_ids[5])
+    assert (after_revert["accounts_to_block"], after_revert["excluded"]["following"]) == (1, 1)
+    assert after_revert["excluded"]["already_blocked"] == 1
+
+
+@pytest.mark.parametrize(("age", "listing_count"), [(6 * HOUR, 1), (6 * HOUR + MINUTE, 2)])
+def test_preview_lists_the_blocks_again_after_six_hours(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    age: timedelta,
+    listing_count: int,
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    listed_at: list[datetime] = []
+    task_ids: list[int] = []
+
+    def plan_second_preview(request: ReceivedRequest) -> None:
+        if request.method == LIST and not listed_at:
+            listed_at.append(clock.time)
+            clock.at(clock.time + MINUTE, lambda: bluesky.block(ALICE))
+            clock.at(
+                clock.time + age - timedelta(seconds=5),
+                lambda: task_ids.append(add_task(ledger, preview(ALICE), clock.time)),
+            )
+
+    bluesky.before_request = plan_second_preview
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + age + 10 * MINUTE)
+
+    assert count_listings(bluesky) == listing_count
+    is_block_known = listing_count == 2
+    assert read_result(ledger, task_ids[0])["accounts_to_block"] == (0 if is_block_known else 1)
+
+
+def test_start_after_a_fast_preview_gives_the_new_count(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    clock.at(NOW + MINUTE, lambda: bluesky.block(BOB))
+    preview_ids: list[int] = []
+    clock.at(
+        NOW + 2 * MINUTE,
+        lambda: preview_ids.append(add_task(ledger, preview(BOB, CAROL), clock.time)),
+    )
+    start_ids: list[int] = []
+    clock.at(
+        NOW + 3 * MINUTE,
+        lambda: start_ids.append(
+            add_task(ledger, StartRequest(job_id=2, expected_count=2), clock.time)
+        ),
+    )
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 4 * MINUTE)
+
+    assert read_result(ledger, preview_ids[0])["accounts_to_block"] == 2
+    error = read_task(ledger, start_ids[0]).error
+    assert error is not None
+    assert (error["name"], error["actual_count"]) == ("unexpected_count", 1)
+    assert list(bluesky.blocks.values()) == [BOB]
 
 
 def test_started_job_uses_the_listing_of_its_task(

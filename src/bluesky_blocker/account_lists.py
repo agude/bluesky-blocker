@@ -32,16 +32,29 @@ def reconcile_ledger(
 
     Raises XrpcError, and changes nothing, if a listing fails.
     """
-    follows = repository.list_records(_FOLLOW_COLLECTION, wait_to_retry, on_page)
+    followed_dids = list_followed_dids(repository, wait_to_retry, on_page)
     # Before the blocks are listed, because the listing misses a block that is written later.
     applied_keys = _read_applied_keys(connection)
     blocks = repository.list_records(BLOCK_COLLECTION, wait_to_retry, on_page)
     with transaction(connection):
         _mark_reverted(connection, applied_keys - {block.key for block in blocks})
     return AccountLists(
-        followed_dids=frozenset(_map_subjects(follows).values()),
+        followed_dids=followed_dids,
         block_records=_map_subjects(blocks),
     )
+
+
+def list_followed_dids(
+    repository: Repository,
+    wait_to_retry: Callable[[XrpcError, int], None],
+    on_page: Callable[[int], None] | None = None,
+) -> frozenset[str]:
+    """List the accounts that the user follows. This is much faster than listing the blocks.
+
+    Raises XrpcError if the listing fails.
+    """
+    follows = repository.list_records(_FOLLOW_COLLECTION, wait_to_retry, on_page)
+    return frozenset(_map_subjects(follows).values())
 
 
 def reconcile_started_jobs(
