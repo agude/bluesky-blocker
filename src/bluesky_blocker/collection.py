@@ -1,0 +1,326 @@
+"""Collect the accounts that the URL of a bsky.app page leads to.
+
+These are the likers and reposters of a post, the followers of a profile, or the members of a
+list. Bluesky's public API gives all of them without a sign-in.
+
+Nothing here reads or changes the ledger.
+"""
+
+import re
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from typing import Any
+
+from bluesky_blocker.candidates import CandidatesError, normalize_account
+from bluesky_blocker.did import DID_PATTERN
+from bluesky_blocker.identity import resolve_handle
+from bluesky_blocker.repository import retry_read
+from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient, XrpcError
+
+_APP_VIEW = "https://public.api.bsky.app"
+# The most that the API allows.
+_PAGE_SIZE = 100
+
+_URL_PATTERN = re.compile(
+    r"https://bsky\.app/profile/(?P<account>[^/?#]+)"
+    r"(?:/(?P<type>post|lists)/(?P<key>[A-Za-z0-9._:~-]{1,512}))?"
+    r"/?(?:[?#].*)?"
+)
+# The API gives this in place of a handle that does not lead back to the account.
+_INVALID_HANDLE = "handle.invalid"
+# Other requests that are not valid have the same error name, so the message must match.
+_NOT_FOUND_MESSAGES = ("Actor not found", "List not found")
+
+# The DID of an account, and its handle if it has a valid one.
+_Profile = tuple[str, str | None]
+
+
+class Relation(StrEnum):
+    """What connects an account to the page."""
+
+    LIKE = "like"
+    REPOST = "repost"
+    FOLLOWER = "follower"
+    MEMBER = "member"
+
+
+class PageType(StrEnum):
+    """The pages that lead to accounts."""
+
+    POST = "post"
+    PROFILE = "profile"
+    LIST = "list"
+
+
+class PageNotFoundError(Exception):
+    """The post, profile, or list does not exist, or Bluesky does not show it any more."""
+
+
+class TooManyAccountsError(Exception):
+    """The page leads to more accounts than allowed."""
+
+    def __init__(self, maximum_count: int) -> None:
+        super().__init__(f"the page leads to more than {maximum_count:,} accounts")
+        self.maximum_count = maximum_count
+
+
+@dataclass(frozen=True, kw_only=True)
+class Page:
+    """A page of bsky.app. `account` is a DID or a handle, and only a profile has no key."""
+
+    type: PageType
+    account: str
+    key: str | None = None
+
+    @property
+    def url(self) -> str:
+        """The address of the page, without anything that a browser or an app added."""
+        profile_url = f"https://bsky.app/profile/{self.account}"
+        match self.type:
+            case PageType.POST:
+                return f"{profile_url}/post/{self.key}"
+            case PageType.LIST:
+                return f"{profile_url}/lists/{self.key}"
+            case PageType.PROFILE:
+                return profile_url
+
+
+@dataclass(frozen=True, kw_only=True)
+class CollectedAccount:
+    """An account, and everything that connects it to the page.
+
+    `handle` is None if the account has no valid one.
+    """
+
+    did: str
+    handle: str | None
+    relations: frozenset[Relation]
+
+
+@dataclass(frozen=True, kw_only=True)
+class CollectedPage:
+    """The accounts that a page leads to, each once. There can be none.
+
+    The page names its account by the DID, because a handle can move to another account.
+    """
+
+    page: Page
+    accounts: tuple[CollectedAccount, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Reader:
+    """How to read the accounts with one relation to a page."""
+
+    page_type: PageType
+    method: str
+    # The parameter that names the page, and the member of the response with the entries.
+    parameter: str
+    entries: str
+    # The member of an entry that describes the account, or None if the entry itself does.
+    profile: str | None
+
+
+_READERS: Mapping[Relation, _Reader] = {
+    Relation.LIKE: _Reader(
+        page_type=PageType.POST,
+        method="app.bsky.feed.getLikes",
+        parameter="uri",
+        entries="likes",
+        profile="actor",
+    ),
+    Relation.REPOST: _Reader(
+        page_type=PageType.POST,
+        method="app.bsky.feed.getRepostedBy",
+        parameter="uri",
+        entries="repostedBy",
+        profile=None,
+    ),
+    Relation.FOLLOWER: _Reader(
+        page_type=PageType.PROFILE,
+        method="app.bsky.graph.getFollowers",
+        parameter="actor",
+        entries="followers",
+        profile=None,
+    ),
+    Relation.MEMBER: _Reader(
+        page_type=PageType.LIST,
+        method="app.bsky.graph.getList",
+        parameter="list",
+        entries="items",
+        profile="subject",
+    ),
+}
+
+
+def parse_page_url(text: str) -> Page:
+    """Return the page that a URL leads to, and ignore a query or a fragment.
+
+    Raises CandidatesError if the text is not the URL of a post, a profile, or a list.
+    """
+    match = _URL_PATTERN.fullmatch(text.strip())
+    account = None if match is None else normalize_account(match["account"])
+    if match is None or account is None:
+        raise CandidatesError(
+            f"{text.strip()!r} is not the address of a post, a profile, or a list on bsky.app"
+        )
+    page_type = {"post": PageType.POST, "lists": PageType.LIST, None: PageType.PROFILE}
+    return Page(type=page_type[match["type"]], account=account, key=match["key"])
+
+
+def check_relations(page: Page, relations: Collection[Relation]) -> None:
+    """Raise CandidatesError if there is no relation, or one that this type of page lacks."""
+    possible = [name for name, reader in _READERS.items() if reader.page_type == page.type]
+    if not relations or not set(relations) <= set(possible):
+        raise CandidatesError(f"choose from these for a {page.type}: {', '.join(possible)}")
+
+
+def collect_accounts(
+    client: XrpcClient,
+    page: Page,
+    relations: Collection[Relation],
+    *,
+    maximum_count: int,
+    wait_to_retry: Callable[[XrpcError, int], None],
+    on_read: Callable[[int], None] | None = None,
+) -> CollectedPage:
+    """Read every account that has one of the relations to a page.
+
+    `wait_to_retry` works as in `Repository.list_records`, for each request. After each part of
+    a list, `on_read` receives the number of accounts so far. It can raise to end the
+    collection.
+
+    Raises CandidatesError if the relations do not fit the page, PageNotFoundError if there is
+    no such page, and TooManyAccountsError as soon as there are more than `maximum_count`
+    accounts. Raises XrpcError or IdentityError if Bluesky keeps failing.
+    """
+    check_relations(page, relations)
+    page = _find_page(client, page, wait_to_retry)
+    handles: dict[str, str | None] = {}
+    found_relations: dict[str, set[Relation]] = {}
+    # In the order of the enumeration, so that the order of the result does not vary.
+    for relation in (relation for relation in Relation if relation in relations):
+        for part in _read_parts(client, page, _READERS[relation], wait_to_retry):
+            for did, handle in part:
+                handles[did] = handle
+                found_relations.setdefault(did, set()).add(relation)
+            if len(handles) > maximum_count:
+                raise TooManyAccountsError(maximum_count)
+            if on_read is not None:
+                on_read(len(handles))
+    return CollectedPage(
+        page=page,
+        accounts=tuple(
+            CollectedAccount(did=did, handle=handle, relations=frozenset(found_relations[did]))
+            for did, handle in handles.items()
+        ),
+    )
+
+
+def _find_page(
+    client: XrpcClient, page: Page, wait_to_retry: Callable[[XrpcError, int], None]
+) -> Page:
+    """Return the page with the DID of its account. Raises PageNotFoundError if it is gone."""
+    did: str | None = page.account
+    if not DID_PATTERN.fullmatch(page.account):
+        did = retry_read(lambda: resolve_handle(client, page.account), wait_to_retry)
+    if did is None:
+        raise PageNotFoundError(f"nobody has the handle {page.account}")
+    page = replace(page, account=did)
+    # For a post that is gone, the API returns no likers instead of an error.
+    if page.type == PageType.POST and not retry_read(
+        lambda: _is_post_shown(client, page), wait_to_retry
+    ):
+        raise _make_not_found_error(page)
+    return page
+
+
+def _is_post_shown(client: XrpcClient, page: Page) -> bool:
+    method = "app.bsky.feed.getPosts"
+    result = client.query(_APP_VIEW, method, {"uris": _name_page(page)})
+    posts = result.body.get("posts")
+    if not isinstance(posts, list):
+        raise UncertainError(f"{method}: the response has no list of posts", result.limit)
+    return bool(posts)
+
+
+def _read_parts(
+    client: XrpcClient,
+    page: Page,
+    reader: _Reader,
+    wait_to_retry: Callable[[XrpcError, int], None],
+) -> Iterator[list[_Profile]]:
+    """Read the accounts with one relation to a page, in parts of at most 100.
+
+    Bluesky leaves out hidden accounts, so a part that is short or empty is not the last one.
+    An account can be in two parts, because the list can change between them.
+    """
+    cursors: list[str] = []
+    while True:
+        part, cursor = retry_read(lambda: _read_part(client, page, reader, cursors), wait_to_retry)
+        yield part
+        if cursor is None:
+            return
+        cursors.append(cursor)
+
+
+def _read_part(
+    client: XrpcClient, page: Page, reader: _Reader, cursors: Sequence[str]
+) -> tuple[list[_Profile], str | None]:
+    """Return the part after the last of these cursors, and the next cursor, if any."""
+    parameters: dict[str, str | int] = {reader.parameter: _name_page(page), "limit": _PAGE_SIZE}
+    if cursors:
+        parameters["cursor"] = cursors[-1]
+    try:
+        result = client.query(_APP_VIEW, reader.method, parameters)
+    except RejectedError as error:
+        if (error.message or "").startswith(_NOT_FOUND_MESSAGES):
+            raise _make_not_found_error(page) from error
+        raise
+    try:
+        profiles = _parse_profiles(result.body, reader)
+        cursor = result.body.get("cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise ValueError("the cursor is not text")
+        # Otherwise, the reading would never end.
+        if cursor in cursors:
+            raise ValueError("the cursor leads back to an earlier part")
+    except ValueError as error:
+        raise UncertainError(f"{reader.method}: {error}", result.limit) from error
+    # An empty cursor also means that nothing follows.
+    return profiles, cursor or None
+
+
+def _parse_profiles(body: dict[str, Any], reader: _Reader) -> list[_Profile]:
+    entries = body.get(reader.entries)
+    if not isinstance(entries, list):
+        raise ValueError(f"the response has no list of {reader.entries}")
+    return [_parse_profile(entry, reader.profile) for entry in entries]
+
+
+def _parse_profile(entry: object, member: str | None) -> _Profile:
+    if member is not None:
+        entry = entry.get(member) if isinstance(entry, dict) else None
+    did = entry.get("did") if isinstance(entry, dict) else None
+    if not isinstance(entry, dict) or not isinstance(did, str) or not DID_PATTERN.fullmatch(did):
+        raise ValueError("an entry has no valid DID")
+    handle = entry.get("handle")
+    if not isinstance(handle, str) or handle == _INVALID_HANDLE:
+        return did, None
+    return did, normalize_account(handle)
+
+
+def _name_page(page: Page) -> str:
+    """Return the name that the API has for a page: a DID, or the URI of a record."""
+    match page.type:
+        case PageType.POST:
+            return f"at://{page.account}/app.bsky.feed.post/{page.key}"
+        case PageType.LIST:
+            return f"at://{page.account}/app.bsky.graph.list/{page.key}"
+        case PageType.PROFILE:
+            return page.account
+
+
+def _make_not_found_error(page: Page) -> PageNotFoundError:
+    return PageNotFoundError(f"Bluesky does not show the {page.type} {page.url}")

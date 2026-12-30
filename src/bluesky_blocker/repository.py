@@ -7,8 +7,9 @@ began, and it can include one that has been deleted since.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import pairwise
-from typing import Any
+from typing import Any, TypeVar
 
 from bluesky_blocker.limits import LimitHeaders
 from bluesky_blocker.xrpc import (
@@ -26,6 +27,8 @@ MAXIMUM_PAGE_FAILURES = 5
 
 # The most that the PDS allows.
 _PAGE_SIZE = 100
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,17 +104,10 @@ class Repository:
         """
         records: list[Record] = []
         cursor: str | None = None
-        failure_count = 0
         while True:
-            try:
-                page, cursor = self._read_page(collection, cursor, records[-1:])
-            except XrpcError as error:
-                failure_count += 1
-                if failure_count == MAXIMUM_PAGE_FAILURES:
-                    raise
-                wait_to_retry(error, failure_count)
-                continue
-            failure_count = 0
+            page, cursor = retry_read(
+                partial(self._read_page, collection, cursor, records[-1:]), wait_to_retry
+            )
             # Neither a short page nor a cursor shows whether more records follow.
             if not page:
                 return records
@@ -193,6 +189,23 @@ class Repository:
         if parent != f"at://{self._did}/{collection}" or not key:
             raise ValueError("a record is not in the requested collection")
         return Record(key=key, value=item["value"])
+
+
+def retry_read(read: Callable[[], _T], wait_to_retry: Callable[[XrpcError, int], None]) -> _T:
+    """Read again after each failure, up to `MAXIMUM_PAGE_FAILURES` times in all.
+
+    `wait_to_retry` receives the error and the number of failures so far. It waits, or raises
+    the error to give up earlier.
+    """
+    failure_count = 0
+    while True:
+        try:
+            return read()
+        except XrpcError as error:
+            failure_count += 1
+            if failure_count == MAXIMUM_PAGE_FAILURES:
+                raise
+            wait_to_retry(error, failure_count)
 
 
 def _describe_write(write: BlockCreate | BlockDelete) -> dict[str, object]:

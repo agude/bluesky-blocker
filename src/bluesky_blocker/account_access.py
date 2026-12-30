@@ -6,7 +6,6 @@ This module makes no writes to Bluesky. The worker has its own sign-in and its o
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
-from typing import TypeVar
 
 from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.clock import Clock
@@ -16,17 +15,15 @@ from bluesky_blocker.oauth import NotSignedInError
 from bluesky_blocker.operations import CurrentLists
 from bluesky_blocker.repository import (
     BLOCK_COLLECTION,
-    MAXIMUM_PAGE_FAILURES,
     Record,
     Repository,
+    retry_read,
 )
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
 
 # Progress is shown each time the count passes another multiple of this many records.
 _PROGRESS_INTERVAL = 1_000
-
-_T = TypeVar("_T")
 
 
 class AccountAccess:
@@ -47,7 +44,7 @@ class AccountAccess:
 
     def find_did(self, handle: str) -> str | None:
         """Return the DID of a handle, or None if nobody has the handle."""
-        return self._retry_lookup(lambda: resolve_handle(self._client, handle))
+        return retry_read(lambda: resolve_handle(self._client, handle), self._wait_to_retry)
 
     def list_current(self) -> CurrentLists:
         """List the follows and blocks of the ledger's account, and mark the blocks that are gone.
@@ -76,23 +73,11 @@ class AccountAccess:
             raise NotSignedInError(
                 "the ledger has no account yet. Run `bluesky-blocker sign-in HANDLE` first"
             )
-        pds = self._retry_lookup(lambda: find_pds(self._client, did))
+        pds = retry_read(lambda: find_pds(self._client, did), self._wait_to_retry)
         # Read the time before the first request. A record written during the listing may be
         # missed, so the time must not be later than the listing.
         began_at = self._clock.now()
         return Repository(self._client, pds, did), began_at
-
-    def _retry_lookup(self, lookup: Callable[[], _T]) -> _T:
-        """Call a lookup again after each XrpcError, and raise the error at the listing's limit."""
-        failure_count = 0
-        while True:
-            try:
-                return lookup()
-            except XrpcError as error:
-                failure_count += 1
-                if failure_count == MAXIMUM_PAGE_FAILURES:
-                    raise
-                self._wait_to_retry(error, failure_count)
 
     def _wait_to_retry(self, error: XrpcError, failure_count: int) -> None:
         # A rate limit can last an hour, so it ends the command rather than a wait.

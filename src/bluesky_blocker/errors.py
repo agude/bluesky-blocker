@@ -6,6 +6,7 @@ A program decides by the name. The message is for people, and its wording can ch
 import sqlite3
 
 from bluesky_blocker.candidates import CandidatesError
+from bluesky_blocker.collection import PageNotFoundError, TooManyAccountsError
 from bluesky_blocker.config import SettingsError
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import (
@@ -41,6 +42,8 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (JobError, "job_refused"),
     (CandidatesError, "invalid_input"),
     (UnicodeDecodeError, "invalid_input"),
+    (PageNotFoundError, "page_not_found"),
+    (TooManyAccountsError, "too_many_accounts"),
     (SettingsError, "invalid_settings"),
     (LedgerError, "wrong_ledger"),
     (sqlite3.OperationalError, "ledger_unavailable"),
@@ -67,6 +70,8 @@ def make_error_document(error: Exception) -> dict[str, object]:
             document["actual_count"] = error.actual_count
         case JobTooLargeError():
             document["actual_count"] = error.actual_count
+            document["maximum_count"] = error.maximum_count
+        case TooManyAccountsError():
             document["maximum_count"] = error.maximum_count
         case RateLimitedError(limit=limit) if limit is not None:
             document["retry_at"] = limit.reset_at.isoformat()
