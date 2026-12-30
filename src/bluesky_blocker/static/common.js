@@ -84,19 +84,19 @@ export function formatTime(text) {
 }
 
 /**
- * Run an action for a button, which is off until the action ends.
+ * Run an action for some buttons, which are off until the action ends.
  *
  * Two quick taps must not send a request twice. An error is shown in `problem`.
  */
-export async function runAction(button, problem, action) {
-  button.disabled = true;
+export async function runAction(buttons, problem, action) {
+  for (const button of buttons) button.disabled = true;
   show(problem, null);
   try {
     await action();
   } catch (error) {
     show(problem, `${error.message}.`);
   } finally {
-    button.disabled = false;
+    for (const button of buttons) button.disabled = false;
   }
 }
 

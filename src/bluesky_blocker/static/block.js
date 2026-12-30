@@ -91,7 +91,7 @@ const refresh = keepFresh(async () => {
 urlInput.addEventListener("input", showChoices);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  runAction(find("find"), find("collect-problem"), startSearch);
+  runAction([find("find")], find("collect-problem"), startSearch);
 });
 // After a reload, a browser can fill in the last address.
 showChoices();

@@ -85,21 +85,15 @@ def test_page_has_every_file_and_element_that_it_uses(page: str) -> None:
 
 
 def test_job_page_has_a_button_for_each_action() -> None:
-    script = ASSETS["job.js"][0].decode()
-    actions = re.findall(
-        r"^  (?:async )?(\w+)(?:\(\)|:)", script.partition("const ACTIONS")[2], re.M
+    actions = {"start", "discard", "stop", "resume", "undo"}
+    logic = (
+        ASSETS["logic.js"][0].decode().partition("function listActions")[2].partition("\n}\n")[0]
     )
+    table = ASSETS["job.js"][0].decode().partition("const ACTIONS")[2].partition("\n};\n")[0]
 
-    assert set(actions) >= {"start", "discard", "stop", "resume", "undo"}
-    assert set(re.findall(r'<button id="(\w+)"', pages.JOB_PAGE)) == {
-        "start",
-        "discard",
-        "stop",
-        "resume",
-        "undo",
-        "more",
-        "yes",
-    }
+    assert set(re.findall(r'"(start|discard|stop|resume|undo)"', logic)) == actions
+    assert set(re.findall(r"^  (?:async )?(\w+)(?:\(\)|:)", table, re.M)) == actions
+    assert actions <= set(re.findall(r'<button id="(\w+)"', pages.JOB_PAGE))
 
 
 def test_problem_cannot_change_the_page() -> None:

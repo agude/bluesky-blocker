@@ -119,7 +119,7 @@ export function showAccounts(jobId, onChange) {
     return newJob.status === "preview" && !haveSameCounts(shownCounts, countAccounts(newJob));
   }
 
-  moreButton.addEventListener("click", () => runAction(moreButton, problem, readMore));
+  moreButton.addEventListener("click", () => runAction([moreButton], problem, readMore));
 
   return {
     /** Read this before the job is read, and pass it to `update`. */
@@ -156,7 +156,7 @@ function makeRow(firstItem, problem, change) {
   const note = make("div", { className: "quiet small" });
   const button = make("button", { type: "button" });
   button.addEventListener("click", () => {
-    runAction(button, problem, () => change(did, findChange(item).choice));
+    runAction([button], problem, () => change(did, findChange(item).choice));
   });
   const title = did === null ? name : makeLink(`https://bsky.app/profile/${did}`, "");
   if (did !== null) title.append(name);

@@ -13,6 +13,7 @@ import {
 import {
   askToStart,
   countChanges,
+  countProgress,
   describeJob,
   describeJobTask,
   describeObstacle,
@@ -39,7 +40,10 @@ const ACTIONS = {
   },
   async discard() {
     const question = "Discard this? Nothing was changed yet, and you can make it again.";
-    if (await confirm(question, "Discard")) await callApi(`jobs/${jobId}/cancel`, {});
+    // Another browser can have started the job during the question. Then it must go on.
+    if (await confirm(question, "Discard")) {
+      await callApi(`jobs/${jobId}/cancel`, { only_preview: true });
+    }
   },
   stop: () => callApi(`jobs/${jobId}/cancel`, {}),
   resume: () => callApi(`jobs/${jobId}/resume`, {}),
@@ -61,7 +65,8 @@ function showJob(jobs) {
   if (job.finish_estimate !== null) state.push(`Ends at about ${formatTime(job.finish_estimate)}`);
   if (job.error !== null) state.push(job.error);
   show(find("state"), `${state.join(". ")}.`);
-  replaceContent(find("progress"), ...(job.started_at === null ? [] : [makeProgress(job)]));
+  const hasProgress = job.started_at !== null && countProgress(job).total > 0;
+  replaceContent(find("progress"), ...(hasProgress ? [makeProgress(job)] : []));
 
   const undo = findUndo(job, jobs);
   find("undo-link").hidden = undo === null;
@@ -78,10 +83,11 @@ function confirm(question, answer) {
   const dialog = find("confirm");
   find("question").textContent = question;
   find("yes").textContent = answer;
-  dialog.returnValue = "no";
   dialog.showModal();
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"), { once: true });
+    // A browser can hold back the event of the dialog until it draws the page again.
+    find("yes").onclick = () => resolve(true);
+    dialog.onclose = () => resolve(false);
   });
 }
 
@@ -114,10 +120,12 @@ const refresh = keepFresh(async () => {
   return isActive(job) ? 10 : 60;
 }, find("refresh-problem"));
 
+// All of them are off during an action, because two actions at once would contradict each other.
+const buttons = Object.keys(ACTIONS).map(find);
 for (const [name, act] of Object.entries(ACTIONS)) {
   const button = find(name);
   button.addEventListener("click", () => {
-    runAction(button, find("action-problem"), async () => {
+    runAction(buttons, find("action-problem"), async () => {
       try {
         await act();
       } finally {

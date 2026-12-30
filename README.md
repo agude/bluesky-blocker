@@ -259,7 +259,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | `POST /api/collections` | `collect`, as a task | `url`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
 | `POST /api/jobs/JOB/choices` | `select`, `deselect`, `clear-choice` | `dids`, and `choice`: `selected`, `deselected`, or null |
 | `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count` |
-| `POST /api/jobs/JOB/cancel` | `cancel JOB` | |
+| `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |
 | `POST /api/jobs/JOB/resume` | `resume JOB`, as a task | |
 | `POST /api/jobs/JOB/revert` | `revert JOB`, as a task | `post_url`, `include_overlapping` |
 | `GET /health` | None. It needs no token, and says only that the service answers | |

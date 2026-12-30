@@ -415,15 +415,19 @@ def start_job(
         )
 
 
-def cancel_job(connection: sqlite3.Connection, job_id: int, now: datetime) -> JobStatus:
+def cancel_job(
+    connection: sqlite3.Connection, job_id: int, now: datetime, *, only_preview: bool = False
+) -> JobStatus:
     """Cancel a job, and return its new status.
 
     A job with items in flight is only cancelling until `finish_cancellation` runs.
 
-    Raises UnknownJobError, or JobStateError if the job is already cancelled or finished.
+    Raises UnknownJobError, or JobStateError if the job is already cancelled or finished. With
+    `only_preview`, that also happens if it has started, for a caller that did not know of it.
     """
     with transaction(connection):
-        require_status(connection, job_id, JobStatus.PREVIEW, JobStatus.QUEUED, JobStatus.RUNNING)
+        started = () if only_preview else (JobStatus.QUEUED, JobStatus.RUNNING)
+        require_status(connection, job_id, JobStatus.PREVIEW, *started)
         has_items_in_flight = connection.execute(
             "SELECT 1 FROM items WHERE job_id = ? AND status = 'in_flight' LIMIT 1", (job_id,)
         ).fetchone()

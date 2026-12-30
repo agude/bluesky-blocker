@@ -484,9 +484,12 @@ def _choose(call: _Call) -> Document:
 
 
 def _cancel(call: _Call) -> Document:
-    _check_names(call.body, set())
+    _check_names(call.body, {"only_preview"})
+    only_preview = call.body.get("only_preview", False)
+    if not isinstance(only_preview, bool):
+        raise CandidatesError("only_preview has the wrong type")
     job_id = call.path["job_id"]
-    status = cancel_job(call.connection, job_id, call.clock.now())
+    status = cancel_job(call.connection, job_id, call.clock.now(), only_preview=only_preview)
     return make_job_status_document(job_id, status)
 
 

@@ -75,6 +75,8 @@ button:disabled { opacity: 0.55; cursor: default; }
   background: var(--surface);
 }
 .notice { background: var(--notice); }
+dialog.card { max-width: min(26rem, calc(100vw - 2rem)); margin: auto; color: var(--text); }
+dialog::backdrop { background: rgb(0 0 0 / 0.45); }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
 
 label { display: block; }

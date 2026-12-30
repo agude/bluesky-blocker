@@ -301,6 +301,21 @@ def test_cancelled_job_is_resumed(api: Api, ledger: sqlite3.Connection) -> None:
     assert (task["operation"], task["request"]) == ("resume", {"job_id": 1})
 
 
+def test_discarding_a_preview_does_not_stop_a_job(api: Api, ledger: sqlite3.Connection) -> None:
+    """Another browser can start the job before a person confirms."""
+    for _ in range(2):
+        preview_accounts(ledger, [NamedAccount(did=ALICE)], NO_LISTS, NOW)
+    ledger.execute("UPDATE jobs SET status = 'queued', started_at = 1 WHERE id = 1")
+
+    refused = api.send("POST", "/api/jobs/1/cancel", json={"only_preview": True})
+
+    assert (refused.status_code, read_error_name(refused)) == (409, "wrong_job_state")
+    assert (
+        api.post("/api/jobs/2/cancel", {"only_preview": True}, status=200)["status"] == "cancelled"
+    )
+    assert api.post("/api/jobs/1/cancel", status=200)["status"] == "cancelled"
+
+
 # Refused requests
 
 
@@ -319,6 +334,7 @@ def test_cancelled_job_is_resumed(api: Api, ledger: sqlite3.Connection) -> None:
         ("/api/jobs/1/start", {"expected_count": True}),
         ("/api/jobs/1/start", {"expected_count": 1, "job_id": 2}),
         ("/api/jobs/1/cancel", {"job_id": 2}),
+        ("/api/jobs/1/cancel", {"only_preview": 1}),
         ("/api/jobs/1/choices", {}),
         ("/api/jobs/1/choices", {"dids": [ALICE]}),
         ("/api/jobs/1/choices", {"dids": [], "choice": None}),

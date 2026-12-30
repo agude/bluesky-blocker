@@ -37,6 +37,7 @@ export function splitDescription(description) {
 export function describeJob(job, jobs) {
   if (job.action === "revert") {
     const target = jobs.find((candidate) => candidate.job_id === job.target_job_id);
+    if (target === undefined) return { title: `Undo job ${job.target_job_id}`, url: null };
     const { title, url } = describeJob(target, jobs);
     return { title: `Undo: ${title}`, url };
   }
@@ -219,6 +220,10 @@ export function countChanges(job) {
 export function askToStart(job) {
   const accounts = countWords(countChanges(job), "account");
   if (job.action === "revert") {
+    if (countChanges(job) === 0) {
+      const question = "Undo the job? This unblocks nobody, because no block belongs to it alone.";
+      return { question, answer: "Undo the job" };
+    }
     const question = `Unblock ${accounts}? An account that another job blocks too stays blocked.`;
     return { question, answer: `Unblock ${accounts}` };
   }
@@ -247,15 +252,19 @@ const STATUS_WORDS = {
 
 /** Say how far a job is, without the time at which it may end. */
 export function describeState(job) {
-  const { applied, reverted } = job.counts;
+  const { pending, applied, failed, reverted } = job.counts;
   if (job.status === "preview") {
     const count = countChanges(job);
     if (count === null) return "Not started. Discard it, and undo the job again";
+    if (job.action === "revert" && count === 0) {
+      return "Not started. It would unblock nobody, because no block belongs to the job alone";
+    }
     const verb = job.action === "block" ? "block" : "unblock";
     return `Not started. It would ${verb} ${countWords(count, "account")}`;
   }
   if (job.started_at === null) return "Discarded";
-  if (job.action === "block" && !isActive(job) && applied === 0 && reverted > 0) {
+  const isSettled = !isActive(job) && pending === 0 && failed === 0;
+  if (job.action === "block" && isSettled && applied === 0 && reverted > 0) {
     return "Undone. None of its blocks is left";
   }
   const { done, total } = countProgress(job);
@@ -273,6 +282,13 @@ export function findUndo(job, jobs) {
   return jobs.findLast((other) => other.target_job_id === job.job_id && isOpen(other)) ?? null;
 }
 
+/** Say whether the server would let an undo go on. Only one can run, and not while its job runs. */
+function isTargetReady(undo, jobs) {
+  const target = jobs.find((other) => other.job_id === undo.target_job_id);
+  if (target === undefined || isActive(target)) return false;
+  return !jobs.some((other) => other.target_job_id === target.job_id && isActive(other));
+}
+
 /**
  * Return what a person can do with a job now: start, discard, stop, resume, or undo.
  *
@@ -280,11 +296,19 @@ export function findUndo(job, jobs) {
  */
 export function listActions(job, jobs, task) {
   if (task?.status === "pending") return [];
-  if (job.status === "preview") return countChanges(job) > 0 ? ["start", "discard"] : ["discard"];
+  if (job.status === "preview") {
+    // An undo without a block to delete still matters. It leaves the blocks to the other jobs.
+    const canStart =
+      job.action === "block"
+        ? countChanges(job) > 0
+        : countChanges(job) !== null && isTargetReady(job, jobs);
+    return canStart ? ["start", "discard"] : ["discard"];
+  }
   if (job.status === "queued" || job.status === "running") return ["stop"];
   if (job.started_at === null || job.status === "cancelling") return [];
 
-  const canChange = findUndo(job, jobs) === null;
+  const canChange =
+    job.action === "block" ? findUndo(job, jobs) === null : isTargetReady(job, jobs);
   const actions = [];
   const hasStopped = job.status === "cancelled" || job.status === "failed";
   const itemsLeft = job.counts.pending + job.counts.failed;

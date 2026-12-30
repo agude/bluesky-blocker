@@ -129,7 +129,8 @@ test("a job has a title, and a link only to bsky.app", () => {
   const title = "Likers and reposters of a post";
   assert.deepEqual(logic.describeJob(PREVIEW, []), { title, url: POST });
   assert.deepEqual(logic.describeJob(UNDO, [DONE, UNDO]), { title: `Undo: ${title}`, url: POST });
-  for (const description of ["see https://evil.example/", "javascript:alert(1)", null]) {
+  assert.equal(logic.describeJob(UNDO, []).title, "Undo job 1");
+  for (const description of ["https://evil.example/", "all of https://bsky.app/search", "javascript:x", null]) {
     assert.equal(logic.describeJob({ ...PREVIEW, description }, []).url, null);
   }
   assert.equal(logic.describeJob({ ...PREVIEW, description: null }, []).title, "A list of accounts");
@@ -163,8 +164,7 @@ test("a job offers only what the server would accept", () => {
   const stopped = { ...DONE, status: "cancelled", counts: { ...COUNTS, applied: 1, pending: 2 } };
   assert.deepEqual(actions(PREVIEW), ["start", "discard"]);
   assert.deepEqual(actions({ ...PREVIEW, counts: COUNTS }), ["discard"]);
-  assert.deepEqual(actions(UNDO), ["start", "discard"]);
-  assert.deepEqual(actions({ ...UNDO, blocks_to_delete: null }), ["discard"]);
+  assert.deepEqual(actions({ ...DONE, status: "queued" }), ["stop"]);
   assert.deepEqual(actions({ ...DONE, status: "running" }), ["stop"]);
   assert.deepEqual(actions({ ...DONE, status: "cancelling" }), []);
   assert.deepEqual(actions(stopped), ["resume", "undo"]);
@@ -172,11 +172,33 @@ test("a job offers only what the server would accept", () => {
   // Nothing is left to undo, and a discarded preview never did anything.
   assert.deepEqual(actions({ ...DONE, counts: { ...COUNTS, reverted: 3 } }), []);
   assert.deepEqual(actions({ ...PREVIEW, status: "cancelled" }), []);
-  assert.deepEqual(actions({ ...UNDO, status: "completed", started_at: "x" }), []);
+});
+
+test("an undo goes on only while its job is at rest", () => {
+  const actions = (undo, ...others) => logic.listActions(undo, [...others, undo], null);
+  const stopped = { ...UNDO, status: "failed", started_at: "x", counts: { ...COUNTS, failed: 1 } };
+  assert.deepEqual(actions(UNDO, DONE), ["start", "discard"]);
+  assert.deepEqual(actions(stopped, DONE), ["resume"]);
+  assert.deepEqual(actions({ ...stopped, status: "completed" }, DONE), []);
+  // It has no block to delete, but the blocks then belong to the other jobs.
+  assert.deepEqual(actions({ ...UNDO, blocks_to_delete: 0 }, DONE), ["start", "discard"]);
+  assert.match(logic.askToStart({ ...UNDO, blocks_to_delete: 0 }).question, /unblocks nobody/);
+  assert.deepEqual(actions({ ...UNDO, blocks_to_delete: null }, DONE), ["discard"]);
+  for (const others of [
+    [],
+    [{ ...DONE, status: "running" }],
+    [DONE, { ...UNDO, job_id: 3, status: "queued" }],
+  ]) {
+    assert.deepEqual(actions(UNDO, ...others), ["discard"]);
+    assert.deepEqual(actions(stopped, ...others), []);
+  }
 });
 
 test("a job with an open undo or a waiting task offers nothing else", () => {
   assert.equal(logic.findUndo(DONE, [DONE, UNDO]), UNDO);
+  for (const status of ["queued", "running", "cancelling"]) {
+    assert.deepEqual(logic.listActions(DONE, [DONE, { ...UNDO, status }], null), []);
+  }
   assert.deepEqual(logic.listActions(DONE, [DONE, UNDO], null), []);
   const discarded = { ...UNDO, status: "cancelled" };
   assert.equal(logic.findUndo(DONE, [DONE, discarded]), null);
@@ -215,6 +237,8 @@ test("the list has each job once, the newest first, without the discarded ones",
 test("the state of a job is in words", () => {
   assert.equal(logic.describeState(DONE), "Finished, 3 of 3 done");
   assert.match(logic.describeState({ ...DONE, counts: { ...COUNTS, reverted: 3 } }), /^Undone/);
+  const partly = { ...DONE, status: "cancelled", counts: { ...COUNTS, reverted: 3, pending: 2 } };
+  assert.equal(logic.describeState(partly), "Stopped, 3 of 5 done");
   assert.equal(logic.describeState({ ...PREVIEW, status: "cancelled" }), "Discarded");
   assert.match(logic.describeState({ ...UNDO, blocks_to_delete: null }), /undo the job again/);
 });
