@@ -1,5 +1,6 @@
 """Tests for the SQLite ledger."""
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -142,9 +143,11 @@ def test_unknown_schema_version_is_refused(path: Path, statement: str, version: 
 
 
 def read_schema(connection: sqlite3.Connection) -> list[tuple[str, str]]:
-    return connection.execute(
+    """Return the statement of each table and index, without the space that means nothing."""
+    rows = connection.execute(
         "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
-    ).fetchall()
+    )
+    return [(name, re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.split()))) for name, sql in rows]
 
 
 @pytest.mark.parametrize("version", [1, 2])

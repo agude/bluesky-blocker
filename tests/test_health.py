@@ -5,8 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from bluesky_blocker.clock import to_microseconds
-from bluesky_blocker.health import LONGEST_SILENCE, describe_silence
-from bluesky_blocker.worker import HEARTBEAT_FILE
+from bluesky_blocker.health import HEARTBEAT_FILE, LONGEST_SILENCE, describe_silence
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 MICROSECOND = timedelta(microseconds=1)

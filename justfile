@@ -151,6 +151,9 @@ package-check: build
         exit 1
     fi
     "$scratch/venv/bin/bluesky-blocker" --help >/dev/null
+    # The command line works without the extra, and the website needs nothing else than it.
+    uv pip install --quiet --python "$scratch/venv/bin/python" "${wheels[0]}[web]"
+    "$scratch/venv/bin/python" -I -c 'import bluesky_blocker.web'
     echo "package-check: ${wheels[0]#dist/} installs and reports version $installed"
 
 # Bump the version, then commit and tag it. Does not push.

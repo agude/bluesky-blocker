@@ -39,13 +39,13 @@ from bluesky_blocker.config import (
     read_settings,
 )
 from bluesky_blocker.exclusions import Exclusion
-from bluesky_blocker.health import LONGEST_SILENCE
+from bluesky_blocker.health import HEARTBEAT_FILE, LONGEST_SILENCE
 from bluesky_blocker.jobs import JobItem, UnknownJobError, list_items, summarize_job
 from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
-from bluesky_blocker.worker import HEARTBEAT_FILE, LEDGER_FILE, Worker, hold_worker_lock
+from bluesky_blocker.worker import LEDGER_FILE, Worker, hold_worker_lock
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"

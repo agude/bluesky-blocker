@@ -17,6 +17,9 @@ those callers, not for a person at a terminal:
 - Safe behavior is the default. Turning a protection off takes an explicit
   argument, applies to one job, and is stored in the ledger.
 
+Only `web.py` may import Starlette or uvicorn, because the command line works without the `web`
+extra.
+
 ## Commands
 
 Use the `just` recipes. CI calls the same recipes, so a local pass predicts a

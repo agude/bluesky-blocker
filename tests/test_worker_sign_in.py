@@ -595,7 +595,10 @@ def test_app_password_is_used_only_without_a_sign_in(
     job_id = start(ledger, ALICE)
     worker = make_worker(tmp_path, server, clock, app_password=bluesky.app_password)
     errors = watch_worker_error(clock, ledger, NOW + HOUR)
-    clock.at(NOW + 2 * HOUR, lambda: disconnect_account(session_file, server.make_client(), clock))
+    clock.at(
+        NOW + 2 * HOUR,
+        lambda: disconnect_account(ledger, session_file, server.make_client(), clock),
+    )
     sign_in_counts: list[int] = []
     clock.at(NOW + HOUR, lambda: sign_in_counts.append(len(find_requests(bluesky, SIGN_IN))))
 

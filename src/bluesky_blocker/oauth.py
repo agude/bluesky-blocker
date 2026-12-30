@@ -66,6 +66,14 @@ class Account:
 
 
 @dataclass(frozen=True, kw_only=True)
+class SignIn:
+    """Who is signed in and until when, without the tokens. It is of no use after `ends_at`."""
+
+    account: Account
+    ends_at: datetime
+
+
+@dataclass(frozen=True, kw_only=True)
 class OAuthSession:
     """The right to create and delete blocks of an account, until the session ends."""
 
@@ -84,6 +92,11 @@ class OAuthSession:
     def ends_at(self) -> datetime:
         """The time from which the user has to sign in again, whatever the program does."""
         return self.ended_at or self.started_at + _SESSION_LIFETIME
+
+    @property
+    def sign_in(self) -> SignIn:
+        """What everybody may know about this session."""
+        return SignIn(account=self.account, ends_at=self.ends_at)
 
 
 @dataclass(frozen=True, kw_only=True)

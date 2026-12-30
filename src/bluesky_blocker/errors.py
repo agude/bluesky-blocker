@@ -5,6 +5,7 @@ A program decides by the name. The message is for people, and its wording can ch
 
 import sqlite3
 
+from bluesky_blocker.api_tokens import TokenNameError, UnknownTokenError
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.collection import NoAccountsError, PageNotFoundError, TooManyAccountsError
 from bluesky_blocker.config import SettingsError
@@ -29,11 +30,16 @@ class NoTerminalError(Exception):
     """A command that needs a person was run without a terminal."""
 
 
+class WebNotInstalledError(Exception):
+    """The package was installed without the parts that only the website needs."""
+
+
 # A subclass comes before its base class, because the first match gives the name.
 _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (UnknownTaskError, "unknown_task"),
     (UnknownJobError, "unknown_job"),
     (UnknownAccountError, "unknown_account"),
+    (UnknownTokenError, "unknown_token"),
     (UnknownPostError, "unknown_post"),
     (JobStateError, "wrong_job_state"),
     (UnexpectedCountError, "unexpected_count"),
@@ -42,6 +48,8 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (JobError, "job_refused"),
     (CandidatesError, "invalid_input"),
     (UnicodeDecodeError, "invalid_input"),
+    (TokenNameError, "invalid_input"),
+    (WebNotInstalledError, "web_not_installed"),
     (PageNotFoundError, "page_not_found"),
     (NoAccountsError, "no_accounts"),
     (TooManyAccountsError, "too_many_accounts"),

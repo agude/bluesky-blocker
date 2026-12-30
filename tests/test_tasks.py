@@ -27,7 +27,7 @@ from bluesky_blocker.operations import (
     RevertRequest,
     StartRequest,
 )
-from bluesky_blocker.tasks import Task, add_task, carry_out_task, read_task
+from bluesky_blocker.tasks import Task, add_task, carry_out_task, list_tasks, read_task
 from bluesky_blocker.worker import LEDGER_FILE, Worker
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -673,6 +673,13 @@ def test_outage_while_collecting_fails_only_its_task(
     ("request_to_refuse", "error_type"),
     [
         (PreviewRequest(text="{}"), CandidatesError),
+        (PreviewRequest(text="[" * 200_000), CandidatesError),
+        # Half of a surrogate pair. SQLite cannot store it, and the worker would end each time.
+        (
+            PreviewRequest(text=CANDIDATES_FILE.read_text().replace("synthetic", "\\ud800")),
+            CandidatesError,
+        ),
+        (RevertRequest(job_id=1, post_url="\ud800"), CandidatesError),
         (preview("not an account"), CandidatesError),
         (CollectRequest(url="https://example.com/", likers=True), CandidatesError),
         (CollectRequest(url=POST_URL), CandidatesError),
@@ -681,7 +688,19 @@ def test_outage_while_collecting_fails_only_its_task(
         (ResumeRequest(job_id=1), JobStateError),
         (RevertRequest(job_id=1), JobStateError),
     ],
-    ids=["file", "list", "url", "no-kind", "wrong-kind", "start", "resume", "revert"],
+    ids=[
+        "file",
+        "deep-file",
+        "surrogate-in-file",
+        "surrogate",
+        "list",
+        "url",
+        "no-kind",
+        "wrong-kind",
+        "start",
+        "resume",
+        "revert",
+    ],
 )
 def test_request_that_would_fail_anyway_is_not_added(
     ledger: sqlite3.Connection, request_to_refuse: Request, error_type: type[Exception]
@@ -696,12 +715,39 @@ def test_request_that_would_fail_anyway_is_not_added(
     assert ledger.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
 
 
+def test_newest_tasks_are_listed_with_all_that_wait(ledger: sqlite3.Connection) -> None:
+    for minute in range(4):
+        add_task(ledger, preview(ALICE), NOW + minute * MINUTE)
+    ledger.execute(
+        "UPDATE tasks SET status = 'done', arguments = NULL, result = '{}', finished_at = 1 WHERE id > 1"
+    )
+
+    assert [task.task_id for task in list_tasks(ledger, 2)] == [4, 3, 1]
+
+
+def test_finished_task_still_says_what_was_asked_for(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """A person who opens the website later must see which page a task was for."""
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    task_id = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    task = read_task(ledger, task_id)
+    assert task.status == "done"
+    assert task.request is not None
+    assert (task.request["url"], task.request["likers"]) == (POST_URL, True)
+
+
 def test_new_task_is_pending(ledger: sqlite3.Connection) -> None:
     task_id = add_task(ledger, preview(ALICE), NOW)
 
     assert read_task(ledger, task_id) == Task(
         task_id=task_id,
         operation="preview",
+        # The list itself can be long, and it is in the job at the end.
+        request={"is_plain_list": True, "include_followed": False},
         status=read_task(ledger, task_id).status,
         result=None,
         error=None,

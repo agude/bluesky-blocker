@@ -151,8 +151,10 @@ with `items`, because another program can also give several blocks one time.
 | `cancel JOB` | Stop a job. The blocks that it has made stay |
 | `resume JOB` | Continue a cancelled or failed job |
 | `revert JOB` | Save a preview that would undo a job |
-| `task TASK` | Show the result of a command that ran with `--background` |
+| `task [TASK]` | Show the result of a command that ran with `--background`, or list the newest tasks |
 | `rebuild [--created-at TIME]` | Get lost blocks back into their job, or list what is lost |
+| `create-token NAME`, `tokens`, `revoke-token NAME` | Choose which programs can use the HTTP API |
+| `web` | Answer the HTTP API |
 | `worker` | Carry out the started jobs |
 | `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
 
@@ -161,7 +163,7 @@ wrong.
 
 ### Use from a program
 
-With `--json`, every command except `worker` and `healthcheck` prints one JSON object on standard
+With `--json`, every command except `worker`, `web`, and `healthcheck` prints one JSON object on standard
 output. Progress goes to standard error.
 
 ```sh
@@ -184,7 +186,7 @@ Decide by the `name`, because the wording of the message can change:
 
 | Name | Meaning |
 | --- | --- |
-| `unknown_task`, `unknown_job`, `unknown_account`, `unknown_post` | The ledger or the job does not have it |
+| `unknown_task`, `unknown_job`, `unknown_account`, `unknown_post`, `unknown_token` | The ledger or the job does not have it |
 | `wrong_job_state` | The job's state does not allow the command, such as `start` for a queued job |
 | `unexpected_count` | The job would now change `actual_count` accounts. Nothing was queued |
 | `job_too_large` | The job is above `maximum_count`. Nothing was queued |
@@ -198,6 +200,7 @@ Decide by the `name`, because the wording of the message can change:
 | `sign_in_failed` | Bluesky or the user refused the sign-in, or it was for another account |
 | `sign_in_unreadable` | The saved sign-in is damaged. A new `sign-in` replaces it |
 | `terminal_required` | `sign-in` needs a person at a terminal |
+| `web_not_installed` | `web` needs an installation with the `web` extra |
 | `ledger_unavailable` | The ledger is locked or cannot be written |
 | `rate_limited` | Bluesky refuses requests until `retry_at` |
 | `bluesky_unavailable` | Bluesky did not give a usable answer |
@@ -226,6 +229,48 @@ Bluesky they wait.
 The worker keeps its last list of your blocks for up to 6 hours, so most previews with `--background`
 take seconds. They always read your follows again. `start` and `resume` always read everything, so
 `start` can fail with `unexpected_count` if you blocked or unblocked accounts elsewhere since then.
+
+### HTTP API
+
+The service needs the `web` extra, a directory with a ledger, and a running worker:
+
+```sh
+pip install 'bluesky-blocker[web]'
+bluesky-blocker create-token my-bot                  # Prints the token once.
+bluesky-blocker web --host 127.0.0.1 --port 8080
+```
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/collections \
+  --json '{"url": "https://bsky.app/profile/alice.example/post/3kabc", "likers": true}'
+```
+
+Its answers and errors are the JSON objects of the commands. The addresses that answer with a task
+do so at once, with the status 202. Read the task until its `status` is `done` or `failed`.
+
+| Request | Same as the command | Members of the body |
+| --- | --- | --- |
+| `GET /api/status`, `GET /api/jobs/JOB` | `status`, `status JOB` | |
+| `GET /api/jobs/JOB/items` | `items JOB`, at most 100 accounts at a time | In the query: `status`, `excluded`, `followed=true`, `limit` up to 1,000, `after` |
+| `GET /api/tasks`, `GET /api/tasks/TASK` | `task`, `task TASK` | |
+| `POST /api/previews` | `preview`, as a task | `text`, `is_plain_list`, `include_followed` |
+| `POST /api/collections` | `collect`, as a task | `url`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
+| `POST /api/jobs/JOB/choices` | `select`, `deselect`, `clear-choice` | `dids`, and `choice`: `selected`, `deselected`, or null |
+| `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count` |
+| `POST /api/jobs/JOB/cancel` | `cancel JOB` | |
+| `POST /api/jobs/JOB/resume` | `resume JOB`, as a task | |
+| `POST /api/jobs/JOB/revert` | `revert JOB`, as a task | `post_url`, `include_overlapping` |
+| `GET /health` | None. It needs no token, and says only that the service answers | |
+
+- A request fails with 400 if it is not valid, 401 without a valid token, 404 if something does not
+  exist, 409 if the job's state does not allow it, and 503 while the ledger is locked. A member that
+  the service does not know is an error too. HTTP adds the names `unauthorized`, `unknown_address`,
+  `wrong_method`, `body_too_large`, and `internal_error`.
+- A token can do everything that the API can. The ledger stores only a hash of it. A restored copy of
+  the ledger accepts the tokens that it had then, so revoke the old ones again.
+- The service never sends a request to Bluesky, and needs neither the sign-in nor its directory
+  `oauth`. It has no encryption of its own. Put a proxy with HTTPS in front of it before other
+  computers use it.
 
 A Python program can call the package instead. `operations.py` has the requests, and `tasks.py`
 adds them and reads their results.

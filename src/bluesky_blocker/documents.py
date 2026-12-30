@@ -4,16 +4,17 @@ A program relies on these names, so add members, but do not rename or remove any
 8601 in UTC, and a member without a value is null.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from datetime import datetime
 
+from bluesky_blocker.api_tokens import ApiToken
 from bluesky_blocker.jobs import ItemPage, JobItem, JobSummary
 from bluesky_blocker.ledger import JobAction, JobStatus
-from bluesky_blocker.oauth import Account, OAuthSession
+from bluesky_blocker.oauth import Account, SignIn
 from bluesky_blocker.operations import Outcome, QueuedJob, Request, RevertRequest
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime
 from bluesky_blocker.reverts import RevertSummary
-from bluesky_blocker.status import JobReport, Report
+from bluesky_blocker.status import JobReport, Overview, find_job
 
 Document = dict[str, object]
 
@@ -59,18 +60,17 @@ def make_count_document(summary: JobSummary) -> Document:
     return {"job_id": summary.job_id, "accounts_to_block": summary.accounts_to_block}
 
 
-def make_report_document(
-    report: Report,
-    jobs: Sequence[JobReport],
-    *,
-    is_worker_running: bool,
-    sign_in: OAuthSession | None,
-) -> Document:
-    """Describe the worker, the sign-in, the rate limit, and some or all jobs in a report."""
+def make_status_document(overview: Overview, job_id: int | None = None) -> Document:
+    """Describe the worker, the sign-in, the rate limit, and either all jobs or only one.
+
+    Raises UnknownJobError if there is no such job.
+    """
+    report, sign_in = overview.report, overview.sign_in
+    jobs = report.jobs if job_id is None else (find_job(report, job_id),)
     return {
         "now": _format_time(report.now),
         "worker": {
-            "is_running": is_worker_running,
+            "is_running": overview.silence is None,
             "problem": report.worker_error,
             "problem_at": _format_time(report.worker_error_at),
         },
@@ -80,9 +80,28 @@ def make_report_document(
     }
 
 
-def make_sign_in_document(session: OAuthSession) -> Document:
-    """Describe a sign-in, without its tokens. It is of no use after `ends_at`."""
-    return {**make_account_document(session.account), "ends_at": _format_time(session.ends_at)}
+def make_sign_in_document(sign_in: SignIn) -> Document:
+    """Describe a sign-in. It is of no use after `ends_at`."""
+    return {**make_account_document(sign_in.account), "ends_at": _format_time(sign_in.ends_at)}
+
+
+def make_new_token_document(name: str, token: str) -> Document:
+    """Describe a new token. This is the only document that ever has the token itself."""
+    return {"name": name, "token": token}
+
+
+def make_tokens_document(tokens: Iterable[ApiToken]) -> Document:
+    """Describe the tokens of the HTTP API, without the tokens themselves."""
+    return {
+        "tokens": [
+            {"name": token.name, "created_at": _format_time(token.created_at)} for token in tokens
+        ]
+    }
+
+
+def make_job_status_document(job_id: int, status: JobStatus) -> Document:
+    """Describe the new status of a job, after a request to cancel it."""
+    return {"job_id": job_id, "status": status}
 
 
 def make_account_document(account: Account) -> Document:

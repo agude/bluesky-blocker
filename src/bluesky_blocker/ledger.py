@@ -116,7 +116,7 @@ _TASKS_TABLE = f"""
         result TEXT,
         error TEXT,
         created_at INTEGER NOT NULL,
-        finished_at INTEGER,
+        finished_at INTEGER{{more_columns}},
         CHECK ((status = 'pending') = (arguments IS NOT NULL)),
         CHECK ((status = 'pending') = (finished_at IS NULL)),
         CHECK ((status = 'done') = (result IS NOT NULL)),
@@ -135,19 +135,37 @@ _ITEM_SOURCES_TABLE = f"""
 """
 
 # What the last listing showed, also if an earlier reason hides it. Only a preview needs them, so
-# that a changed choice has its effect at once. SQLite adds a column on the line of the last one.
+# that a changed choice has its effect at once.
 _IS_FOLLOWED_COLUMN = "is_followed INTEGER NOT NULL DEFAULT 0 CHECK (is_followed IN (0, 1))"
 _IS_BLOCKED_COLUMN = "is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1))"
 
+# The last sign-in, without its tokens, for the website. It cannot read the file that has them.
+_SIGN_IN_HANDLE_COLUMN = "sign_in_handle TEXT"
+_SIGN_IN_ENDS_AT_COLUMN = "sign_in_ends_at INTEGER"
+
+# What a task asks for, without the list of a preview. Unlike the arguments, it stays.
+_REQUEST_COLUMN = "request TEXT"
+
+# The programs that can use the HTTP API. A token cannot be found from its hash.
+_API_TOKENS_TABLE = """
+    CREATE TABLE api_tokens (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    ) STRICT
+"""
+
 _SCHEMA = (
-    """
+    f"""
     CREATE TABLE ledger_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         owner_did TEXT,
         created_at INTEGER NOT NULL,
         listed_at INTEGER,
         worker_error TEXT,
-        worker_error_at INTEGER
+        worker_error_at INTEGER,
+        {_SIGN_IN_HANDLE_COLUMN},
+        {_SIGN_IN_ENDS_AT_COLUMN}
     ) STRICT
     """,
     f"""
@@ -197,7 +215,9 @@ _SCHEMA = (
         batch_id INTEGER REFERENCES batches (id),
         status TEXT NOT NULL CHECK (status IN ({_list_values(ItemStatus)})),
         note TEXT,
-        error TEXT, {_IS_FOLLOWED_COLUMN}, {_IS_BLOCKED_COLUMN},
+        error TEXT,
+        {_IS_FOLLOWED_COLUMN},
+        {_IS_BLOCKED_COLUMN},
         -- A delete names the record to remove and the create item that owned it.
         CHECK ((operation = 'delete') = (source_item_id IS NOT NULL)),
         CHECK (operation = 'create' OR rkey IS NOT NULL),
@@ -245,12 +265,13 @@ _SCHEMA = (
     "CREATE INDEX items_by_job_and_status ON items (job_id, status)",
     "CREATE INDEX items_by_record_key ON items (rkey)",
     "CREATE INDEX batches_by_time ON batches (sent_at)",
-    _TASKS_TABLE,
+    _TASKS_TABLE.format(more_columns=f", {_REQUEST_COLUMN}"),
+    _API_TOKENS_TABLE,
 )
 
 # The statements that bring a ledger from each older version to the next one.
 _UPGRADES = {
-    1: (_TASKS_TABLE,),
+    1: (_TASKS_TABLE.format(more_columns=""),),
     # SQLite cannot change the list of allowed kinds in a table.
     2: (
         "ALTER TABLE item_sources RENAME TO old_item_sources",
@@ -261,6 +282,10 @@ _UPGRADES = {
         f"ALTER TABLE items ADD COLUMN {_IS_BLOCKED_COLUMN}",
         "UPDATE items SET is_followed = 1 WHERE exclusion = 'following'",
         "UPDATE items SET is_blocked = 1 WHERE exclusion = 'already_blocked'",
+        f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_HANDLE_COLUMN}",
+        f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_ENDS_AT_COLUMN}",
+        f"ALTER TABLE tasks ADD COLUMN {_REQUEST_COLUMN}",
+        _API_TOKENS_TABLE,
     ),
 }
 
@@ -350,6 +375,9 @@ def read_owner(connection: sqlite3.Connection) -> str | None:
 
 
 def _create_or_check_schema(connection: sqlite3.Connection, now: datetime) -> None:
+    # The website opens the ledger for every request, and must not wait for the write lock.
+    if connection.execute("PRAGMA user_version").fetchone() == (_SCHEMA_VERSION,):
+        return
     # One transaction, so that only one of two processes creates the tables.
     with transaction(connection):
         (version,) = connection.execute("PRAGMA user_version").fetchone()

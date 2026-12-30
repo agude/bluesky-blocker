@@ -8,7 +8,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from bluesky_blocker.clock import from_microseconds
-from bluesky_blocker.worker import HEARTBEAT_FILE
+
+# The worker sets the time of this file in the data directory.
+HEARTBEAT_FILE = "heartbeat"
 
 # A worker that is waiting still checks in, so a longer silence means it is stuck or stopped.
 LONGEST_SILENCE = timedelta(minutes=5)

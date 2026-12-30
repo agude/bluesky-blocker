@@ -7,8 +7,10 @@ that is killed never carries out a task twice.
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from typing import Any
 
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.clock import from_microseconds, to_microseconds
@@ -39,6 +41,10 @@ _REQUEST_TYPES: dict[str, type[Request]] = {
 }
 _NAMES = {request_type: name for name, request_type in _REQUEST_TYPES.items()}
 
+_SELECT_TASKS = """
+    SELECT id, operation, request, status, result, error, created_at, finished_at FROM tasks
+"""
+
 
 @dataclass(frozen=True, kw_only=True)
 class Task:
@@ -46,6 +52,8 @@ class Task:
 
     task_id: int
     operation: str
+    # What was asked for, without the list of a preview. None for a task of an older version.
+    request: Document | None
     status: TaskStatus
     result: Document | None
     error: Document | None
@@ -68,11 +76,17 @@ def add_task(connection: sqlite3.Connection, request: Request, now: datetime) ->
     """
     with transaction(connection):
         check_request(connection, request)
+        arguments = asdict(request)
+        shown_arguments = {name: value for name, value in arguments.items() if name != "text"}
         cursor = connection.execute(
-            "INSERT INTO tasks (operation, arguments, status, created_at) VALUES (?, ?, ?, ?)",
+            """
+            INSERT INTO tasks (operation, arguments, request, status, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
             (
                 _NAMES[type(request)],
-                json.dumps(asdict(request)),
+                json.dumps(arguments),
+                json.dumps(shown_arguments),
                 TaskStatus.PENDING,
                 to_microseconds(now),
             ),
@@ -83,19 +97,31 @@ def add_task(connection: sqlite3.Connection, request: Request, now: datetime) ->
 
 def read_task(connection: sqlite3.Connection, task_id: int) -> Task:
     """Return a task. Raises UnknownTaskError if there is no such task."""
-    row = connection.execute(
-        """
-        SELECT operation, status, result, error, created_at, finished_at
-        FROM tasks WHERE id = ?
-        """,
-        (task_id,),
-    ).fetchone()
+    row = connection.execute(f"{_SELECT_TASKS} WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         raise UnknownTaskError(f"there is no task {task_id}")
-    operation, status, result, error, created_at, finished_at = row
+    return _make_task(row)
+
+
+def list_tasks(connection: sqlite3.Connection, limit: int) -> list[Task]:
+    """Return the newest tasks, the newest first. All that still wait are there, at any age."""
+    rows = connection.execute(
+        f"""
+        {_SELECT_TASKS}
+        WHERE status = 'pending' OR id IN (SELECT id FROM tasks ORDER BY id DESC LIMIT ?)
+        ORDER BY id DESC
+        """,
+        (limit,),
+    )
+    return [_make_task(row) for row in rows]
+
+
+def _make_task(row: tuple[Any, ...]) -> Task:
+    task_id, operation, request, status, result, error, created_at, finished_at = row
     return Task(
         task_id=task_id,
         operation=operation,
+        request=None if request is None else json.loads(request),
         status=TaskStatus(status),
         result=None if result is None else json.loads(result),
         error=None if error is None else json.loads(error),
@@ -109,12 +135,18 @@ def make_task_document(task: Task) -> Document:
     return {
         "task_id": task.task_id,
         "operation": task.operation,
+        "request": task.request,
         "status": task.status,
         "result": task.result,
         "error": task.error,
         "created_at": task.created_at.isoformat(),
         "finished_at": None if task.finished_at is None else task.finished_at.isoformat(),
     }
+
+
+def make_tasks_document(tasks: Iterable[Task]) -> Document:
+    """Describe several tasks."""
+    return {"tasks": [make_task_document(task) for task in tasks]}
 
 
 def has_pending_tasks(connection: sqlite3.Connection) -> bool:

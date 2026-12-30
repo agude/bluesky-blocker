@@ -11,11 +11,13 @@ from datetime import datetime, timedelta
 
 from bluesky_blocker.batches import POINTS_PER_WRITE, read_history
 from bluesky_blocker.clock import from_microseconds
+from bluesky_blocker.config import Settings
 from bluesky_blocker.exclusions import Exclusion
+from bluesky_blocker.health import describe_silence
 from bluesky_blocker.jobs import UnknownJobError
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, transaction
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
-from bluesky_blocker.oauth import OAuthSession
+from bluesky_blocker.oauth import SignIn
 
 _MINUTE = timedelta(minutes=1)
 _HOUR = timedelta(hours=1)
@@ -50,6 +52,32 @@ class Report:
     worker_error_at: datetime | None
     next_send_time: datetime | None
     jobs: tuple[JobReport, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Overview:
+    """The jobs, who is signed in, and a sentence about the worker if it does not run."""
+
+    report: Report
+    sign_in: SignIn | None
+    silence: str | None
+
+
+def read_overview(
+    connection: sqlite3.Connection, settings: Settings, now: datetime, sign_in: SignIn | None
+) -> Overview:
+    """Read everything that a person or a program needs to follow the jobs.
+
+    Raises OSError if the worker's heartbeat cannot be read.
+    """
+    caps = Caps(hourly=settings.hourly_cap, daily=settings.daily_cap)
+    has_password = settings.app_password is not None
+    can_send = has_password if sign_in is None else now < sign_in.ends_at
+    return Overview(
+        report=read_report(connection, caps, now, is_paused=not can_send),
+        sign_in=sign_in,
+        silence=describe_silence(settings.data_directory, now),
+    )
 
 
 def read_report(
@@ -139,9 +167,22 @@ def describe_job(report: Report, job_id: int) -> str:
     return "\n\n".join(sections)
 
 
-def describe_sign_in(session: OAuthSession, now: datetime) -> str:
+def describe_overview(overview: Overview, job_id: int | None = None) -> str:
+    """Describe the worker and the sign-in, and then all jobs, or one in detail.
+
+    Raises UnknownJobError if there is no such job.
+    """
+    report = overview.report
+    sections = [] if overview.silence is None else [overview.silence]
+    if overview.sign_in is not None:
+        sections.append(describe_sign_in(overview.sign_in, report.now))
+    sections.append(describe_report(report) if job_id is None else describe_job(report, job_id))
+    return "\n\n".join(sections)
+
+
+def describe_sign_in(sign_in: SignIn, now: datetime) -> str:
     """Say who is signed in and until when, and what to do if that is soon or has passed."""
-    handle, ends_at = session.account.handle, session.ends_at
+    handle, ends_at = sign_in.account.handle, sign_in.ends_at
     if ends_at <= now:
         return (
             f"The sign-in as {handle} ended at {_describe_time(ends_at, now)}. "

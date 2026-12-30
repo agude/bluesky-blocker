@@ -22,6 +22,7 @@ from bluesky_blocker.candidates import (
     Post,
     Source,
     SourceKind,
+    is_storable,
     parse_account_list,
     parse_candidates,
 )
@@ -141,6 +142,9 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
 
     Raises CandidatesError or JobError.
     """
+    texts = (value for value in vars(request).values() if isinstance(value, str))
+    if not all(map(is_storable, texts)):
+        raise CandidatesError("the text is not valid Unicode")
     match request:
         case PreviewRequest(is_plain_list=True):
             parse_account_list(request.text)

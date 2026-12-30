@@ -34,6 +34,7 @@ from bluesky_blocker.config import (
     POINTS_PER_CREATE,
     Settings,
 )
+from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.jobs import (
     AccountLists,
     NamedAccount,
@@ -48,7 +49,6 @@ from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, BlockCreate, Repository
 from bluesky_blocker.reverts import preview_revert, start_revert
 from bluesky_blocker.worker import (
-    HEARTBEAT_FILE,
     LEDGER_FILE,
     Worker,
     WorkerRunningError,

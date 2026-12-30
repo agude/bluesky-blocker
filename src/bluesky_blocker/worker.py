@@ -49,6 +49,7 @@ from bluesky_blocker.collection import (
 )
 from bluesky_blocker.config import Settings
 from bluesky_blocker.did import DID_PATTERN
+from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
@@ -76,6 +77,7 @@ from bluesky_blocker.settlement import (
     settle_batch,
     settle_from_records,
 )
+from bluesky_blocker.shown_sign_in import show_sign_in
 from bluesky_blocker.tasks import (
     carry_out_task,
     fail_task,
@@ -91,7 +93,6 @@ _T = TypeVar("_T")
 # The files in the data directory.
 LEDGER_FILE = "state.db"
 LOCK_FILE = "worker.lock"
-HEARTBEAT_FILE = "heartbeat"
 
 _LONGEST_SLEEP = timedelta(seconds=5)
 _LONGEST_LISTING_AGE = timedelta(hours=6)
@@ -393,6 +394,9 @@ class _JobLoop:
         self.waits.wait_for_clock()
         # Read this first, so that a wait also notices a change from earlier in the round.
         ledger_version = self._read_ledger_version()
+        # `sign-in` and `sign-out` do so too, but not if Bluesky has ended the sign-in, or if the
+        # ledger was upgraded or restored.
+        show_sign_in(self.connection, self.session_file)
         self.snapshots.save_if_due()
         if has_pending_tasks(self.connection):
             self._carry_out_tasks()

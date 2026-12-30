@@ -22,6 +22,7 @@ from bluesky_blocker.oauth import (
     start_sign_in,
 )
 from bluesky_blocker.session_file import SessionFile, SessionFileError
+from bluesky_blocker.shown_sign_in import show_sign_in
 from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
 
@@ -53,12 +54,15 @@ def connect_account(
         # Nobody could end this session later, because it is not saved.
         _try_to_end(client, clock, session)
         raise
+    show_sign_in(connection, session_file)
     if earlier_session is not None:
         _try_to_end(client, clock, earlier_session)
     return session
 
 
-def disconnect_account(session_file: SessionFile, client: XrpcClient, clock: Clock) -> Account:
+def disconnect_account(
+    connection: sqlite3.Connection, session_file: SessionFile, client: XrpcClient, clock: Clock
+) -> Account:
     """End the session at Bluesky, delete it, and return its account.
 
     The ledger still belongs to the account. Raises NotSignedInError if there is no session, and
@@ -70,6 +74,7 @@ def disconnect_account(session_file: SessionFile, client: XrpcClient, clock: Clo
             raise NotSignedInError("there is no sign-in to end")
         end_session(client, clock, session)
         session_file.delete()
+    show_sign_in(connection, session_file)
     return session.account
 
 

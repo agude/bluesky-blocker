@@ -124,6 +124,15 @@ def parse_account_list(text: str) -> tuple[str, ...]:
     return tuple(line_numbers)
 
 
+def is_storable(text: str) -> bool:
+    """Say whether the ledger can store a text. Half of a surrogate pair is not valid Unicode."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def normalize_account(entry: str) -> str | None:
     """Return a DID unchanged, a handle in lower case without its @, or None if neither."""
     if DID_PATTERN.fullmatch(entry):
@@ -156,6 +165,8 @@ class _Node:
     def read_text(self) -> str:
         if not isinstance(self.value, str):
             raise self._make_type_error("text")
+        if not is_storable(self.value):
+            raise self.make_error("is not valid Unicode")
         return self.value
 
     def _make_type_error(self, expected: str) -> CandidatesError:
@@ -171,6 +182,8 @@ def _load_document(text: str) -> _Node:
         raise CandidatesError(
             f"line {error.lineno}, column {error.colno}: invalid JSON: {error.msg}"
         ) from error
+    except RecursionError as error:
+        raise CandidatesError("the file has too many levels") from error
 
 
 def _check_format(document: _Node) -> None:

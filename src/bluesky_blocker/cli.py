@@ -16,6 +16,7 @@ from pathlib import Path
 from bluesky_blocker import __version__
 from bluesky_blocker.account_access import AccountAccess
 from bluesky_blocker.account_connection import connect_account, disconnect_account
+from bluesky_blocker.api_tokens import create_token, list_tokens, revoke_token
 from bluesky_blocker.candidates import CandidatesError, normalize_account
 from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, SettingsError, read_settings
@@ -24,13 +25,21 @@ from bluesky_blocker.documents import (
     make_account_document,
     make_count_document,
     make_items_document,
+    make_job_status_document,
+    make_new_token_document,
     make_outcome_document,
     make_rebuilt_job_document,
-    make_report_document,
     make_shared_times_document,
     make_sign_in_document,
+    make_status_document,
+    make_tokens_document,
 )
-from bluesky_blocker.errors import USER_ERRORS, NoTerminalError, make_error_document
+from bluesky_blocker.errors import (
+    USER_ERRORS,
+    NoTerminalError,
+    WebNotInstalledError,
+    make_error_document,
+)
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.health import describe_silence
 from bluesky_blocker.jobs import (
@@ -50,7 +59,6 @@ from bluesky_blocker.ledger import (
     TaskStatus,
     open_ledger,
 )
-from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import PendingSignIn, SignInError, WrongAddressError, read_code
 from bluesky_blocker.operations import (
     CollectRequest,
@@ -70,20 +78,28 @@ from bluesky_blocker.reverts import RevertSummary
 from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.status import (
     count_words,
-    describe_job,
-    describe_report,
+    describe_overview,
     describe_sign_in,
-    find_job,
-    read_report,
+    read_overview,
 )
-from bluesky_blocker.tasks import Task, add_task, make_task_document, read_task
+from bluesky_blocker.tasks import (
+    Task,
+    add_task,
+    list_tasks,
+    make_task_document,
+    make_tasks_document,
+    read_task,
+)
 from bluesky_blocker.worker import LEDGER_FILE, WorkerRunningError, run_worker
 from bluesky_blocker.xrpc import XrpcClient
 
 # These commands run until they are stopped, or answer only with their exit status.
-_COMMANDS_WITHOUT_JSON = frozenset({"worker", "healthcheck"})
+_COMMANDS_WITHOUT_JSON = frozenset({"worker", "web", "healthcheck"})
 # These commands read all follows and blocks of the account, which takes minutes.
 _BACKGROUND_COMMANDS = ("preview", "collect", "start", "resume", "revert")
+
+# How many tasks `task` lists. All that still wait are always there.
+_TASK_COUNT = 20
 
 _COLLECTED_ACCOUNTS = {
     "likers": "a post",
@@ -126,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_revert_command(commands)
     _add_rebuild_command(commands)
     _add_task_command(commands)
+    _add_token_commands(commands)
+    _add_web_command(commands)
     commands.add_parser("worker", help="carry out the queued jobs, until the process is stopped")
     commands.add_parser(
         "healthcheck",
@@ -168,6 +186,8 @@ def run(
     arguments = build_parser().parse_args(argv)
     if arguments.command == "worker":
         return _run_worker(environment)
+    if arguments.command == "web":
+        return _run_web(arguments, environment)
     if arguments.command == "healthcheck":
         return _run_healthcheck(environment, clock)
     try:
@@ -195,6 +215,23 @@ def _run_worker(environment: Mapping[str, str]) -> int:
         return 130
     # Any other error, such as a full disk, ends a run of days, so its traceback must show.
     except (SettingsError, WorkerRunningError, LedgerError) as error:
+        return _report_error(error)
+    return 0
+
+
+def _run_web(arguments: argparse.Namespace, environment: Mapping[str, str]) -> int:
+    try:
+        settings = read_settings(environment)
+        try:
+            from bluesky_blocker.web import run_web
+        except ModuleNotFoundError as error:
+            raise WebNotInstalledError(
+                f"{error.name} is missing. Install the package as bluesky-blocker[web]"
+            ) from error
+        run_web(settings, arguments.host, arguments.port)
+    except KeyboardInterrupt:
+        return 130
+    except USER_ERRORS as error:
         return _report_error(error)
     return 0
 
@@ -257,8 +294,8 @@ def _run_sign_in(arguments: argparse.Namespace, session: _Session) -> int:
     )
     _print_result(
         arguments,
-        describe_sign_in(oauth_session, session.clock.now()),
-        make_sign_in_document(oauth_session),
+        describe_sign_in(oauth_session.sign_in, session.clock.now()),
+        make_sign_in_document(oauth_session.sign_in),
     )
     return 0
 
@@ -293,7 +330,10 @@ def _add_sign_out_command(commands: "argparse._SubParsersAction[argparse.Argumen
 
 def _run_sign_out(arguments: argparse.Namespace, session: _Session) -> int:
     account = disconnect_account(
-        SessionFile(session.settings.data_directory), session.client, session.clock
+        session.connection,
+        SessionFile(session.settings.data_directory),
+        session.client,
+        session.clock,
     )
     _print_result(arguments, f"Signed out {account.handle}.", make_account_document(account))
     return 0
@@ -575,25 +615,18 @@ def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
-    silence = describe_silence(session.settings.data_directory, session.clock.now())
-    caps = Caps(hourly=session.settings.hourly_cap, daily=session.settings.daily_cap)
-    now = session.clock.now()
-    sign_in = SessionFile(session.settings.data_directory).read()
-    has_password = session.settings.app_password is not None
-    can_send = has_password if sign_in is None else now < sign_in.ends_at
-    report = read_report(session.connection, caps, now, is_paused=not can_send)
-    if arguments.job is None:
-        jobs, text = report.jobs, describe_report(report)
-    else:
-        jobs, text = (find_job(report, arguments.job),), describe_job(report, arguments.job)
-    if sign_in is not None:
-        text = f"{describe_sign_in(sign_in, report.now)}\n\n{text}"
-    if silence is not None:
-        text = f"{silence}\n\n{text}"
-    document = make_report_document(
-        report, jobs, is_worker_running=silence is None, sign_in=sign_in
+    oauth_session = SessionFile(session.settings.data_directory).read()
+    overview = read_overview(
+        session.connection,
+        session.settings,
+        session.clock.now(),
+        None if oauth_session is None else oauth_session.sign_in,
     )
-    _print_result(arguments, text, document)
+    _print_result(
+        arguments,
+        describe_overview(overview, arguments.job),
+        make_status_document(overview, arguments.job),
+    )
     return 0
 
 
@@ -665,7 +698,7 @@ def _run_cancel(arguments: argparse.Namespace, session: _Session) -> int:
         )
     else:
         text = f"Job {arguments.job} is cancelled."
-    _print_result(arguments, text, {"job_id": arguments.job, "status": status})
+    _print_result(arguments, text, make_job_status_document(arguments.job, status))
     return 0
 
 
@@ -735,11 +768,19 @@ def _run_rebuild(arguments: argparse.Namespace, session: _Session) -> int:
 
 def _add_task_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     task = commands.add_parser("task", help="show the result of a command with --background")
-    task.add_argument("task", metavar="TASK", type=int)
+    task.add_argument(
+        "task", metavar="TASK", type=int, nargs="?", help="without it, list the newest tasks"
+    )
     task.set_defaults(handle_command=_run_task)
 
 
 def _run_task(arguments: argparse.Namespace, session: _Session) -> int:
+    if arguments.task is None:
+        tasks = list_tasks(session.connection, _TASK_COUNT)
+        lines = [describe_task(task).partition("\n")[0] for task in tasks]
+        text = "\n".join(lines) or "There are no tasks."
+        _print_result(arguments, text, make_tasks_document(tasks))
+        return 0
     task = read_task(session.connection, arguments.task)
     _print_result(arguments, describe_task(task), make_task_document(task))
     return 0
@@ -753,6 +794,50 @@ def describe_task(task: Task) -> str:
     if task.error is not None:
         return f"{header}: failed. {task.error['message']}"
     return f"{header}: done\n{json.dumps(task.result, indent=2)}"
+
+
+def _add_token_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    create = commands.add_parser("create-token", help="let a program use the HTTP API")
+    create.add_argument("name", metavar="NAME", help="the name of the program, for your own use")
+    create.set_defaults(handle_command=_run_create_token)
+    tokens = commands.add_parser("tokens", help="list the programs that can use the HTTP API")
+    tokens.set_defaults(handle_command=_run_tokens)
+    revoke = commands.add_parser("revoke-token", help="keep a program out of the HTTP API")
+    revoke.add_argument("name", metavar="NAME")
+    revoke.set_defaults(handle_command=_run_revoke_token)
+
+
+def _run_create_token(arguments: argparse.Namespace, session: _Session) -> int:
+    token = create_token(session.connection, arguments.name, session.clock.now())
+    if not arguments.wants_json:
+        _show("Copy this token now. Nothing can show it again:")
+    _print_result(arguments, token, make_new_token_document(arguments.name, token))
+    return 0
+
+
+def _run_tokens(arguments: argparse.Namespace, session: _Session) -> int:
+    tokens = list_tokens(session.connection)
+    lines = [f"{token.name}\t{token.created_at:%Y-%m-%d %H:%M} UTC" for token in tokens]
+    _print_result(
+        arguments, "\n".join(lines) or "There are no tokens.", make_tokens_document(tokens)
+    )
+    return 0
+
+
+def _run_revoke_token(arguments: argparse.Namespace, session: _Session) -> int:
+    revoke_token(session.connection, arguments.name)
+    _print_result(
+        arguments, f"The token {arguments.name} does not work any more.", {"name": arguments.name}
+    )
+    return 0
+
+
+def _add_web_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    web = commands.add_parser("web", help="answer the HTTP API, until the process is stopped")
+    web.add_argument(
+        "--host", default="127.0.0.1", help="the address to listen on (default: this computer only)"
+    )
+    web.add_argument("--port", type=int, default=8080, help="the port to listen on (default: 8080)")
 
 
 def _account_access(session: _Session) -> AccountAccess:
