@@ -1072,7 +1072,7 @@ def test_collect_that_is_refused_has_a_named_error_and_saves_nothing(
         "collect",
         *arguments,
         exit_status=1,
-        settings={"BLUESKY_BLOCKER_MAX_JOB_SIZE": "1"},
+        settings={"BLUESKY_BLOCKER_MAX_SEARCH_SIZE": "1"},
     )
 
     assert document["error"]["name"] == name
@@ -1209,6 +1209,11 @@ def test_json_errors_have_names_and_numbers(
     assert fail("start", "1", "--expect", "2", settings=small_jobs) == {
         "error": {"name": "job_too_large", "actual_count": 2, "maximum_count": 1}
     }
+    allowed = _json_command(
+        *(tmp_path, bluesky, clock, capsys, "start", "1", "--expect", "2", "--allow-large"),
+        settings=small_jobs,
+    )
+    assert allowed["status"] == "queued"
     assert fail("preview", "--dids", str(tmp_path / "missing")) == {
         "error": {"name": "file_unavailable"}
     }

@@ -26,6 +26,7 @@ import {
 
 const jobId = Number(location.pathname.split("/").at(-1));
 let job = null;
+let maximumSize = 0;
 // The count for an undo that was asked for on this page. When it ends, the page goes to the undo.
 let ownTaskId = null;
 
@@ -33,9 +34,9 @@ const ACTIONS = {
   async start() {
     // What the person sees now, even if another browser changes the job during the question.
     const count = countChanges(job);
-    const { question, answer } = askToStart(job);
-    if (await confirm(question, answer)) {
-      await callApi(`jobs/${jobId}/start`, { expected_count: count });
+    const { question, answer, extra } = askToStart(job, maximumSize);
+    if (await confirm(question, answer, extra)) {
+      await callApi(`jobs/${jobId}/start`, { expected_count: count, allow_large: extra !== null });
     }
   },
   async discard() {
@@ -63,6 +64,9 @@ function showJob(jobs) {
 
   const state = [describeState(job)];
   if (job.finish_estimate !== null) state.push(`Ends at about ${formatTime(job.finish_estimate)}`);
+  if (job.preview_estimate !== null) {
+    state.push(`If you start it now, it ends at about ${formatTime(job.preview_estimate)}`);
+  }
   if (job.error !== null) state.push(job.error);
   show(find("state"), `${state.join(". ")}.`);
   const hasProgress = job.started_at !== null && countProgress(job).total > 0;
@@ -75,14 +79,26 @@ function showJob(jobs) {
 
 function showActions(actions) {
   for (const name of Object.keys(ACTIONS)) find(name).hidden = !actions.includes(name);
-  if (actions.includes("start")) find("start").textContent = askToStart(job).answer;
+  if (actions.includes("start")) find("start").textContent = askToStart(job, maximumSize).answer;
 }
 
-/** Ask before something that is hard to take back. Return whether the answer was yes. */
-function confirm(question, answer) {
+/**
+ * Ask before something that is hard to take back. Return whether the answer was yes.
+ *
+ * With `extra`, the answer is only possible after a tick next to that text.
+ */
+function confirm(question, answer, extra = null) {
   const dialog = find("confirm");
   find("question").textContent = question;
   find("yes").textContent = answer;
+  const agree = find("agree");
+  find("extra").hidden = extra === null;
+  find("extra-text").textContent = extra ?? "";
+  agree.checked = false;
+  find("yes").disabled = extra !== null;
+  agree.onchange = () => {
+    find("yes").disabled = !agree.checked;
+  };
   dialog.showModal();
   return new Promise((resolve) => {
     // A browser can hold back the event of the dialog until it draws the page again.
@@ -103,6 +119,7 @@ const refresh = keepFresh(async () => {
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
   }
+  maximumSize = report.maximum_job_size;
   job = report.jobs.find((candidate) => candidate.job_id === jobId) ?? null;
   find("unknown").hidden = job !== null;
   find("job").hidden = job === null;

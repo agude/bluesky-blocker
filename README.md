@@ -17,7 +17,8 @@ any time.
 | `BLUESKY_BLOCKER_DATA_DIR` | An existing directory for the ledger | `/data` |
 | `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
-| `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block, or that `collect` may read | 10,000 |
+| `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block without `--allow-large` | 10,000 |
+| `BLUESKY_BLOCKER_MAX_SEARCH_SIZE` | The most accounts that one page may lead `collect` to | 100,000 |
 | `BSKY_APP_PASSWORD` | Deprecated. The worker uses this app password while nobody has signed in | |
 
 A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
@@ -84,13 +85,16 @@ bluesky-blocker collect https://bsky.app/profile/alice.example --followers
 bluesky-blocker collect https://bsky.app/profile/alice.example/lists/3kabc --members
 ```
 
-It stops if the page leads to more accounts than `BLUESKY_BLOCKER_MAX_JOB_SIZE`, and then saves
+It stops if the page leads to more accounts than `BLUESKY_BLOCKER_MAX_SEARCH_SIZE`, and then saves
 nothing. Accounts that you already block count too. Bluesky leaves some accounts out, so a post can
 show a few more likes than `collect` finds.
 
 `--include-followed` turns off the check for accounts that you follow, for that job only.
 The preview names each of them. The authors of the target posts, and accounts that you follow
 later, are still left out.
+
+`start` refuses a job that would block more accounts than `BLUESKY_BLOCKER_MAX_JOB_SIZE`, so that a
+mistake cannot block a huge number of people. `--allow-large` lifts that limit for this one job.
 
 `start` queues nothing if the job would now block another number of accounts than `--expect`
 says. `preview`, `collect`, `start`, `resume`, and `revert` first list all of your follows and
@@ -222,7 +226,8 @@ bluesky-blocker preview --dids accounts.txt --background --json   # Prints the t
 bluesky-blocker task 1 --json                                     # The status of the task.
 ```
 
-The `status` of a task is `pending`, `done`, or `failed`. When it is `done`, `result` is the object
+The `status` of a task is `pending`, `done`, or `failed`. While it is `pending`, `progress` can show
+the `step`, which is `collecting` or `listing`, and the `count` of accounts or records so far. When it is `done`, `result` is the object
 that the command would have printed. When it is `failed`, `error` has a name from the table. `task`
 exits with 0 in both cases. Tasks need a running worker, which `status --json` shows as
 `worker.is_running`. The worker carries out tasks during a rate limit too, but during an outage of
@@ -258,7 +263,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | `POST /api/previews` | `preview`, as a task | `text`, `is_plain_list`, `include_followed` |
 | `POST /api/collections` | `collect`, as a task | `url`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
 | `POST /api/jobs/JOB/choices` | `select`, `deselect`, `clear-choice` | `dids`, and `choice`: `selected`, `deselected`, or null |
-| `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count` |
+| `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count`, `allow_large` |
 | `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |
 | `POST /api/jobs/JOB/resume` | `resume JOB`, as a task | |
 | `POST /api/jobs/JOB/revert` | `revert JOB`, as a task | `post_url`, `include_overlapping` |

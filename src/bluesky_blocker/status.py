@@ -49,6 +49,8 @@ class JobReport:
     started_at: datetime | None
     finished_at: datetime | None
     finish_estimate: datetime | None
+    # For a preview, the time at which it would end if it started now.
+    preview_estimate: datetime | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,6 +71,7 @@ class Overview:
     report: Report
     sign_in: SignIn | None
     silence: str | None
+    maximum_job_size: int
 
 
 def read_overview(
@@ -85,6 +88,7 @@ def read_overview(
         report=read_report(connection, caps, now, is_paused=not can_send),
         sign_in=sign_in,
         silence=describe_silence(settings.data_directory, now),
+        maximum_job_size=settings.maximum_job_size,
     )
 
 
@@ -120,6 +124,17 @@ def read_report(
         [] if is_paused else active_jobs, history, caps, now
     )
 
+    previews = [
+        (job_id, JobAction(action), blocks_to_delete or counts[job_id][ItemStatus.PENDING])
+        for job_id, action, status, *_, blocks_to_delete, _ in job_rows
+        if status == JobStatus.PREVIEW and not is_paused
+    ]
+    preview_estimates = {
+        preview[0]: _estimate_sends([*active_jobs, preview], history, caps, now)[0][preview[0]]
+        for preview in previews
+        if preview[2] > 0
+    }
+
     jobs = tuple(
         JobReport(
             job_id=job_id,
@@ -137,6 +152,7 @@ def read_report(
             started_at=_optional_time(started_at),
             finished_at=_optional_time(finished_at),
             finish_estimate=finish_estimates.get(job_id),
+            preview_estimate=preview_estimates.get(job_id),
         )
         for (
             job_id,

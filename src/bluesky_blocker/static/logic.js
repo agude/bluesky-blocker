@@ -66,9 +66,21 @@ export function describeTask(task) {
   }
 }
 
-/** Say how a task ended, or that it waits. */
+/** Say how far the worker is with a task. `progress` is null before it begins. */
+export function describeProgress(progress) {
+  switch (progress?.step) {
+    case "collecting":
+      return `Found ${countWords(progress.count, "account")} so far`;
+    case "listing":
+      return `Reading your follows and blocks, ${formatCount(progress.count)} so far`;
+    default:
+      return "Waiting for the worker";
+  }
+}
+
+/** Say how a task ended, or how far it is. */
 export function describeTaskState(task) {
-  if (task.status === "pending") return "Working on it";
+  if (task.status === "pending") return describeProgress(task.progress);
   if (task.status === "failed") return `Failed: ${task.error.message}`;
   const count = task.result.accounts_to_block;
   return count === undefined ? "Done" : `Found ${countWords(count, "account")} to block`;
@@ -188,7 +200,7 @@ const VERBS = { start: "start", resume: "continue", revert: "count what to undo"
 /** Say what a task does to its job now, or why it failed. */
 export function describeJobTask(task) {
   if (task.status === "pending") {
-    return "Reading your follows and blocks first, which can take a few minutes. You can close this page.";
+    return `${describeProgress(task.progress)}. This can take a few minutes, and you can close this page.`;
   }
   const { name, message, expected_count: expected, actual_count: actual } = task.error;
   if (name === "unexpected_count") {
@@ -216,21 +228,32 @@ export function countChanges(job) {
   return job.action === "block" ? job.counts.pending : job.blocks_to_delete;
 }
 
-/** Ask whether to start a preview, and name what is easy to miss. */
-export function askToStart(job) {
+/**
+ * Ask whether to start a preview, and name what is easy to miss.
+ *
+ * `extra` is a second thing to agree to, for a job above the usual size, or null.
+ */
+export function askToStart(job, maximumSize) {
   const accounts = countWords(countChanges(job), "account");
   if (job.action === "revert") {
     if (countChanges(job) === 0) {
       const question = "Undo the job? This unblocks nobody, because no block belongs to it alone.";
-      return { question, answer: "Undo the job" };
+      return { question, answer: "Undo the job", extra: null };
     }
     const question = `Unblock ${accounts}? An account that another job blocks too stays blocked.`;
-    return { question, answer: `Unblock ${accounts}` };
+    return { question, answer: `Unblock ${accounts}`, extra: null };
   }
   const followedCount = job.followed_pending_count;
   const warning =
     followedCount === 0 ? "" : ` You follow ${formatCount(followedCount)} of them.`;
-  return { question: `Block ${accounts}?${warning} You can undo it later.`, answer: `Block ${accounts}` };
+  return {
+    question: `Block ${accounts}?${warning} You can undo it later.`,
+    answer: `Block ${accounts}`,
+    extra:
+      job.counts.pending > maximumSize
+        ? `Yes, this is more than the usual limit of ${countWords(maximumSize, "account")}`
+        : null,
+  };
 }
 
 /** Return how much of a started job is done, as two counts. */

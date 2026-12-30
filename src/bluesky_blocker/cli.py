@@ -92,6 +92,8 @@ from bluesky_blocker.status import (
 )
 from bluesky_blocker.tasks import (
     Task,
+    TaskProgress,
+    TaskStep,
     add_task,
     list_tasks,
     make_task_document,
@@ -425,7 +427,7 @@ def _run_operation(arguments: argparse.Namespace, session: _Session, request: Re
     accounts = resolve_accounts(
         request,
         access.find_did,
-        partial(access.collect, maximum_count=session.settings.maximum_job_size),
+        partial(access.collect, maximum_count=session.settings.maximum_search_size),
     )
     current = access.list_current()
     outcome = carry_out(
@@ -691,11 +693,20 @@ def _add_start_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
         required=True,
         help="the number that the preview showed",
     )
+    start.add_argument(
+        "--allow-large",
+        action="store_true",
+        help="let this job block more accounts than BLUESKY_BLOCKER_MAX_JOB_SIZE",
+    )
     start.set_defaults(handle_command=_run_start)
 
 
 def _run_start(arguments: argparse.Namespace, session: _Session) -> int:
-    request = StartRequest(job_id=arguments.job, expected_count=arguments.expect)
+    request = StartRequest(
+        job_id=arguments.job,
+        expected_count=arguments.expect,
+        allow_large=arguments.allow_large,
+    )
     return _run_operation(arguments, session, request)
 
 
@@ -806,7 +817,7 @@ def describe_task(task: Task) -> str:
     """Describe a task, with its result or its error if it is finished."""
     header = f"Task {task.task_id} ({task.operation})"
     if task.status == TaskStatus.PENDING:
-        return f"{header}: waits for the worker"
+        return f"{header}: {_describe_progress(task.progress)}"
     if task.error is not None:
         return f"{header}: failed. {task.error['message']}"
     return f"{header}: done\n{json.dumps(task.result, indent=2)}"
@@ -878,6 +889,16 @@ def _run_sign_out_browsers(arguments: argparse.Namespace, session: _Session) -> 
     browsers = count_words(count, "browser", "browsers")
     _print_result(arguments, f"Signed out {browsers}.", {"browser_count": count})
     return 0
+
+
+def _describe_progress(progress: TaskProgress | None) -> str:
+    match progress:
+        case TaskProgress(step=TaskStep.COLLECTING, count=count):
+            return f"found {count_words(count, 'account', 'accounts')} so far"
+        case TaskProgress(step=TaskStep.LISTING, count=count):
+            return f"has read {count_words(count, 'follow or block', 'follows and blocks')} so far"
+        case _:
+            return "waits for the worker"
 
 
 def _account_access(session: _Session) -> AccountAccess:

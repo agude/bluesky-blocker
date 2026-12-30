@@ -142,12 +142,17 @@ _IS_BLOCKED_COLUMN = "is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN
 # How many blocks the preview of a revert would delete. It has no items to count before it starts.
 _BLOCKS_TO_DELETE_COLUMN = "blocks_to_delete INTEGER"
 
+# Whether the user let the job block more accounts than the settings allow for one job.
+_ALLOWS_LARGE_COLUMN = "allows_large INTEGER NOT NULL DEFAULT 0 CHECK (allows_large IN (0, 1))"
+
 # The last sign-in, without its tokens, for the website. It cannot read the file that has them.
 _SIGN_IN_HANDLE_COLUMN = "sign_in_handle TEXT"
 _SIGN_IN_ENDS_AT_COLUMN = "sign_in_ends_at INTEGER"
 
 # What a task asks for, without the list of a preview. Unlike the arguments, it stays.
 _REQUEST_COLUMN = "request TEXT"
+# How far the worker is with a pending task, as a JSON object. It is only for people to read.
+_PROGRESS_COLUMN = "progress TEXT"
 
 # The programs that can use the HTTP API. A token cannot be found from its hash.
 _API_TOKENS_TABLE = """
@@ -195,6 +200,7 @@ _SCHEMA = (
         started_at INTEGER,
         finished_at INTEGER,
         {_BLOCKS_TO_DELETE_COLUMN},
+        {_ALLOWS_LARGE_COLUMN},
         CHECK ((action = 'revert') = (reverts_job_id IS NOT NULL)),
         -- A job can be cancelled before or after it starts.
         CHECK (status = 'cancelled' OR (status = 'preview') = (started_at IS NULL))
@@ -277,7 +283,7 @@ _SCHEMA = (
     "CREATE INDEX items_by_job_and_status ON items (job_id, status)",
     "CREATE INDEX items_by_record_key ON items (rkey)",
     "CREATE INDEX batches_by_time ON batches (sent_at)",
-    _TASKS_TABLE.format(more_columns=f", {_REQUEST_COLUMN}"),
+    _TASKS_TABLE.format(more_columns=f", {_REQUEST_COLUMN}, {_PROGRESS_COLUMN}"),
     _API_TOKENS_TABLE,
     _BROWSER_SESSIONS_TABLE,
 )
@@ -296,9 +302,11 @@ _UPGRADES = {
         "UPDATE items SET is_followed = 1 WHERE exclusion = 'following'",
         "UPDATE items SET is_blocked = 1 WHERE exclusion = 'already_blocked'",
         f"ALTER TABLE jobs ADD COLUMN {_BLOCKS_TO_DELETE_COLUMN}",
+        f"ALTER TABLE jobs ADD COLUMN {_ALLOWS_LARGE_COLUMN}",
         f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_HANDLE_COLUMN}",
         f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_ENDS_AT_COLUMN}",
         f"ALTER TABLE tasks ADD COLUMN {_REQUEST_COLUMN}",
+        f"ALTER TABLE tasks ADD COLUMN {_PROGRESS_COLUMN}",
         _API_TOKENS_TABLE,
         _BROWSER_SESSIONS_TABLE,
     ),

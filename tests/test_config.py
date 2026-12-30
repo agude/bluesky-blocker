@@ -9,6 +9,7 @@ from bluesky_blocker.config import (
     DEFAULT_DATA_DIRECTORY,
     DEFAULT_HOURLY_CAP,
     DEFAULT_MAXIMUM_JOB_SIZE,
+    DEFAULT_MAXIMUM_SEARCH_SIZE,
     POINTS_PER_CREATE,
     SettingsError,
     read_settings,
@@ -23,6 +24,7 @@ def test_supplied_values_are_read() -> None:
             "BLUESKY_BLOCKER_DAILY_CAP": "900",
             "BLUESKY_BLOCKER_DATA_DIR": "/srv/ledger",
             "BLUESKY_BLOCKER_MAX_JOB_SIZE": "250",
+            "BLUESKY_BLOCKER_MAX_SEARCH_SIZE": "300",
         }
     )
 
@@ -31,6 +33,7 @@ def test_supplied_values_are_read() -> None:
     assert settings.daily_cap == 900
     assert settings.data_directory == Path("/srv/ledger")
     assert settings.maximum_job_size == 250
+    assert settings.maximum_search_size == 300
 
 
 @pytest.mark.parametrize(
@@ -44,6 +47,7 @@ def test_supplied_values_are_read() -> None:
                 "BLUESKY_BLOCKER_DAILY_CAP": "",
                 "BLUESKY_BLOCKER_DATA_DIR": "",
                 "BLUESKY_BLOCKER_MAX_JOB_SIZE": "",
+                "BLUESKY_BLOCKER_MAX_SEARCH_SIZE": "",
             },
             id="empty",
         ),
@@ -57,6 +61,7 @@ def test_every_setting_has_a_default(optional_variables: dict[str, str]) -> None
     assert settings.daily_cap == DEFAULT_DAILY_CAP
     assert settings.data_directory == DEFAULT_DATA_DIRECTORY
     assert settings.maximum_job_size == DEFAULT_MAXIMUM_JOB_SIZE
+    assert settings.maximum_search_size == DEFAULT_MAXIMUM_SEARCH_SIZE
 
 
 @pytest.mark.parametrize(
@@ -90,10 +95,13 @@ def test_invalid_caps_rejected_at_startup(
         )
 
 
+@pytest.mark.parametrize(
+    "variable", ["BLUESKY_BLOCKER_MAX_JOB_SIZE", "BLUESKY_BLOCKER_MAX_SEARCH_SIZE"]
+)
 @pytest.mark.parametrize("size", ["0", "many"])
-def test_invalid_maximum_job_size_is_rejected(size: str) -> None:
-    with pytest.raises(SettingsError, match="BLUESKY_BLOCKER_MAX_JOB_SIZE"):
-        read_settings({"BLUESKY_BLOCKER_MAX_JOB_SIZE": size})
+def test_invalid_maximum_size_is_rejected(variable: str, size: str) -> None:
+    with pytest.raises(SettingsError, match=variable):
+        read_settings({variable: size})
 
 
 def test_smallest_valid_caps_are_accepted() -> None:

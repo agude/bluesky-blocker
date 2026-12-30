@@ -53,6 +53,9 @@ async function startSearch() {
     ...kinds,
   });
   ownTaskId = task.task_id;
+  // So that a second tap does not start the same search again.
+  urlInput.value = "";
+  showChoices();
   await refresh();
 }
 
@@ -61,7 +64,7 @@ function makeSearch(task) {
   const { title, url } = describeJob({ action: "block", description: describeTask(task) }, []);
   const state = [describeTaskState(task)];
   if (task.status === "pending") {
-    state.push("The first search after a while takes a few minutes. You can close this page");
+    state.push("This can take a few minutes, and you can close this page");
   }
   const link =
     task.status === "done"

@@ -13,6 +13,7 @@ HOURLY_CAP_VARIABLE = "BLUESKY_BLOCKER_HOURLY_CAP"
 DAILY_CAP_VARIABLE = "BLUESKY_BLOCKER_DAILY_CAP"
 DATA_DIRECTORY_VARIABLE = "BLUESKY_BLOCKER_DATA_DIR"
 MAXIMUM_JOB_SIZE_VARIABLE = "BLUESKY_BLOCKER_MAX_JOB_SIZE"
+MAXIMUM_SEARCH_SIZE_VARIABLE = "BLUESKY_BLOCKER_MAX_SEARCH_SIZE"
 WEB_ORIGIN_VARIABLE = "BLUESKY_BLOCKER_WEB_ORIGIN"
 WEB_CLIENT_ID_VARIABLE = "BLUESKY_BLOCKER_WEB_CLIENT_ID"
 
@@ -23,6 +24,8 @@ DEFAULT_DAILY_CAP = 30_000
 DEFAULT_DATA_DIRECTORY = Path("/data")
 # What the default caps allow in one day.
 DEFAULT_MAXIMUM_JOB_SIZE = 10_000
+# Reading this many takes about 6 minutes, and no job goes on during that time.
+DEFAULT_MAXIMUM_SEARCH_SIZE = 100_000
 
 # What Bluesky charges for each record in a write request.
 POINTS_PER_CREATE = 3
@@ -38,10 +41,11 @@ class Settings:
     """The rate-limit caps and the storage location for one ledger.
 
     Caps are in rate-limit points. The maximum job size is the most accounts that one job may
-    block. It protects the account from a program that starts whatever it previewed.
+    block, unless its start allows more. It protects the account from a program that starts
+    whatever it previewed. The maximum search size is the most accounts that one page may lead to.
 
     Raises SettingsError if the hourly cap cannot fit one create or exceeds the daily cap, or if
-    the maximum job size is less than 1.
+    one of the sizes is less than 1.
     """
 
     # Only the worker uses this, and only while there is no sign-in with OAuth.
@@ -50,6 +54,7 @@ class Settings:
     daily_cap: int
     data_directory: Path
     maximum_job_size: int = DEFAULT_MAXIMUM_JOB_SIZE
+    maximum_search_size: int = DEFAULT_MAXIMUM_SEARCH_SIZE
 
     def __post_init__(self) -> None:
         if self.hourly_cap < POINTS_PER_CREATE:
@@ -62,10 +67,13 @@ class Settings:
                 f"{HOURLY_CAP_VARIABLE} is {self.hourly_cap}, "
                 f"which is more than {DAILY_CAP_VARIABLE} at {self.daily_cap}"
             )
-        if self.maximum_job_size < 1:
-            raise SettingsError(
-                f"{MAXIMUM_JOB_SIZE_VARIABLE} is {self.maximum_job_size}, but must be at least 1"
-            )
+        sizes = {
+            MAXIMUM_JOB_SIZE_VARIABLE: self.maximum_job_size,
+            MAXIMUM_SEARCH_SIZE_VARIABLE: self.maximum_search_size,
+        }
+        for variable, size in sizes.items():
+            if size < 1:
+                raise SettingsError(f"{variable} is {size}, but must be at least 1")
 
 
 _LOCAL_ORIGIN_PATTERN = re.compile(r"http://127\.0\.0\.1(:[1-9][0-9]{0,4})?")
@@ -147,6 +155,9 @@ def read_settings(environment: Mapping[str, str]) -> Settings:
         data_directory=Path(environment.get(DATA_DIRECTORY_VARIABLE) or DEFAULT_DATA_DIRECTORY),
         maximum_job_size=_read_number(
             environment, MAXIMUM_JOB_SIZE_VARIABLE, default=DEFAULT_MAXIMUM_JOB_SIZE
+        ),
+        maximum_search_size=_read_number(
+            environment, MAXIMUM_SEARCH_SIZE_VARIABLE, default=DEFAULT_MAXIMUM_SEARCH_SIZE
         ),
     )
 

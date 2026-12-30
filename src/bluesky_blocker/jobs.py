@@ -376,11 +376,12 @@ def start_job(
     *,
     expected_count: int,
     maximum_count: int | None = None,
+    allow_large: bool = False,
 ) -> None:
     """Classify a preview again and queue it, if it would block exactly the expected number.
 
     Raises UnexpectedCountError if the number differs, or JobTooLargeError if it is above the
-    maximum. The job is then still a preview, but keeps its new classification. Raises
+    maximum and `allow_large` is not set. The job is then still a preview, but keeps its new classification. Raises
     UnknownJobError or JobStateError.
     """
     with transaction(connection):
@@ -388,14 +389,19 @@ def start_job(
         require_action(connection, job_id, JobAction.BLOCK)
         classify_items(connection, job_id, lists)
         count = summarize_job(connection, job_id).accounts_to_block
-        is_too_large = maximum_count is not None and count > maximum_count
+        is_large = maximum_count is not None and count > maximum_count
+        is_too_large = is_large and not allow_large
         if count == expected_count and not is_too_large:
             connection.execute(
-                "UPDATE jobs SET status = ?, record_created_at = ?, started_at = ? WHERE id = ?",
+                """
+                UPDATE jobs SET status = ?, record_created_at = ?, started_at = ?, allows_large = ?
+                WHERE id = ?
+                """,
                 (
                     JobStatus.QUEUED,
                     _choose_record_created_at(connection, now),
                     to_microseconds(now),
+                    allow_large,
                     job_id,
                 ),
             )

@@ -307,6 +307,25 @@ def test_followed_accounts_are_counted_also_if_they_are_blocked_anyway(
     assert (job.followed_count, job.followed_pending_count) == (2, 1)
 
 
+def test_preview_shows_when_it_would_end(ledger: sqlite3.Connection) -> None:
+    caps = Caps(hourly=6, daily=24)
+    lists = AccountLists(followed_dids=frozenset(), block_records={})
+    dids = [f"did:web:account-{n}.example" for n in range(6)]
+    first, _ = (
+        preview_accounts(ledger, [NamedAccount(did=did) for did in group], lists, NOW).job_id
+        for group in (dids[:2], dids[2:])
+    )
+    start_job(ledger, first, lists, NOW, expected_count=2)
+
+    started, preview = read_report(ledger, caps, NOW).jobs
+
+    # Two blocks fit in an hour, and the shorter job goes first.
+    assert (started.finish_estimate, started.preview_estimate) == (NOW, None)
+    assert (preview.finish_estimate, preview.preview_estimate) == (None, NOW + 2 * HOUR)
+    paused = read_report(ledger, caps, NOW, is_paused=True).jobs[1]
+    assert paused.preview_estimate is None
+
+
 def test_job_details_show_counts_and_reasons(ledger: sqlite3.Connection) -> None:
     lists = AccountLists(followed_dids=frozenset({ALICE}), block_records={})
     accounts = [NamedAccount(did=did) for did in (OWNER, ALICE, BOB, CAROL)]

@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,7 @@ def run_worker(
     until: datetime,
     hourly_cap: int = DEFAULT_HOURLY_CAP,
     maximum_job_size: int = 10_000,
+    maximum_search_size: int = 100_000,
 ) -> None:
     settings = Settings(
         app_password=bluesky.app_password,
@@ -101,6 +103,7 @@ def run_worker(
         daily_cap=DEFAULT_DAILY_CAP,
         data_directory=directory,
         maximum_job_size=maximum_job_size,
+        maximum_search_size=maximum_search_size,
     )
     worker = Worker(settings, bluesky.make_client(), clock)
     clock.at(until, worker.request_stop)
@@ -586,7 +589,7 @@ def test_collection_that_fails_has_a_named_error_and_leaves_no_job(
     ]
     task_ids = [add_task(ledger, request, NOW) for request in requests]
 
-    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE, maximum_job_size=1)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE, maximum_search_size=1)
 
     errors = [read_error_name(ledger, task_id) for task_id in task_ids[:3]]
     assert errors == ["page_not_found", "too_many_accounts", "no_accounts"]
@@ -654,6 +657,64 @@ def test_jobs_go_on_between_collections(
 
     assert collections_before_write == [1]
     assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [2, 3, 4, 5, 6]
+
+
+def test_page_above_the_maximum_job_size_still_becomes_a_preview(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """The user sees how many accounts there are, and can then allow the job to be large."""
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", BOB: "bob.example"}
+    task_ids = [add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)]
+    for minute, allow_large in ((1, False), (2, True)):
+        request = StartRequest(job_id=1, expected_count=2, allow_large=allow_large)
+        clock.at(
+            NOW + minute * MINUTE,
+            partial(
+                lambda request: task_ids.append(add_task(ledger, request, clock.time)), request
+            ),
+        )
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 3 * MINUTE, maximum_job_size=1)
+
+    assert read_result(ledger, task_ids[0])["accounts_to_block"] == 2
+    assert read_error_name(ledger, task_ids[1]) == "job_too_large"
+    assert read_result(ledger, task_ids[2])["status"] == "queued"
+    assert set(bluesky.blocks.values()) == {ALICE, BOB}
+
+
+def test_waiting_task_shows_how_far_the_worker_is(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    people = {f"did:web:account-{n}.example": f"account-{n}.example" for n in range(3_000)}
+    bluesky.app_view.likers[POST_URI] = people
+    for did in people:
+        bluesky.follow(did)
+    for n in range(2_500):
+        bluesky.block(f"did:web:blocked-{n}.example")
+    task_id = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
+    seen: list[tuple[str, int]] = []
+
+    def look(_: object) -> None:
+        progress = read_task(ledger, task_id).progress
+        if progress is not None and (not seen or seen[-1] != (progress.step, progress.count)):
+            seen.append((progress.step, progress.count))
+
+    bluesky.app_view.before_request = look
+    bluesky.before_request = look
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 5 * MINUTE)
+
+    collected = [count for step, count in seen if step == "collecting"]
+    listed = [count for step, count in seen if step == "listing"]
+    assert [step for step, _ in seen] == ["collecting"] * len(collected) + ["listing"] * len(listed)
+    # Often enough for a person, but not after each of the parts.
+    assert 2 < len(collected) < 10
+    assert 2 < len(listed) < 10
+    assert collected == sorted(collected)
+    # The follows and the blocks are one count, which never goes back.
+    assert listed == sorted(listed)
+    assert listed[-1] > 3_000
+    assert read_task(ledger, task_id).progress is None
 
 
 def test_outage_while_collecting_fails_only_its_task(
@@ -749,6 +810,7 @@ def test_new_task_is_pending(ledger: sqlite3.Connection) -> None:
         # The list itself can be long, and it is in the job at the end.
         request={"is_plain_list": True, "include_followed": False},
         status=read_task(ledger, task_id).status,
+        progress=None,
         result=None,
         error=None,
         created_at=NOW,

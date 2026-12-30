@@ -722,6 +722,21 @@ def test_job_above_the_maximum_stays_a_preview(ledger: sqlite3.Connection) -> No
     assert read_job(ledger, job_id)["status"] == "queued"
 
 
+def test_job_above_the_maximum_starts_only_with_permission(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL)
+
+    with pytest.raises(UnexpectedCountError):
+        start_job(
+            ledger, job_id, make_lists(), NOW, expected_count=2, maximum_count=2, allow_large=True
+        )
+    start_job(
+        ledger, job_id, make_lists(), NOW, expected_count=3, maximum_count=2, allow_large=True
+    )
+
+    job = read_job(ledger, job_id)
+    assert (job["status"], job["allows_large"]) == ("queued", 1)
+
+
 def test_jobs_started_at_the_same_time_get_different_created_at_values(
     ledger: sqlite3.Connection,
 ) -> None:

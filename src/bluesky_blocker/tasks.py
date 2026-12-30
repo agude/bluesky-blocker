@@ -10,6 +10,7 @@ import sqlite3
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
 from bluesky_blocker.candidates import CandidatesError
@@ -43,8 +44,24 @@ _REQUEST_TYPES: dict[str, type[Request]] = {
 _NAMES = {request_type: name for name, request_type in _REQUEST_TYPES.items()}
 
 _SELECT_TASKS = """
-    SELECT id, operation, request, status, result, error, created_at, finished_at FROM tasks
+    SELECT id, operation, request, status, progress, result, error, created_at, finished_at
+    FROM tasks
 """
+
+
+class TaskStep(StrEnum):
+    """What the worker does for a pending task. The values are stored in the ledger."""
+
+    COLLECTING = "collecting"
+    LISTING = "listing"
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskProgress:
+    """How far a task is: the accounts found, or the follows and blocks of the user read."""
+
+    step: TaskStep
+    count: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +73,8 @@ class Task:
     # What was asked for, without the list of a preview. None for a task of an older version.
     request: Document | None
     status: TaskStatus
+    # None if the worker has not begun, and after the end.
+    progress: TaskProgress | None
     result: Document | None
     error: Document | None
     created_at: datetime
@@ -121,17 +140,35 @@ def list_tasks(connection: sqlite3.Connection, limit: int) -> list[Task]:
 
 
 def _make_task(row: tuple[Any, ...]) -> Task:
-    task_id, operation, request, status, result, error, created_at, finished_at = row
+    task_id, operation, request, status, progress, result, error, created_at, finished_at = row
     return Task(
         task_id=task_id,
         operation=operation,
         request=None if request is None else json.loads(request),
         status=TaskStatus(status),
+        progress=None if progress is None else _parse_progress(progress),
         result=None if result is None else json.loads(result),
         error=None if error is None else json.loads(error),
         created_at=from_microseconds(created_at),
         finished_at=None if finished_at is None else from_microseconds(finished_at),
     )
+
+
+def _parse_progress(text: str) -> TaskProgress:
+    values = json.loads(text)
+    return TaskProgress(step=TaskStep(values["step"]), count=values["count"])
+
+
+def save_progress(
+    connection: sqlite3.Connection, task_ids: Iterable[int], progress: TaskProgress
+) -> None:
+    """Show how far the worker is with tasks. A killed worker leaves it, and begins again."""
+    text = json.dumps(asdict(progress))
+    with transaction(connection):
+        connection.executemany(
+            "UPDATE tasks SET progress = ? WHERE id = ? AND status = 'pending'",
+            ((text, task_id) for task_id in task_ids),
+        )
 
 
 def make_task_document(task: Task) -> Document:
@@ -141,6 +178,7 @@ def make_task_document(task: Task) -> Document:
         "operation": task.operation,
         "request": task.request,
         "status": task.status,
+        "progress": None if task.progress is None else asdict(task.progress),
         "result": task.result,
         "error": task.error,
         "created_at": task.created_at.isoformat(),
@@ -197,7 +235,8 @@ def carry_out_task(
             return fail_task(connection, task.task_id, error, now)
         connection.execute(
             """
-            UPDATE tasks SET status = 'done', arguments = NULL, result = ?, finished_at = ?
+            UPDATE tasks
+            SET status = 'done', arguments = NULL, progress = NULL, result = ?, finished_at = ?
             WHERE id = ?
             """,
             (
@@ -214,7 +253,8 @@ def fail_task(connection: sqlite3.Connection, task_id: int, error: Exception, no
     document = make_error_document(error)
     connection.execute(
         """
-        UPDATE tasks SET status = 'failed', arguments = NULL, error = ?, finished_at = ?
+        UPDATE tasks
+        SET status = 'failed', arguments = NULL, progress = NULL, error = ?, finished_at = ?
         WHERE id = ?
         """,
         (json.dumps(document), to_microseconds(now), task_id),

@@ -91,9 +91,23 @@ test("a preview without accounts to block still says so", () => {
 });
 
 test("the question before a block names the number and the followed accounts", () => {
-  assert.equal(logic.askToStart(PREVIEW).question, "Block 1,234 accounts? You can undo it later.");
-  const { question } = logic.askToStart({ ...PREVIEW, followed_pending_count: 1 });
-  assert.match(question, /You follow 1 of them/);
+  const question = "Block 1,234 accounts? You can undo it later.";
+  assert.equal(logic.askToStart(PREVIEW, 10_000).question, question);
+  const withFollowed = logic.askToStart({ ...PREVIEW, followed_pending_count: 1 }, 10_000);
+  assert.match(withFollowed.question, /You follow 1 of them/);
+});
+
+test("only a job above the usual size asks for a second yes", () => {
+  assert.equal(logic.askToStart(PREVIEW, 1234).extra, null);
+  assert.match(logic.askToStart(PREVIEW, 1233).extra, /usual limit of 1,233 accounts/);
+  assert.equal(logic.askToStart(UNDO, 1).extra, null);
+});
+
+test("a task that waits says how far the worker is", () => {
+  const describe = (progress) => logic.describeTaskState({ status: "pending", progress });
+  assert.equal(describe(null), "Waiting for the worker");
+  assert.equal(describe({ step: "collecting", count: 6200 }), "Found 6,200 accounts so far");
+  assert.match(describe({ step: "listing", count: 34000 }), /follows and blocks, 34,000 so far/);
 });
 
 test("a job shows the start that waits, or why the last one failed", () => {

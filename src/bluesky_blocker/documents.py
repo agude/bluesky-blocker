@@ -80,6 +80,7 @@ def make_status_document(overview: Overview, job_id: int | None = None) -> Docum
         },
         "sign_in": None if sign_in is None else make_sign_in_document(sign_in),
         "next_send_time": _format_time(report.next_send_time),
+        "maximum_job_size": overview.maximum_job_size,
         "jobs": [_make_job(job) for job in jobs],
     }
 
@@ -168,6 +169,7 @@ def _make_job(job: JobReport) -> Document:
         "started_at": _format_time(job.started_at),
         "finished_at": _format_time(job.finished_at),
         "finish_estimate": _format_time(job.finish_estimate),
+        "preview_estimate": _format_time(job.preview_estimate),
     }
 
 

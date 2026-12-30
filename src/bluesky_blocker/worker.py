@@ -19,11 +19,12 @@ import logging
 import os
 import signal
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TypeVar
 
@@ -79,10 +80,13 @@ from bluesky_blocker.settlement import (
 )
 from bluesky_blocker.shown_sign_in import show_sign_in
 from bluesky_blocker.tasks import (
+    TaskProgress,
+    TaskStep,
     carry_out_task,
     fail_task,
     has_pending_tasks,
     read_pending_tasks,
+    save_progress,
 )
 from bluesky_blocker.xrpc import AccessToken, RateLimitedError, XrpcClient, XrpcError
 
@@ -96,6 +100,8 @@ LOCK_FILE = "worker.lock"
 
 _LONGEST_SLEEP = timedelta(seconds=5)
 _LONGEST_LISTING_AGE = timedelta(hours=6)
+# How often a task shows its progress.
+_PROGRESS_INTERVAL = timedelta(seconds=2)
 # A wait until this time ends only when a command changes the ledger, or when the worker stops.
 _NEVER = datetime.max.replace(tzinfo=UTC)
 
@@ -200,6 +206,7 @@ class Worker:
             waits=waits,
             client=self._client,
             maximum_job_size=self._settings.maximum_job_size,
+            maximum_search_size=self._settings.maximum_search_size,
             snapshots=SnapshotSchedule(connection, self._settings.data_directory, self._clock),
         )
 
@@ -372,6 +379,7 @@ class _JobLoop:
     waits: _Waits
     client: XrpcClient
     maximum_job_size: int
+    maximum_search_size: int
     snapshots: SnapshotSchedule
 
     size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
@@ -467,7 +475,9 @@ class _JobLoop:
                     break
                 has_collected = True
             try:
-                accounts = resolve_accounts(task.request, self._find_did, self._collect)
+                accounts = resolve_accounts(
+                    task.request, self._find_did, partial(self._collect, task.task_id)
+                )
                 ready_tasks.append((task, accounts))
             except (CandidatesError, CollectionError, IdentityError, XrpcError) as error:
                 name = fail_task(self.connection, task.task_id, error, self.clock.now())
@@ -475,7 +485,10 @@ class _JobLoop:
         if not ready_tasks:
             return
         may_reuse_blocks = all(only_saves_preview(task.request) for task, _ in ready_tasks)
-        current = self._list_follows() if may_reuse_blocks else self._list_accounts()
+        task_ids = [task.task_id for task, _ in ready_tasks]
+        current = (
+            self._list_follows(task_ids) if may_reuse_blocks else self._list_accounts(task_ids)
+        )
         if current is None:
             return
         for task, accounts in ready_tasks:
@@ -507,16 +520,36 @@ class _JobLoop:
                     raise
                 self.waits.wait_to_retry(error, failure_count)
 
-    def _collect(self, page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
+    def _collect(self, task_id: int, page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
         """Read the accounts that a page leads to. If the worker has to stop, the task waits."""
+        show_count = self._make_progress([task_id], TaskStep.COLLECTING)
+
+        def count_accounts(count: int) -> None:
+            show_count(count)
+            self.lifecycle.check_in()
+
         return collect_accounts(
             self.client,
             page,
             kinds,
-            maximum_count=self.maximum_job_size,
+            maximum_count=self.maximum_search_size,
             wait_to_retry=self.waits.wait_to_retry,
-            on_read=lambda _: self.lifecycle.check_in(),
+            on_read=count_accounts,
         )
+
+    def _make_progress(self, task_ids: Sequence[int], step: TaskStep) -> Callable[[int], None]:
+        """Return a function that shows a count for tasks, but not each one, to spare the disk."""
+        shown_at: datetime | None = None
+
+        def show_count(count: int) -> None:
+            nonlocal shown_at
+            now = self.clock.now()
+            # The clock can be set back.
+            if shown_at is None or abs(now - shown_at) >= _PROGRESS_INTERVAL:
+                shown_at = now
+                save_progress(self.connection, task_ids, TaskProgress(step=step, count=count))
+
+        return show_count
 
     # Listings
 
@@ -527,10 +560,10 @@ class _JobLoop:
     def _is_outdated(self, listed_at: datetime) -> bool:
         return self.clock.now() - listed_at > _LONGEST_LISTING_AGE
 
-    def _list_accounts(self) -> CurrentLists | None:
+    def _list_accounts(self, task_ids: Sequence[int] = ()) -> CurrentLists | None:
         """Leave out accounts that the user has followed or blocked since the last listing.
 
-        Return the lists, or None after a wait if the listing failed.
+        `task_ids` are the tasks that wait for this, which then show the progress. Return the lists, or None after a wait if the listing failed.
         """
         began_at = self.clock.now()
         lists = self._list(
@@ -538,13 +571,14 @@ class _JobLoop:
                 self.connection, self.repository, began_at, wait_to_retry, on_page
             ),
             "follows and blocks",
+            task_ids,
         )
         if lists is None:
             return None
         self.last_listing = CurrentLists(lists=lists, began_at=began_at)
         return self.last_listing
 
-    def _list_follows(self) -> CurrentLists | None:
+    def _list_follows(self, task_ids: Sequence[int]) -> CurrentLists | None:
         """Return the current follows with the blocks of the last listing.
 
         Whoever classifies a job adds the blocks that the ledger has made or removed since. Without
@@ -553,13 +587,14 @@ class _JobLoop:
         """
         last_listing = self.last_listing
         if last_listing is None or self._is_outdated(last_listing.began_at):
-            return self._list_accounts()
+            return self._list_accounts(task_ids)
         began_at = self.clock.now()
         followed_dids = self._list(
             lambda wait_to_retry, on_page: list_followed_dids(
                 self.repository, wait_to_retry, on_page
             ),
             "follows",
+            task_ids,
         )
         if followed_dids is None:
             return None
@@ -570,16 +605,25 @@ class _JobLoop:
         self,
         read: Callable[[Callable[[XrpcError, int], None], Callable[[int], None]], _T],
         description: str,
+        task_ids: Sequence[int],
     ) -> _T | None:
         """Run a listing, which takes `wait_to_retry` and `on_page`. Return None if it failed."""
         page_count = 0
+        # The count of `on_page` starts again with the blocks, after the follows.
+        last_count = earlier_count = 0
+        show_count = self._make_progress(task_ids, TaskStep.LISTING)
 
         def wait_to_retry(error: XrpcError, _: int) -> None:
             self._wait_after_failed_read(error)
 
-        def count_page(_: int) -> None:
-            nonlocal page_count
+        def count_page(count: int) -> None:
+            nonlocal page_count, last_count, earlier_count
             page_count += 1
+            if count <= last_count:
+                earlier_count += last_count
+            last_count = count
+            if task_ids:
+                show_count(earlier_count + count)
             self.read_failures = 0
             self.lifecycle.check_in()
 

@@ -73,10 +73,14 @@ class PreviewRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class StartRequest:
-    """Queue the preview of a block job or of a revert, if it has the expected number."""
+    """Queue the preview of a block job or of a revert, if it has the expected number.
+
+    `allow_large` lets this one job block more accounts than the settings allow.
+    """
 
     job_id: int
     expected_count: int
+    allow_large: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -309,6 +313,7 @@ def _start(
             now,
             expected_count=request.expected_count,
             maximum_count=maximum_job_size,
+            allow_large=request.allow_large,
         )
     else:
         start_revert(
