@@ -978,6 +978,9 @@ class BlockJobs(RuleBasedStateMachine):
             event("worker killed with an unsettled delete batch")
         if self.worker_listing is not None and self.worker.stop.is_request(LIST):
             event("worker killed during a listing")
+        # The reply to this batch, if there was one, is lost with the worker, which had not saved it.
+        for item in self.ledger.find_items(ItemStatus.IN_FLIGHT):
+            self.find_any_job(item.job_id).refused_in_a_row.discard(item.did)
         self.worker.kill()
         self.clock.time += downtime
         self.start_worker(caps)
