@@ -7,6 +7,8 @@ ledger stores only a hash.
 
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -22,6 +24,7 @@ from bluesky_blocker.oauth import (
     NotSignedInError,
     OAuthClient,
     PendingSignIn,
+    SignInError,
     WrongAddressError,
     confirm_identity,
     make_local_client,
@@ -36,8 +39,14 @@ CALLBACK_PATH = "/sign-in/callback"
 SESSION_LIFETIME = timedelta(days=30)
 # The time that the user has on Bluesky's pages.
 SIGN_IN_LIFETIME = timedelta(minutes=10)
+# The time that a user who comes back waits for the sign-in of somebody else.
+_LONGEST_WAIT = timedelta(seconds=10)
 # Anybody who reaches the website can start a sign-in, so do not keep any number of them.
 _MAXIMUM_PENDING_COUNT = 20
+
+
+class SignInBusyError(SignInError):
+    """Another sign-in is under way. The same request can succeed a moment later."""
 
 
 def make_identity_client(settings: WebSettings) -> OAuthClient:
@@ -83,21 +92,27 @@ class BrowserSignIns:
         self._oauth_client = make_identity_client(settings)
         self._client = client
         self._clock = clock
+        # For `_started`, and never held during a request.
         self._lock = Lock()
+        # Held while Bluesky is asked, so one at a time. The client is not made for several threads,
+        # and strangers must not use up the threads that the API needs too.
+        self._client_lock = Lock()
         self._started: dict[str, _StartedSignIn] = {}
 
     def start(self, connection: sqlite3.Connection) -> tuple[str, str]:
         """Return a secret for the browser, and the link that it has to open.
 
         Raises NotSignedInError if the ledger has no account, because then nobody may come in.
-        Raises SignInError, IdentityError, or XrpcError if Bluesky does not accept the sign-in.
+        Raises SignInBusyError during the start of another sign-in. Raises SignInError,
+        IdentityError, or XrpcError if Bluesky does not accept this one.
         """
         did = read_owner(connection)
         if did is None:
             raise NotSignedInError("the ledger has no account yet")
-        account = Account(did=did, handle=find_handle(self._client, did))
-        pds = find_pds(self._client, did)
-        pending = start_sign_in(self._client, self._clock, account, pds, self._oauth_client)
+        with self._use_client(timedelta(0)):
+            account = Account(did=did, handle=find_handle(self._client, did))
+            pds = find_pds(self._client, did)
+            pending = start_sign_in(self._client, self._clock, account, pds, self._oauth_client)
         secret = secrets.token_urlsafe(32)
         now = self._clock.now()
         with self._lock:
@@ -114,7 +129,8 @@ class BrowserSignIns:
         finished only once.
 
         Raises SignInError if the answer does not belong to a sign-in of this browser, or if the
-        user is not the owner. Raises XrpcError if Bluesky does not confirm the user now.
+        user is not the owner. Raises SignInBusyError if another sign-in takes too long, and the
+        browser can then ask again. Raises XrpcError if Bluesky does not confirm the user now.
         """
         with self._lock:
             started = self._started.get(secret)
@@ -122,11 +138,21 @@ class BrowserSignIns:
             raise WrongAddressError("this browser has no sign-in that waits")
         pending = started.pending
         code = read_code(pending, f"{pending.client.redirect_uri}?{query}")
-        with self._lock:
-            if self._started.pop(secret, None) is None:
-                raise WrongAddressError("this sign-in was used already")
-        confirm_identity(self._client, self._clock, pending, code)
+        with self._use_client(_LONGEST_WAIT):
+            with self._lock:
+                if self._started.pop(secret, None) is None:
+                    raise WrongAddressError("this sign-in was used already")
+            confirm_identity(self._client, self._clock, pending, code)
         return _start_session(connection, self._clock.now())
+
+    @contextmanager
+    def _use_client(self, longest_wait: timedelta) -> Iterator[None]:
+        if not self._client_lock.acquire(timeout=longest_wait.total_seconds()):
+            raise SignInBusyError("another sign-in is under way. Try again in a moment")
+        try:
+            yield
+        finally:
+            self._client_lock.release()
 
 
 def is_valid_session(connection: sqlite3.Connection, secret: str, now: datetime) -> bool:

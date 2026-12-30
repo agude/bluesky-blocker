@@ -37,6 +37,7 @@ from bluesky_blocker.browser_access import (
     SESSION_LIFETIME,
     SIGN_IN_LIFETIME,
     BrowserSignIns,
+    SignInBusyError,
     end_session,
     is_valid_session,
 )
@@ -333,6 +334,8 @@ def _make_problem_answer(error: Exception) -> Response:
     match error:
         case NotSignedInError():
             return _make_page(make_problem_page(str(error)), HTTPStatus.CONFLICT)
+        case SignInBusyError():
+            return _make_page(make_problem_page(str(error)), HTTPStatus.SERVICE_UNAVAILABLE)
         case SignInError():
             return _make_page(make_problem_page(str(error)), HTTPStatus.FORBIDDEN)
         case _:

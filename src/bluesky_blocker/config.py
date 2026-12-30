@@ -88,6 +88,8 @@ class WebSettings:
         if _LOCAL_ORIGIN_PATTERN.fullmatch(self.origin):
             if self.client_id is not None:
                 raise SettingsError(f"{WEB_CLIENT_ID_VARIABLE} is not for a website on 127.0.0.1")
+            if self.origin.endswith(":80"):
+                raise SettingsError(f"{WEB_ORIGIN_VARIABLE} must leave out the usual port, 80")
             return
         if (
             not is_https_origin(self.origin)

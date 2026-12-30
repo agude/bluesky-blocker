@@ -351,7 +351,9 @@ def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
     try:
         yield
     finally:
-        connection.execute("ROLLBACK")
+        # As in `transaction`, SQLite may have ended it already.
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
 
 
 @contextmanager

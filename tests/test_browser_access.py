@@ -16,6 +16,7 @@ from fake_clock import FakeClock
 from fake_oauth import FakeOAuthServer
 from fake_pds import FakeBluesky
 
+from bluesky_blocker import browser_access
 from bluesky_blocker.api_tokens import create_token
 from bluesky_blocker.browser_access import CALLBACK_PATH, SESSION_LIFETIME, SIGN_IN_LIFETIME
 from bluesky_blocker.cli import run
@@ -300,12 +301,40 @@ def test_many_started_sign_ins_do_not_fill_the_memory(website: Website) -> None:
     assert first.come_back(old_address).status_code == 403
 
 
+def test_slow_sign_ins_of_strangers_do_not_use_up_the_service(
+    website: Website, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bluesky answers only one sign-in at a time, and the others end at once."""
+    monkeypatch.setattr(browser_access, "_LONGEST_WAIT", timedelta(0))
+    owner = Browser(website)
+    address = website.server.approve(owner.start_sign_in())
+    statuses: list[int] = []
+
+    def act_during_a_request(name: str) -> None:
+        website.server.before_form = lambda name: None
+        statuses.append(Browser(website).send("POST", "/sign-in").status_code)
+        statuses.append(owner.come_back(address).status_code)
+
+    website.server.before_form = act_during_a_request
+
+    assert Browser(website).send("POST", "/sign-in").status_code == 303
+
+    assert statuses == [503, 503]
+    # The owner reloads the page, and the answer from Bluesky still works.
+    assert owner.come_back(address).status_code == 303
+    assert owner.is_signed_in
+
+
 def test_outage_shows_nothing_about_the_account(browser: Browser) -> None:
     server = browser.website.server
-    server.answers["par"] = httpx.Response(503)
+    # The address of the first request has the DID in it.
+    server.bluesky.lookup_answers.append(httpx.Response(503))
     response = browser.send("POST", "/sign-in")
     assert response.status_code == 502
     assert not any(name in response.text for name in (FakeBluesky.did, FakeBluesky.handle))
+
+    server.answers["par"] = httpx.Response(503)
+    assert browser.send("POST", "/sign-in").status_code == 502
 
     server.answers["token"] = httpx.Response(503)
     response = browser.come_back(server.approve(browser.start_sign_in()))
@@ -442,6 +471,7 @@ def test_pages_run_no_script_and_fit_in_no_frame(browser: Browser) -> None:
         (ORIGIN, "https://files.example:8443/client.json"),
         (ORIGIN, "http://files.example/client.json"),
         (LOCAL_ORIGIN, CLIENT_ID),
+        ("http://127.0.0.1:80", None),
         ("", CLIENT_ID),
     ],
 )
