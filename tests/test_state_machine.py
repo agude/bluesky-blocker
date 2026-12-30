@@ -39,7 +39,8 @@ from unittest import mock
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FOLLOW, FakeBluesky, Fault, ReceivedRequest, give_up
+from fake_oauth import FakeOAuthServer
+from fake_pds import BLOCK, FOLLOW, REFRESH, FakeBluesky, Fault, ReceivedRequest, give_up
 from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule
@@ -74,6 +75,7 @@ from bluesky_blocker.limits import Caps
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.reverts import preview_revert, resume_revert, start_revert
+from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.worker import LEDGER_FILE, Worker
 from bluesky_blocker.xrpc import RateLimitedError, XrpcError
 
@@ -92,8 +94,6 @@ DAY = timedelta(hours=24)
 LIST = "com.atproto.repo.listRecords"
 READ = "com.atproto.repo.getRecord"
 WRITE = "com.atproto.repo.applyWrites"
-SIGN_IN = "com.atproto.server.createSession"
-REFRESH = "com.atproto.server.refreshSession"
 
 # So few that jobs share most of them, but enough for a job to fail.
 REJECTIONS_THAT_FAIL_A_JOB = 5
@@ -693,14 +693,12 @@ some_accounts = st.lists(
 some_changes = st.sets(st.sampled_from(ACCOUNTS), min_size=1)
 some_answers = st.sampled_from(Answer)
 some_troubles = st.one_of(
-    st.lists(
-        st.tuples(st.sampled_from([LIST, READ, WRITE, SIGN_IN, REFRESH]), some_answers), max_size=3
-    ),
+    st.lists(st.tuples(st.sampled_from([LIST, READ, WRITE, REFRESH]), some_answers), max_size=3),
     st.lists(some_answers, min_size=1, max_size=4).map(
         lambda answers: [(WRITE, answer) for answer in answers]
     ),
     # Enough failures in a row to end a listing.
-    st.tuples(st.sampled_from([LIST, READ, WRITE, SIGN_IN]), some_answers).map(
+    st.tuples(st.sampled_from([LIST, READ, WRITE, REFRESH]), some_answers).map(
         lambda trouble: [trouble] * MAXIMUM_PAGE_FAILURES
     ),
 )
@@ -727,6 +725,8 @@ class BlockJobs(RuleBasedStateMachine):
         self.path = Path(self.resources.enter_context(TemporaryDirectory())) / LEDGER_FILE
         with closing(open_ledger(self.path, NOW)) as connection:
             bind_owner(connection, OWNER)
+        self.oauth_server = FakeOAuthServer(self.pds, self.clock)
+        self.oauth_server.save_session(self.path.parent)
         self.connection = self.resources.enter_context(closing(connect(self.path, NOW)))
         self.resources.enter_context(mock.patch.object(worker_module, "open_ledger", connect))
         # A snapshot every simulated hour makes the machine too slow, and the snapshots are
@@ -822,7 +822,12 @@ class BlockJobs(RuleBasedStateMachine):
     @property
     def has_new_token(self) -> bool:
         requests = self.pds.requests[self.requests_at_expiry :]
-        return any(request.method in (SIGN_IN, REFRESH) for request in requests)
+        return any(request.method == REFRESH for request in requests)
+
+    @property
+    def needs_sign_in(self) -> bool:
+        session = SessionFile(self.path.parent).read()
+        return session is None or session.ends_at <= self.clock.time
 
     @property
     def scene(self) -> Scene:
@@ -952,7 +957,6 @@ class BlockJobs(RuleBasedStateMachine):
     def start_worker(self, caps: Caps) -> None:
         self.caps = caps
         settings = Settings(
-            app_password=self.pds.app_password,
             hourly_cap=caps.hourly,
             daily_cap=caps.daily,
             data_directory=self.path.parent,
@@ -1077,12 +1081,21 @@ class BlockJobs(RuleBasedStateMachine):
         self.pds.refused_subjects = set(dids)
 
     @precondition(lambda self: self.has_new_token)
-    @rule(is_refresh_refused=st.booleans())
-    def expire_tokens(self, is_refresh_refused: bool) -> None:
+    @rule(is_session_ended=st.booleans())
+    def expire_tokens(self, is_session_ended: bool) -> None:
+        """Refuse the token of the worker, and with an ended session, every later one too."""
         self.requests_at_expiry = len(self.pds.requests)
+        # A request that is under way already has a token of the PDS.
         self.pds.expire_tokens()
-        if is_refresh_refused:
-            self.pds.expire_refresh_tokens()
+        self.oauth_server.expire_access()
+        if is_session_ended:
+            self.oauth_server.end_all_sessions()
+
+    @precondition(lambda self: self.worker.stop.kind is StopKind.SLEEP and self.needs_sign_in)
+    @rule()
+    def sign_in_again(self) -> None:
+        event("signed in again")
+        self.oauth_server.save_session(self.path.parent)
 
     @precondition(lambda self: self.worker.stop.kind is StopKind.SLEEP)
     @rule(duration=st.sampled_from([MINUTE, HOUR, 6 * HOUR + SECOND, DAY]))
@@ -1202,6 +1215,8 @@ class BlockJobs(RuleBasedStateMachine):
         sleep = 5 * SECOND
         for _ in range(MAXIMUM_STOPS):
             if self.worker.stop.kind is StopKind.SLEEP and self.ledger.has_work:
+                if self.needs_sign_in:
+                    self.sign_in_again()
                 self.sleep_longer(sleep)
                 sleep *= 2
             elif self.worker.stop.kind in (StopKind.REQUEST, StopKind.TRANSACTION):
@@ -1244,7 +1259,8 @@ class BlockJobs(RuleBasedStateMachine):
                 event("worker gave up a listing")
                 self.worker_listing_began_at = None
                 self.worker_page_failures = 0
-        if self.ledger.listed_at != before.listed_at:
+        # Without a sign-in, the worker forgets when it listed the account, so that it does so again.
+        if self.ledger.listed_at not in (None, before.listed_at):
             event("worker finished a listing")
             self.check_worker_listing(before)
             self.worker_listing_began_at = None

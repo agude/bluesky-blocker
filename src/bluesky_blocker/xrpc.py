@@ -123,8 +123,8 @@ class XrpcResult:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ProvenToken:
-    """An access token that works only with a proof for each request (DPoP).
+class AccessToken:
+    """A token for writes, which works only with a proof for each request (DPoP).
 
     `prove` returns the proof for the address of a POST request and the server's last nonce,
     which is None before the first one.
@@ -132,10 +132,6 @@ class ProvenToken:
 
     text: str = field(repr=False)
     prove: Callable[[str, str | None], str] = field(repr=False)
-
-
-# A plain token works for whoever has it.
-AccessToken = str | ProvenToken
 
 
 class XrpcClient:
@@ -175,8 +171,8 @@ class XrpcClient:
         origin: str,
         method: str,
         *,
-        body: Mapping[str, object] | None = None,
-        token: AccessToken | None = None,
+        body: Mapping[str, object],
+        token: AccessToken,
     ) -> XrpcResult:
         """Call an XRPC method that can change something. Procedures do not count as reads.
 
@@ -184,28 +180,19 @@ class XrpcClient:
         """
         _check_origin(origin)
         url = f"{origin}/xrpc/{method}"
-        headers = {}
-        if token is not None:
-            text = token.text if isinstance(token, ProvenToken) else token
-            if not is_token(text):
-                raise ValueError("the token is empty or has a character other than visible ASCII")
-            scheme = "DPoP" if isinstance(token, ProvenToken) else "Bearer"
-            headers["Authorization"] = f"{scheme} {text}"
-        content = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            # httpx would write the body as UTF-8. If that failed, its error would hold the body.
-            content = json.dumps(body).encode("ascii")
+        if not is_token(token.text):
+            raise ValueError("the token is empty or has a character other than visible ASCII")
+        headers = {"Authorization": f"DPoP {token.text}", "Content-Type": "application/json"}
+        # httpx would write the body as UTF-8. If that failed, its error would hold the body.
+        content = json.dumps(body).encode("ascii")
 
         def build_request(proof: Mapping[str, str]) -> httpx.Request:
             return self._http.build_request(
                 "POST", url, headers={**headers, **proof}, content=content
             )
 
-        if isinstance(token, ProvenToken):
-            answer = self._exchange_with_proof(url, partial(token.prove, url), build_request)
-            return _interpret_response(answer.response, answer.target, answer.limit)
-        return self._send(build_request({}))
+        answer = self._exchange_with_proof(url, partial(token.prove, url), build_request)
+        return _interpret_response(answer.response, answer.target, answer.limit)
 
     def post_form(
         self,

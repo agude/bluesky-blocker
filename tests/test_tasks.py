@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fake_app_view import LIKES, POSTS, RELATIONSHIPS, make_post
 from fake_clock import FakeClock
+from fake_oauth import sign_in_earlier
 from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
 
 from bluesky_blocker import worker as worker_module
@@ -77,8 +78,11 @@ def clock() -> ActingClock:
 
 
 @pytest.fixture
-def bluesky(clock: ActingClock) -> FakeBluesky:
-    return FakeBluesky(clock)
+def bluesky(clock: ActingClock, tmp_path: Path) -> FakeBluesky:
+    """Return the server, after a sign-in for the workers of the test."""
+    bluesky = FakeBluesky(clock)
+    sign_in_earlier(bluesky, clock, tmp_path)
+    return bluesky
 
 
 @pytest.fixture
@@ -99,7 +103,6 @@ def run_worker(
     maximum_search_size: int = 100_000,
 ) -> None:
     settings = Settings(
-        app_password=bluesky.app_password,
         hourly_cap=hourly_cap,
         daily_cap=DEFAULT_DAILY_CAP,
         data_directory=directory,
@@ -618,7 +621,6 @@ def test_worker_that_ends_while_it_collects_does_the_whole_task_again(
 
     bluesky.app_view.before_request = end_worker
     settings = Settings(
-        app_password=bluesky.app_password,
         hourly_cap=DEFAULT_HOURLY_CAP,
         daily_cap=DEFAULT_DAILY_CAP,
         data_directory=tmp_path,

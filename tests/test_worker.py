@@ -20,7 +20,8 @@ from pathlib import Path
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import FOLLOW, FakeBluesky, FakePds, Fault, ReceivedRequest, give_up
+from fake_oauth import sign_in_earlier
+from fake_pds import FOLLOW, REFRESH, FakeBluesky, FakePds, Fault, ReceivedRequest, give_up
 
 from bluesky_blocker import backup as backup_module
 from bluesky_blocker import worker as worker_module
@@ -48,6 +49,7 @@ from bluesky_blocker.ledger import bind_owner, open_ledger
 from bluesky_blocker.limits import MAXIMUM_BATCH_SIZE, Caps
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, BlockCreate, Repository
 from bluesky_blocker.reverts import preview_revert, start_revert
+from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.worker import (
     LEDGER_FILE,
     Worker,
@@ -72,7 +74,6 @@ DAVE = "did:web:dave.example"
 LIST = "com.atproto.repo.listRecords"
 READ = "com.atproto.repo.getRecord"
 WRITE = "com.atproto.repo.applyWrites"
-SIGN_IN = "com.atproto.server.createSession"
 
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
@@ -132,8 +133,11 @@ def clock() -> ScriptedClock:
 
 
 @pytest.fixture
-def bluesky(clock: ScriptedClock) -> FakeBluesky:
-    return FakeBluesky(clock)
+def bluesky(clock: ScriptedClock, tmp_path: Path) -> FakeBluesky:
+    """Return the server, after a sign-in for the workers of the test."""
+    bluesky = FakeBluesky(clock)
+    sign_in_earlier(bluesky, clock, tmp_path)
+    return bluesky
 
 
 @pytest.fixture
@@ -149,14 +153,8 @@ def make_settings(
     *,
     hourly_cap: int = DEFAULT_HOURLY_CAP,
     daily_cap: int = DEFAULT_DAILY_CAP,
-    app_password: str | None = "synthetic-app-password",
 ) -> Settings:
-    return Settings(
-        app_password=app_password,
-        hourly_cap=hourly_cap,
-        daily_cap=daily_cap,
-        data_directory=directory,
-    )
+    return Settings(hourly_cap=hourly_cap, daily_cap=daily_cap, data_directory=directory)
 
 
 @pytest.fixture
@@ -571,7 +569,7 @@ def test_every_time_in_the_ledger_shows_that_the_clock_is_behind(
 # Failures
 
 
-@pytest.mark.parametrize("method", [LIST, SIGN_IN, WRITE])
+@pytest.mark.parametrize("method", [LIST, REFRESH, WRITE])
 def test_outage_retries_without_failing_the_job(
     ledger: sqlite3.Connection,
     bluesky: FakeBluesky,
@@ -618,8 +616,8 @@ def test_outage_retries_without_failing_the_job(
     assert read_worker_error(ledger) == (None, None)
 
 
-@pytest.mark.parametrize("reason", ["password", "account"])
-def test_refused_sign_in_does_not_stop_the_worker(
+@pytest.mark.parametrize("reason", ["server", "account"])
+def test_refused_renewal_does_not_stop_the_worker(
     ledger: sqlite3.Connection,
     bluesky: FakeBluesky,
     clock: ScriptedClock,
@@ -629,60 +627,57 @@ def test_refused_sign_in_does_not_stop_the_worker(
     job_id = start(ledger, ALICE)
     solved_at = NOW + 2 * HOUR
     refusals = {
-        "password": httpx.Response(401, json={"error": "AuthenticationRequired"}),
-        "account": httpx.Response(
-            200, json={"did": ALICE, "accessJwt": "access", "refreshJwt": "refresh"}
-        ),
+        "server": httpx.Response(400, json={"error": "temporarily_unavailable"}),
+        "account": httpx.Response(200, json={"sub": ALICE}),
     }
 
-    def refuse_sign_in(request: ReceivedRequest) -> None:
-        if request.method == SIGN_IN and clock.time < solved_at:
+    def refuse_renewal(request: ReceivedRequest) -> None:
+        if request.method == REFRESH and clock.time < solved_at:
             bluesky.fail_next(refusals[reason])
 
-    bluesky.before_request = refuse_sign_in
-    # A command that changes the ledger must not cause a sign-in before its time.
+    bluesky.before_request = refuse_renewal
+    # A command that changes the ledger must not cause another try before its time.
     for minutes in range(1, 60, 6):
         clock.at(NOW + minutes * MINUTE, lambda: start(ledger, BOB, now=clock.time))
     errors = watch_worker_error(clock, ledger, NOW + HOUR)
 
     run_until(worker, clock, solved_at + LONGEST_RETRY_DELAY + MINUTE)
 
-    times = [request.time for request in find_requests(bluesky, SIGN_IN)]
+    times = [request.time for request in find_requests(bluesky, REFRESH)]
     delays = [round((later - earlier).total_seconds()) for earlier, later in pairwise(times)]
     assert delays[:8] == [10, 20, 40, 80, 160, 320, 600, 600]
     assert set(delays[8:]) == {600}
     assert errors[0] is not None
-    assert "createSession" in errors[0]
+    assert {"server": "temporarily_unavailable", "account": "another account"}[reason] in errors[0]
     assert "did:" not in errors[0]
     assert read_job_status(ledger, job_id) == "completed"
     assert read_worker_error(ledger) == (None, None)
 
 
-def test_sign_in_failures_count_until_a_write_gets_past_the_token_check(
+def test_renewal_failures_count_until_a_write_gets_past_the_token_check(
     ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker
 ) -> None:
     start(ledger, ALICE)
     refusals = iter([True, True, False, True])
 
     def refuse(request: ReceivedRequest) -> None:
-        if request.method == SIGN_IN and next(refusals, False):
-            bluesky.fail_next(httpx.Response(401, json={"error": "AuthenticationRequired"}))
+        if request.method == REFRESH and next(refusals, False):
+            bluesky.fail_next(httpx.Response(503))
         if request.method == WRITE and len(find_requests(bluesky, WRITE)) == 1:
             bluesky.expire_tokens()
-            bluesky.expire_refresh_tokens()
 
     bluesky.before_request = refuse
 
     run_until(worker, clock, NOW + 5 * MINUTE)
 
-    times = [request.time for request in find_requests(bluesky, SIGN_IN)]
+    times = [request.time for request in find_requests(bluesky, REFRESH)]
     delays = [round((later - earlier).total_seconds()) for earlier, later in pairwise(times)]
-    # The third sign-in works, but the server refuses its token.
+    # The third renewal works, but the server refuses its token.
     assert delays == [10, 20, 0, 40]
     assert list(bluesky.blocks.values()) == [ALICE]
 
 
-@pytest.mark.parametrize("method", [LIST, SIGN_IN, READ])
+@pytest.mark.parametrize("method", [LIST, REFRESH, READ])
 def test_rate_limited_request_waits_for_its_own_reset(
     ledger: sqlite3.Connection,
     bluesky: FakeBluesky,
@@ -735,10 +730,9 @@ def test_new_failures_start_with_a_short_wait(
     ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker
 ) -> None:
     def start_with_failures(did: str) -> None:
-        """Start a job, and let its first listing and its first sign-in fail."""
+        """Start a job, and let its first listing and its first renewal fail."""
         start(ledger, did, now=clock.time)
-        bluesky.expire_refresh_tokens()
-        methods = [LIST, SIGN_IN]
+        methods = [LIST, REFRESH]
 
         def fail_first(request: ReceivedRequest) -> None:
             if request.method in methods:
@@ -747,13 +741,13 @@ def test_new_failures_start_with_a_short_wait(
 
         bluesky.before_request = fail_first
 
-    # The second job needs a new listing and a new session, because those of the first are old.
+    # The second job needs a new listing and a new token, because those of the first are old.
     clock.at(NOW + MINUTE, lambda: start_with_failures(ALICE))
     clock.at(NOW + 7 * HOUR, lambda: start_with_failures(BOB))
 
     run_until(worker, clock, NOW + 7 * HOUR + MINUTE)
 
-    for method in (LIST, SIGN_IN):
+    for method in (LIST, REFRESH):
         times = [request.time for request in find_requests(bluesky, method)]
         waits = [later - earlier for earlier, later in pairwise(times)]
         assert [round(wait / SECOND) for wait in waits if SECOND < wait < HOUR] == [10, 10]
@@ -805,7 +799,12 @@ def test_problem_is_not_shown_after_the_only_job_is_cancelled(
     ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ScriptedClock, worker: Worker
 ) -> None:
     job_id = start(ledger, ALICE)
-    bluesky.app_password = "another-password"
+
+    def refuse_renewal(request: ReceivedRequest) -> None:
+        if request.method == REFRESH:
+            bluesky.fail_next(httpx.Response(503))
+
+    bluesky.before_request = refuse_renewal
     clock.at(NOW + MINUTE, lambda: cancel_job(ledger, job_id, clock.time))
     # The wait that began before the cancellation ends first.
     errors = watch_worker_error(
@@ -1181,7 +1180,7 @@ def test_lists_are_read_again_before_a_batch_after_six_hours(
     [
         pytest.param(LIST, 2, id="during-a-listing"),
         pytest.param(READ, 2, id="during-record-reads"),
-        pytest.param(SIGN_IN, 1, id="during-a-sign-in"),
+        pytest.param(REFRESH, 1, id="during-a-renewal"),
         pytest.param(WRITE, 1, id="during-a-write"),
     ],
 )
@@ -1257,9 +1256,11 @@ def test_messages_name_jobs_but_no_accounts_or_tokens(
     bluesky: FakeBluesky,
     clock: ScriptedClock,
     worker: Worker,
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="bluesky_blocker")
+    sessions = [SessionFile(tmp_path).read()]
     job_id = start(ledger, ALICE, BOB)
     # The address of the first lookup has the DID of the account.
     bluesky.lookup_answers.append(httpx.Response(503))
@@ -1271,9 +1272,15 @@ def test_messages_name_jobs_but_no_accounts_or_tokens(
     assert errors[0] is not None
     assert "plc.directory" in errors[0]
     text = "\n".join([caplog.text, errors[0]])
-    tokens = {request.token for request in find_requests(bluesky, WRITE) if request.token}
-    assert tokens
-    for secret in ("did:", bluesky.app_password, *tokens):
+    sessions.append(SessionFile(tmp_path).read())
+    tokens = {
+        token
+        for session in sessions
+        if session is not None
+        for token in (session.access_token, session.refresh_token)
+    }
+    assert len(tokens) == 4
+    for secret in ("did:", *tokens):
         assert secret not in text
     for words in (
         "HTTP 502",

@@ -16,8 +16,8 @@ from bluesky_blocker.limits import LimitHeaders
 from bluesky_blocker.xrpc import (
     MAXIMUM_READS,
     READ_WINDOW,
+    AccessToken,
     ExpiredTokenError,
-    ProvenToken,
     RateLimitedError,
     RejectedError,
     UncertainError,
@@ -34,8 +34,8 @@ HOUR = timedelta(hours=1)
 PDS = "https://pds.example"
 READ_METHOD = "com.atproto.repo.getRecord"
 WRITE_METHOD = "com.atproto.repo.applyWrites"
-TOKEN = "synthetic.access-token"
-PASSWORD = "synthetic-password"
+TOKEN_TEXT = "synthetic.access-token"
+SECRET = "synthetic-secret"
 
 LIMIT = LimitHeaders(remaining=4_400, reset_at=NOW + HOUR)
 LIMIT_HEADERS = {
@@ -56,6 +56,13 @@ class DroppedBody(httpx.SyncByteStream):
 
 def make_client(handler: Handler, clock: FakeClock | None = None) -> XrpcClient:
     return XrpcClient(clock or FakeClock(NOW), httpx.MockTransport(handler))
+
+
+def make_token(text: str) -> AccessToken:
+    return AccessToken(text=text, prove=lambda url, nonce: "synthetic-proof")
+
+
+TOKEN = make_token(TOKEN_TEXT)
 
 
 def answer(response: httpx.Response) -> XrpcClient:
@@ -116,17 +123,14 @@ def test_procedure_sends_its_body_and_token() -> None:
 
     client = make_client(record)
     client.call_procedure(PDS, WRITE_METHOD, body={"repo": "did:plc:alice"}, token=TOKEN)
-    client.call_procedure(PDS, "com.atproto.server.refreshSession", token=TOKEN)
 
-    with_body, without_body = requests
-    assert with_body.method == without_body.method == "POST"
-    assert with_body.url == f"{PDS}/xrpc/{WRITE_METHOD}"
-    assert json.loads(with_body.content) == {"repo": "did:plc:alice"}
-    assert with_body.headers["Content-Type"] == "application/json"
-    assert with_body.headers["Authorization"] == f"Bearer {TOKEN}"
-    # The PDS refuses a body that a procedure does not expect.
-    assert without_body.content == b""
-    assert "Content-Type" not in without_body.headers
+    [request] = requests
+    assert request.method == "POST"
+    assert request.url == f"{PDS}/xrpc/{WRITE_METHOD}"
+    assert json.loads(request.content) == {"repo": "did:plc:alice"}
+    assert request.headers["Content-Type"] == "application/json"
+    assert request.headers["Authorization"] == f"DPoP {TOKEN_TEXT}"
+    assert request.headers["DPoP"] == "synthetic-proof"
 
 
 @pytest.mark.parametrize("status", [400, 401])
@@ -162,7 +166,7 @@ def test_401_without_a_token_is_a_rejection() -> None:
     client = answer(httpx.Response(401, json={"error": "AuthenticationRequired"}))
 
     with pytest.raises(RejectedError) as caught:
-        client.call_procedure(PDS, "com.atproto.server.createSession", body={})
+        read(client)
 
     assert caught.value.name == "AuthenticationRequired"
 
@@ -504,7 +508,7 @@ def test_address_must_be_an_https_origin(origin: str) -> None:
     with pytest.raises(ValueError, match="https"):
         client.fetch_document(origin, "/did:plc:alice")
     with pytest.raises(ValueError, match="https"):
-        client.call_procedure(origin, WRITE_METHOD, token=TOKEN)
+        client.call_procedure(origin, WRITE_METHOD, body={}, token=TOKEN)
 
 
 def test_port_is_part_of_an_origin() -> None:
@@ -513,14 +517,14 @@ def test_port_is_part_of_an_origin() -> None:
     assert result.body == {"port": True}
 
 
-ECHO = f"{TOKEN} {PASSWORD}"
+ECHO = f"{TOKEN_TEXT} {SECRET}"
 
 
 @pytest.mark.parametrize(
     "make_client_that_fails",
     [
         pytest.param(
-            lambda: fail(httpx.LocalProtocolError(f"Illegal header value b'Bearer {ECHO}'")),
+            lambda: fail(httpx.LocalProtocolError(f"Illegal header value b'DPoP {ECHO}'")),
             id="transport-error",
         ),
         pytest.param(
@@ -540,7 +544,9 @@ ECHO = f"{TOKEN} {PASSWORD}"
             lambda: answer(httpx.Response(400, json={"error": "InvalidRequest", "message": ECHO})),
             id="rejection-message",
         ),
-        pytest.param(lambda: answer(httpx.Response(400, json={"error": TOKEN})), id="error-name"),
+        pytest.param(
+            lambda: answer(httpx.Response(400, json={"error": TOKEN_TEXT})), id="error-name"
+        ),
     ],
 )
 def test_errors_do_not_contain_tokens(
@@ -550,7 +556,7 @@ def test_errors_do_not_contain_tokens(
     client = make_client_that_fails()
 
     with pytest.raises(XrpcError) as caught:
-        client.call_procedure(PDS, WRITE_METHOD, body={"password": PASSWORD}, token=TOKEN)
+        client.call_procedure(PDS, WRITE_METHOD, body={"note": SECRET}, token=TOKEN)
 
     error = caught.value
     # An httpx error would give access to the request, even if its own text is harmless.
@@ -559,8 +565,8 @@ def test_errors_do_not_contain_tokens(
     visible_text = "".join(
         [*traceback.format_exception(error), repr(error), repr(vars(error)), caplog.text]
     )
-    assert TOKEN not in visible_text
-    assert PASSWORD not in visible_text
+    assert TOKEN_TEXT not in visible_text
+    assert SECRET not in visible_text
 
 
 @pytest.mark.parametrize("ending", ["\n", " ", "\u00e9"])
@@ -568,32 +574,32 @@ def test_token_that_no_header_can_hold_is_not_repeated(ending: str) -> None:
     client = answer(httpx.Response(200, json={}))
 
     with pytest.raises(ValueError, match="token") as caught:
-        client.call_procedure(PDS, WRITE_METHOD, token=TOKEN + ending)
+        client.call_procedure(PDS, WRITE_METHOD, body={}, token=make_token(TOKEN_TEXT + ending))
 
     assert caught.value.__context__ is None
-    assert TOKEN not in repr(caught.value)
+    assert TOKEN_TEXT not in repr(caught.value)
 
 
-def test_password_with_undecodable_bytes_is_sent() -> None:
+def test_text_with_undecodable_bytes_is_sent() -> None:
     # An environment variable with bytes that are not UTF-8 has such characters. The encoding
     # error would hold the whole body.
-    password = f"{PASSWORD}\udcff"
+    text = f"{SECRET}\udcff"
     bodies: list[bytes] = []
 
     def record(request: httpx.Request) -> httpx.Response:
         bodies.append(request.content)
         return httpx.Response(200, json={})
 
-    make_client(record).call_procedure(PDS, WRITE_METHOD, body={"password": password})
+    make_client(record).call_procedure(PDS, WRITE_METHOD, body={"note": text}, token=TOKEN)
 
-    assert [json.loads(body) for body in bodies] == [{"password": password}]
+    assert [json.loads(body) for body in bodies] == [{"note": text}]
 
 
 def test_result_repr_does_not_contain_tokens() -> None:
-    result = write(answer(httpx.Response(200, json={"accessJwt": TOKEN})))
+    result = write(answer(httpx.Response(200, json={"access_token": TOKEN_TEXT})))
 
-    assert result.body == {"accessJwt": TOKEN}
-    assert TOKEN not in repr(result)
+    assert result.body == {"access_token": TOKEN_TEXT}
+    assert TOKEN_TEXT not in repr(result)
 
 
 def make_proof(nonce: str | None) -> str:
@@ -665,15 +671,15 @@ def test_write_with_a_proven_token_uses_the_nonce_in_the_challenge() -> None:
             return httpx.Response(401, headers=headers)
         return httpx.Response(200, json={"results": []})
 
-    token = ProvenToken(text=TOKEN, prove=lambda url, nonce: f"{url}-{nonce}")
+    token = AccessToken(text=TOKEN_TEXT, prove=lambda url, nonce: f"{url}-{nonce}")
     client = make_client(handle)
     client.call_procedure(PDS, WRITE_METHOD, body={"repo": "a"}, token=token)
 
     url = f"{PDS}/xrpc/{WRITE_METHOD}"
     assert [request.headers["DPoP"] for request in requests] == [f"{url}-None", f"{url}-nonce-1"]
-    assert {request.headers["Authorization"] for request in requests} == {f"DPoP {TOKEN}"}
+    assert {request.headers["Authorization"] for request in requests} == {f"DPoP {TOKEN_TEXT}"}
     assert {request.content for request in requests} == {b'{"repo": "a"}'}
-    assert TOKEN not in repr(token)
+    assert TOKEN_TEXT not in repr(token)
 
 
 @pytest.mark.parametrize("status", [401, 500])
@@ -685,7 +691,6 @@ def test_write_with_another_problem_is_sent_once(status: int) -> None:
         challenge = 'DPoP error="invalid_token"' if status == 401 else 'error="use_dpop_nonce"'
         return httpx.Response(status, headers={"WWW-Authenticate": challenge})
 
-    token = ProvenToken(text=TOKEN, prove=lambda url, nonce: "proof")
     with pytest.raises(ExpiredTokenError if status == 401 else UncertainError):
-        make_client(handle).call_procedure(PDS, WRITE_METHOD, token=token)
+        make_client(handle).call_procedure(PDS, WRITE_METHOD, body={}, token=TOKEN)
     assert len(requests) == 1

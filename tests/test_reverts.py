@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FakePds, give_up
+from fake_pds import BLOCK, FakePds, FakeTokens, give_up
 
 from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.batches import (
@@ -50,7 +50,6 @@ from bluesky_blocker.reverts import (
     resume_revert,
     start_revert,
 )
-from bluesky_blocker.session import Session
 from bluesky_blocker.settlement import (
     Reply,
     Settled,
@@ -158,7 +157,7 @@ def run_jobs(
             case Batch() as batch:
                 reply = Reply(outcome=BatchOutcome.APPLIED, limit=None)
                 if pds is not None:
-                    reply = send_to(pds, clock, batch)
+                    reply = send_to(pds, batch)
                 assert settle_batch(ledger, batch, reply, CAPS, clock) == Settled(
                     outcome=BatchOutcome.APPLIED
                 )
@@ -168,11 +167,9 @@ def run_jobs(
                 assert isinstance(result, JobCompleted)
 
 
-def send_to(pds: FakePds, clock: FakeClock, batch: Batch) -> Reply:
-    client = pds.make_client()
-    session = Session(client, clock, pds=pds.origin, did=pds.did, app_password=pds.app_password)
-    repository = Repository(client, pds.origin, pds.did)
-    return send_batch(repository, session, batch, pds.issue_token())
+def send_to(pds: FakePds, batch: Batch) -> Reply:
+    repository = Repository(pds.make_client(), pds.origin, pds.did)
+    return send_batch(repository, FakeTokens(pds), batch, pds.issue_token())
 
 
 def count_pending_items(ledger: sqlite3.Connection, job_status: str) -> int:
@@ -1037,7 +1034,7 @@ def test_jobs_started_during_the_reverts_of_others_can_be_reverted_too(
         assert isinstance(batch, Batch)
         dids = OVERLAPPING_JOB_DIDS[index]
         job_ids.append(start(ledger, *dids))
-        settle_batch(ledger, batch, send_to(pds, clock, batch), CAPS, clock)
+        settle_batch(ledger, batch, send_to(pds, batch), CAPS, clock)
         run_jobs(ledger, pds)
         assert sorted(pds.blocks.values()) == sorted(dids)
 
@@ -1319,7 +1316,7 @@ def test_revert_include_overlapping_refuses_a_block_in_flight(
         start_saved_revert(ledger, waiting_revert, expected_count=0, followed={BOB})
 
     assert dump(ledger) == saved_ledger
-    settle_batch(ledger, batch, send_to(pds, clock, batch), CAPS, clock)
+    settle_batch(ledger, batch, send_to(pds, batch), CAPS, clock)
     start_saved_revert(ledger, waiting_revert, expected_count=1)
     run_jobs(ledger, pds)
     assert pds.blocks == {}
@@ -1419,7 +1416,7 @@ def test_record_is_not_handed_over_while_another_revert_deletes_it(
     assert read_outcomes(ledger, second_revert) == {ALICE: "pending"}
     reply = Reply(outcome=BatchOutcome.RATE_LIMITED, limit=None)
     if is_carried_out:
-        reply = send_to(pds, clock, batch)
+        reply = send_to(pds, batch)
     settle_batch(ledger, batch, reply, CAPS, clock)
     run_jobs(ledger, pds)
     # The newer job gets its block either way: a new one, or the one that still exists.

@@ -20,6 +20,7 @@ from bluesky_blocker.repository import (
 )
 from bluesky_blocker.tid import next_record_key
 from bluesky_blocker.xrpc import (
+    AccessToken,
     ExpiredTokenError,
     RateLimitedError,
     RejectedError,
@@ -84,7 +85,7 @@ def delete(key: str) -> dict[str, Any]:
 def send_writes(
     pds: FakePds,
     *writes: dict[str, Any],
-    token: str | None = None,
+    token: AccessToken | None = None,
     client: XrpcClient | None = None,
 ) -> XrpcResult:
     """Send one batch, with a new token unless the test gives one."""
@@ -536,9 +537,11 @@ def test_fake_pds_charges_rejected_requests(clock: FakeClock) -> None:
     assert pds.blocks.keys() == {FIRST_KEY, SECOND_KEY}
 
 
-def test_fake_pds_charges_failed_writes_but_not_refused_tokens(pds: FakePds) -> None:
+def test_fake_pds_charges_failed_writes_but_not_refused_tokens(
+    pds: FakePds, clock: FakeClock
+) -> None:
     with pytest.raises(ExpiredTokenError) as refused:
-        send_writes(pds, create(FIRST_KEY), token="synthetic.unknown-token")
+        send_writes(pds, create(FIRST_KEY), token=FakePds(clock).issue_token())
     with pytest.raises(UncertainError) as failed:
         send_writes(pds, delete(MISSING_KEY))
     with pytest.raises(RejectedError) as invalid:

@@ -92,8 +92,7 @@ def read_overview(
     Raises OSError if the worker's heartbeat cannot be read.
     """
     caps = Caps(hourly=settings.hourly_cap, daily=settings.daily_cap)
-    has_password = settings.app_password is not None
-    can_send = has_password if sign_in is None else now < sign_in.ends_at
+    can_send = sign_in is not None and now < sign_in.ends_at
     return Overview(
         report=read_report(connection, caps, now, is_paused=not can_send),
         sign_in=sign_in,

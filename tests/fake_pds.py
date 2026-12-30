@@ -6,7 +6,6 @@ instead of handling the mistake as an outage.
 
 import json
 import re
-from base64 import urlsafe_b64encode
 from bisect import bisect_left, insort
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -20,10 +19,13 @@ from fake_app_view import FakeAppView
 from fake_clock import FakeClock
 
 from bluesky_blocker.tid import next_record_key
-from bluesky_blocker.xrpc import XrpcClient, XrpcError
+from bluesky_blocker.xrpc import AccessToken, XrpcClient, XrpcError
 
 BLOCK = "app.bsky.graph.block"
 FOLLOW = "app.bsky.graph.follow"
+
+# The method of a request for new tokens in `FakePds.requests`. It goes to the OAuth server.
+REFRESH = "oauth/token"
 
 # How long a read takes. The first one of a test takes no time, so that a test can expect it, and
 # neither does a write.
@@ -37,9 +39,6 @@ _DEFAULT_PAGE_SIZE = 50
 _MAXIMUM_PAGE_SIZE = 100
 
 _ACCESS_TOKEN_LIFETIME = timedelta(hours=2)
-_REFRESH_TOKEN_LIFETIME = timedelta(days=90)
-_SIGN_INS_PER_FIVE_MINUTES = 30
-_SIGN_INS_PER_DAY = 300
 
 _APP_VIEW_PREFIX = "https://public.api.bsky.app/xrpc/app.bsky."
 _HANDLE_RESOLVER = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle"
@@ -74,15 +73,6 @@ class ReceivedRequest:
     token: str | None = field(repr=False)
 
 
-def make_token(claims: object) -> str:
-    """Return a JSON Web Token with these claims, and a signature that is not valid."""
-    parts = [
-        urlsafe_b64encode(json.dumps(part).encode()).decode().rstrip("=")
-        for part in ({"typ": "JWT"}, claims)
-    ]
-    return ".".join([*parts, "synthetic-signature"])
-
-
 def give_up(error: XrpcError, failure_count: int) -> None:
     """End a listing at its first failed page, instead of waiting to read the page again."""
     raise error
@@ -94,6 +84,8 @@ class FakePds:
     Tests can change the records directly at any time, as if the user did so in an app. Those
     changes use no points. To act between two requests of one call, set `before_request`. It
     runs before each request is carried out, and a fault that it queues applies to that request.
+
+    It does not look at the proof that comes with a token. The FakeOAuthServer does.
     """
 
     origin = "https://pds.example"
@@ -107,8 +99,8 @@ class FakePds:
         self.before_request: Callable[[ReceivedRequest], None] | None = None
         # Accounts with a valid DID whose block records the server refuses.
         self.refused_subjects: set[str] = set()
-        # Change it to refuse every later sign-in with the old password.
-        self.app_password = "synthetic-app-password"
+        # What answers the clients. A FakeOAuthServer puts itself in front.
+        self.handler: Callable[[httpx.Request], httpx.Response] = self._handle
 
         self._clock = clock
         self._collections: defaultdict[str, _Collection] = defaultdict(_Collection)
@@ -117,15 +109,10 @@ class FakePds:
             _Window(hourly_limit, timedelta(hours=1)),
             _Window(daily_limit, timedelta(hours=24)),
         )
-        self._sign_in_windows = (
-            _Window(_SIGN_INS_PER_FIVE_MINUTES, timedelta(minutes=5)),
-            _Window(_SIGN_INS_PER_DAY, timedelta(hours=24)),
-        )
         self._faults: deque[Fault | httpx.Response] = deque()
         self._token_count = 0
         # When each token stops working.
         self._access_tokens: dict[str, datetime] = {}
-        self._refresh_tokens: dict[str, datetime] = {}
         self._last_manual_key: str | None = None
         self._has_read = False
 
@@ -169,24 +156,25 @@ class FakePds:
         """Let a held request arrive now, and return the response that no client receives."""
         return self._carry_out(self.held_requests.pop(index))
 
-    def issue_token(self) -> str:
+    def issue_token(self) -> AccessToken:
         """Return a new access token, as a sign-in would."""
-        return self._issue_token(self._access_tokens, _ACCESS_TOKEN_LIFETIME)
+        self._token_count += 1
+        text = f"synthetic-token-{self._token_count}"
+        self._access_tokens[text] = self._clock.now() + _ACCESS_TOKEN_LIFETIME
+        return AccessToken(text=text, prove=lambda url, nonce: "synthetic-proof")
 
     def expire_tokens(self) -> None:
         """Refuse every access token issued so far, even if its own expiry time is later."""
         self._access_tokens = dict.fromkeys(self._access_tokens, self._clock.now())
 
-    def expire_refresh_tokens(self) -> None:
-        """Refuse every refresh token issued so far, even if its own expiry time is later."""
-        self._refresh_tokens = dict.fromkeys(self._refresh_tokens, self._clock.now())
-
-    def _issue_token(self, expiry_times: dict[str, datetime], lifetime: timedelta) -> str:
-        self._token_count += 1
-        expires_at = self._clock.now() + lifetime
-        token = make_token({"jti": str(self._token_count), "exp": int(expires_at.timestamp())})
-        expiry_times[token] = expires_at
-        return token
+    def answer_refresh(
+        self, request: httpx.Request, refresh: Callable[[], httpx.Response]
+    ) -> httpx.Response:
+        """Record a request to the OAuth server for new tokens, and let faults apply to it."""
+        received = ReceivedRequest(
+            time=self._clock.now(), verb="POST", method=REFRESH, parameters={}, body={}, token=None
+        )
+        return self._receive(request, received, refresh)
 
     def _add_manual_record(self, collection: str, did: str) -> str:
         now = self._clock.now()
@@ -206,10 +194,18 @@ class FakePds:
             if self._has_read:
                 self._clock.sleep(_READ_SECONDS)
             self._has_read = True
-        return self._handle(request)
+        return self.handler(request)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         received = self._parse_request(request)
+        return self._receive(request, received, lambda: self._carry_out(received))
+
+    def _receive(
+        self,
+        request: httpx.Request,
+        received: ReceivedRequest,
+        carry_out: Callable[[], httpx.Response],
+    ) -> httpx.Response:
         self.requests.append(received)
         if self.before_request is not None:
             self.before_request(received)
@@ -222,7 +218,7 @@ class FakePds:
         if fault is Fault.HOLD_REQUEST:
             self.held_requests.append(received)
         else:
-            response = self._carry_out(received)
+            response = carry_out()
             if fault is None:
                 return response
         # The client gives up only after its whole timeout.
@@ -240,7 +236,7 @@ class FakePds:
             method=address.removeprefix(prefix),
             parameters=dict(request.url.params),
             body=json.loads(request.content) if request.content else {},
-            token=authorization.removeprefix("Bearer ") if authorization else None,
+            token=authorization.removeprefix("DPoP ") if authorization else None,
         )
 
     def _carry_out(self, request: ReceivedRequest) -> httpx.Response:
@@ -248,8 +244,6 @@ class FakePds:
             ("GET", "com.atproto.repo.getRecord"): self._get_record,
             ("GET", "com.atproto.repo.listRecords"): self._list_records,
             ("POST", "com.atproto.repo.applyWrites"): self._apply_writes,
-            ("POST", "com.atproto.server.createSession"): self._create_session,
-            ("POST", "com.atproto.server.refreshSession"): self._refresh_session,
         }
         return routes[request.verb, request.method](request)
 
@@ -286,7 +280,7 @@ class FakePds:
 
     def _apply_writes(self, request: ReceivedRequest) -> httpx.Response:
         """Check the token, then the limits, and then the writes, in the order of the server."""
-        refusal = self._refuse_token(request.token, self._access_tokens)
+        refusal = self._refuse_token(request.token)
         if refusal is not None:
             return refusal
 
@@ -304,41 +298,13 @@ class FakePds:
         results = [self._describe_result(write) for write in writes]
         return httpx.Response(200, headers=headers, json={"results": results})
 
-    def _create_session(self, request: ReceivedRequest) -> httpx.Response:
-        """Sign in. A refused sign-in counts toward the limits too."""
-        headers, is_exceeded = self._use_points(self._sign_in_windows, 1)
-        if is_exceeded:
-            return _make_error(429, "RateLimitExceeded", "Rate Limit Exceeded", headers)
-        if request.body != {"identifier": self.did, "password": self.app_password}:
-            message = "Invalid identifier or password"
-            return _make_error(401, "AuthenticationRequired", message, headers)
-        return httpx.Response(200, headers=headers, json=self._open_session())
-
-    def _refresh_session(self, request: ReceivedRequest) -> httpx.Response:
-        """Exchange a refresh token for new tokens. It works only once."""
-        refusal = self._refuse_token(request.token, self._refresh_tokens)
-        if refusal is not None:
-            return refusal
-        assert request.token is not None
-        self._refresh_tokens[request.token] = self._clock.now()
-        return httpx.Response(200, json=self._open_session())
-
-    def _open_session(self) -> dict[str, str]:
-        return {
-            "did": self.did,
-            "accessJwt": self.issue_token(),
-            "refreshJwt": self._issue_token(self._refresh_tokens, _REFRESH_TOKEN_LIFETIME),
-        }
-
-    def _refuse_token(
-        self, token: str | None, expiry_times: dict[str, datetime]
-    ) -> httpx.Response | None:
+    def _refuse_token(self, token: str | None) -> httpx.Response | None:
         """Return the error for a token that does not work, or None if it does."""
         if token is None:
             return _make_error(401, "AuthMissing", "Authentication Required")
-        if token not in expiry_times:
+        if token not in self._access_tokens:
             return _make_error(400, "InvalidToken", "Token could not be verified")
-        if self._clock.now() >= expiry_times[token]:
+        if self._clock.now() >= self._access_tokens[token]:
             return _make_error(400, "ExpiredToken", "Token has expired")
         return None
 
@@ -412,6 +378,25 @@ class FakePds:
 
     def _make_uri(self, collection: str, key: str) -> str:
         return f"at://{self.did}/{collection}/{key}"
+
+
+class FakeTokens:
+    """Tokens for a FakePds, renewed like those of the worker, but without a session."""
+
+    def __init__(self, pds: FakePds) -> None:
+        self._pds = pds
+        self._token: AccessToken | None = None
+        self._renew_at = datetime.min.replace(tzinfo=UTC)
+
+    def get_access_token(self) -> AccessToken:
+        now = self._pds._clock.now()
+        if self._token is None or now >= self._renew_at:
+            self._token = self._pds.issue_token()
+            self._renew_at = now + _ACCESS_TOKEN_LIFETIME / 2
+        return self._token
+
+    def discard_access_token(self) -> None:
+        self._token = None
 
 
 class FakeBluesky(FakePds):

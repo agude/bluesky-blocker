@@ -3,8 +3,8 @@
 The worker runs for days without attention, so what it does about a problem depends on who can
 solve it:
 
-- An outage, a refused app password, or a wrong clock can end by itself. The worker shows the
-  problem in `ledger_meta.worker_error`, waits, and tries again without a limit.
+- An outage or a wrong clock can end by itself. The worker shows the problem in
+  `ledger_meta.worker_error`, waits, and tries again without a limit.
 - Without a sign-in, or after it has ended, only the user can help. The worker shows this and
   waits for a new sign-in. The jobs keep their place.
 - With another worker, it refuses to start.
@@ -68,7 +68,6 @@ from bluesky_blocker.operations import (
 )
 from bluesky_blocker.repository import Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
-from bluesky_blocker.session import Session, WrongAccountError
 from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.settlement import (
     LateRequestPossible,
@@ -180,7 +179,7 @@ def hold_worker_lock(directory: Path) -> Iterator[None]:
 
 
 class Worker:
-    """The one process that signs in and writes blocks for a ledger."""
+    """The one process that renews the sign-in and writes blocks for a ledger."""
 
     def __init__(
         self,
@@ -225,16 +224,10 @@ class Worker:
         did = self._wait_for_owner(connection, waits)
         pds = self._find_pds(did, waits)
         session_file = SessionFile(self._settings.data_directory)
-        app_password = self._settings.app_password
-        password_session = (
-            None
-            if app_password is None
-            else Session(self._client, self._clock, pds=pds, did=did, app_password=app_password)
-        )
         return _JobLoop(
             connection=connection,
             repository=_WatchedRepository(self._client, pds, did, self._lifecycle),
-            access=WriteAccess(session_file, self._client, self._clock, did, password_session),
+            access=WriteAccess(session_file, self._client, self._clock, did),
             session_file=session_file,
             caps=Caps(hourly=self._settings.hourly_cap, daily=self._settings.daily_cap),
             clock=self._clock,
@@ -431,7 +424,7 @@ class _JobLoop:
     ties: TieReader
 
     size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
-    sign_in_failures: int = field(default=0, init=False)
+    renewal_failures: int = field(default=0, init=False)
     read_failures: int = field(default=0, init=False)
     # An unsettled batch that can be sent again without a look at its records.
     batch_to_resend: Batch | None = field(default=None, init=False)
@@ -769,7 +762,7 @@ class _JobLoop:
             description += f" ({reply.problem})"
         _LOGGER.info("%s", description)
         if reply.outcome in _TOKEN_ACCEPTED:
-            self.sign_in_failures = 0
+            self.renewal_failures = 0
             self.write_problem = None
         else:
             self.write_problem = description
@@ -898,11 +891,11 @@ class _JobLoop:
         except SignInNeededError:
             self._require_listing()
             return None
-        except (XrpcError, SignInError, WrongAccountError) as error:
+        except (XrpcError, SignInError) as error:
             # Only a write that gets past the token check ends this count, because a server that
-            # refuses its own tokens would otherwise cause one sign-in after another.
-            self.sign_in_failures += 1
-            self.waits.wait_to_retry(error, self.sign_in_failures)
+            # refuses its own tokens would otherwise cause one renewal after another.
+            self.renewal_failures += 1
+            self.waits.wait_to_retry(error, self.renewal_failures)
             return None
 
     def _wait_after_failed_read(self, error: XrpcError) -> None:

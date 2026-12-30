@@ -1,7 +1,4 @@
-"""Tests for a worker that writes with the sign-in of the user, over days.
-
-There is no app password, unless a test sets one.
-"""
+"""Tests for a worker that writes with the sign-in of the user, over days."""
 
 import fcntl
 import json
@@ -26,7 +23,6 @@ from test_worker import (
     MINUTE,
     NOW,
     SECOND,
-    SIGN_IN,
     WRITE,
     ScriptedClock,
     act_before,
@@ -44,7 +40,7 @@ from test_worker import (
     watch_worker_error,
 )
 
-from bluesky_blocker.account_connection import connect_account, disconnect_account
+from bluesky_blocker.account_connection import connect_account
 from bluesky_blocker.cli import run
 from bluesky_blocker.config import DATA_DIRECTORY_VARIABLE
 from bluesky_blocker.jobs import cancel_job
@@ -110,10 +106,9 @@ def make_worker(
     server: FakeOAuthServer,
     clock: ScriptedClock,
     *,
-    app_password: str | None = None,
     hourly_cap: int = 4_500,
 ) -> Worker:
-    settings = make_settings(directory, app_password=app_password, hourly_cap=hourly_cap)
+    settings = make_settings(directory, hourly_cap=hourly_cap)
     return Worker(settings, server.make_client(), clock)
 
 
@@ -134,12 +129,6 @@ def add_preview_task(directory: Path, server: FakeOAuthServer, clock: ScriptedCl
     assert run(arguments, environment, server.make_client(), clock) == 0
 
 
-def expire_access(server: FakeOAuthServer) -> None:
-    """Refuse the access token, although its session goes on."""
-    for session in server._sessions:
-        session.access_expires_at = NOW
-
-
 def test_job_is_completed_with_the_sign_in(
     ledger: sqlite3.Connection,
     bluesky: FakeBluesky,
@@ -154,7 +143,6 @@ def test_job_is_completed_with_the_sign_in(
 
     assert read_job_status(ledger, job_id) == "completed"
     assert sorted(bluesky.blocks.values()) == [ALICE, BOB]
-    assert find_requests(bluesky, SIGN_IN) == []
 
 
 def test_session_is_renewed_during_a_job_of_a_day(
@@ -195,7 +183,7 @@ def test_refused_token_is_renewed_without_a_look_at_the_records(
     sign_in: Callable[[], OAuthSession],
 ) -> None:
     sign_in()
-    expire_access(server)
+    server.expire_access()
     job_id = start(ledger, ALICE)
 
     run_until(worker, clock, clock.time + 5 * MINUTE)
@@ -246,7 +234,8 @@ def test_account_followed_during_a_pause_is_not_blocked(
     (error,) = errors
     assert error == "The sign-in has ended. Run `bluesky-blocker sign-in` to continue"
     assert read_outcomes(ledger, job_id) == {ALICE: "applied", BOB: "following"}
-    assert read_write_subjects(bluesky) == [[ALICE]]
+    # The server refused the first batch.
+    assert read_write_subjects(bluesky) == [[ALICE, BOB], [ALICE]]
     assert read_job_status(ledger, job_id) == "completed"
     assert read_worker_error(ledger) == (None, None)
 
@@ -361,9 +350,11 @@ def test_batch_without_a_result_is_given_up_two_hours_after_a_sign_in_ends(
     assert errors[0] == "The sign-in has ended. Run `bluesky-blocker sign-in` to continue"
     assert errors[1] is not None
     assert "sign-in" not in errors[1]
-    first_write, second_write = find_requests(bluesky, WRITE)
-    assert second_write.time - first_write.time >= 2 * HOUR
-    assert read_write_subjects(bluesky) == [[ALICE, BOB], [ALICE]]
+    # The server refused the second request, which found out that the session has ended.
+    lost_write, refused_write, last_write = find_requests(bluesky, WRITE)
+    assert refused_write.time < sign_in_time
+    assert last_write.time - lost_write.time >= 2 * HOUR
+    assert read_write_subjects(bluesky) == [[ALICE, BOB], [ALICE, BOB], [ALICE]]
     assert read_outcomes(ledger, job_id) == {ALICE: "applied", BOB: "following"}
 
 
@@ -389,7 +380,9 @@ def test_batch_that_arrives_late_during_a_pause_is_not_sent_twice(
     run_until(worker, clock, NOW + 4 * HOUR)
 
     assert sorted(bluesky.blocks.values()) == [ALICE, BOB]
-    assert len(find_requests(bluesky, WRITE)) == 1
+    # The second request was refused, and found out that the session has ended.
+    assert len(find_requests(bluesky, WRITE)) == 2
+    assert find_requests(bluesky, WRITE)[1].time < NOW + HOUR
     assert read_job_status(ledger, job_id) == "completed"
 
 
@@ -447,7 +440,7 @@ def test_lost_answer_to_a_renewal_asks_for_a_new_sign_in(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     sign_in()
-    expire_access(server)
+    server.expire_access()
     server.lost_answers = {"token"}
     job_id = start(ledger, ALICE)
     clock.at(NOW + 2 * HOUR, sign_in)
@@ -477,7 +470,7 @@ def test_outage_during_a_renewal_does_not_end_the_session(
     sign_in: Callable[[], OAuthSession],
 ) -> None:
     sign_in()
-    expire_access(server)
+    server.expire_access()
     server.answers["token"] = httpx.Response(503)
     job_id = start(ledger, ALICE)
     errors = watch_worker_error(clock, ledger, clock.time + 5 * SECOND)
@@ -506,7 +499,7 @@ def test_worker_killed_during_a_renewal_goes_on_or_asks_for_a_sign_in(
     is_saved: bool,
 ) -> None:
     sign_in()
-    expire_access(server)
+    server.expire_access()
     job_id = start(ledger, ALICE)
     write = SessionFile.write
 
@@ -538,7 +531,7 @@ def test_nobody_else_can_use_the_session_during_a_renewal(
     sign_in: Callable[[], OAuthSession],
 ) -> None:
     sign_in()
-    expire_access(server)
+    server.expire_access()
     start(ledger, ALICE)
     lock_path = tmp_path / SESSION_DIRECTORY / "session.lock"
     was_locked: list[bool] = []
@@ -580,36 +573,6 @@ def test_new_sign_in_during_a_job_takes_over(
     session = session_file.read()
     assert session is not None
     assert server.live_refresh_tokens == [session.refresh_token]
-
-
-def test_app_password_is_used_only_without_a_sign_in(
-    tmp_path: Path,
-    ledger: sqlite3.Connection,
-    server: FakeOAuthServer,
-    bluesky: FakeBluesky,
-    clock: ScriptedClock,
-    session_file: SessionFile,
-    sign_in: Callable[[], OAuthSession],
-) -> None:
-    sign_in()
-    server.end_all_sessions()
-    job_id = start(ledger, ALICE)
-    worker = make_worker(tmp_path, server, clock, app_password=bluesky.app_password)
-    errors = watch_worker_error(clock, ledger, NOW + HOUR)
-    clock.at(
-        NOW + 2 * HOUR,
-        lambda: disconnect_account(ledger, session_file, server.make_client(), clock),
-    )
-    sign_in_counts: list[int] = []
-    clock.at(NOW + HOUR, lambda: sign_in_counts.append(len(find_requests(bluesky, SIGN_IN))))
-
-    run_until(worker, clock, NOW + 3 * HOUR)
-
-    assert errors[0] is not None
-    assert sign_in_counts == [0]
-    # The user has ended the sign-in, and has left the password in the settings.
-    assert len(find_requests(bluesky, SIGN_IN)) == 1
-    assert read_job_status(ledger, job_id) == "completed"
 
 
 @pytest.mark.parametrize("problem", ["missing", "damaged", "other account"])
@@ -707,7 +670,7 @@ def test_secrets_are_not_in_the_messages_or_the_ledger(
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="bluesky_blocker")
     sessions = [sign_in()]
-    expire_access(server)
+    server.expire_access()
     start(ledger, ALICE)
     act_before(bluesky, WRITE, 1, lambda: bluesky.fail_next(httpx.Response(502)))
 

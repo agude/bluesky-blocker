@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FakePds, Fault, ReceivedRequest, give_up
+from fake_pds import BLOCK, FakePds, FakeTokens, Fault, ReceivedRequest, give_up
 
 from bluesky_blocker.account_lists import reconcile_ledger
 from bluesky_blocker.batches import (
@@ -44,7 +44,6 @@ from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.repository import BlockCreate, BlockDelete, Repository
 from bluesky_blocker.reverts import preview_revert, resume_revert, start_revert
-from bluesky_blocker.session import Session
 from bluesky_blocker.settlement import (
     Action,
     LateRequestPossible,
@@ -76,7 +75,6 @@ DAVE = "did:web:dave.example"
 
 READ = "com.atproto.repo.getRecord"
 WRITE = "com.atproto.repo.applyWrites"
-SIGN_IN = "com.atproto.server.createSession"
 
 DEFAULT_CAPS = Caps(hourly=DEFAULT_HOURLY_CAP, daily=DEFAULT_DAILY_CAP)
 TWO_BLOCKS = 2 * POINTS_PER_CREATE
@@ -102,11 +100,9 @@ class Worker:
         self.ledger = ledger
         self.clock = clock
         self.repository = Repository(client, pds.origin, pds.did)
-        self.session = Session(
-            client, clock, pds=pds.origin, did=pds.did, app_password=pds.app_password
-        )
+        self.tokens = FakeTokens(pds)
         self.size_limits = SizeLimits()
-        self.session.get_access_token()
+        self.tokens.get_access_token()
 
     def run(self) -> None:
         """Send batches until there is nothing left to do."""
@@ -127,7 +123,7 @@ class Worker:
 
     def attempt(self, batch: Batch, caps: Caps = DEFAULT_CAPS) -> Settlement:
         """Send a batch once, and record the result."""
-        reply = send_batch(self.repository, self.session, batch, self.session.get_access_token())
+        reply = send_batch(self.repository, self.tokens, batch, self.tokens.get_access_token())
         return settle_batch(self.ledger, batch, reply, caps, self.clock)
 
     def recover(self, batch: Batch, caps: Caps = DEFAULT_CAPS) -> Settlement:
@@ -162,7 +158,7 @@ class Worker:
                     settlement = self.recover(batch)
                 case ResendNeeded():
                     self.clock.time = max(self.clock.time, settlement.wait_until)
-                    self.session.get_access_token()
+                    self.tokens.get_access_token()
                     batch = self.build_resend(batch)
                     settlement = self.attempt(batch)
         pytest.fail("the batch was never settled")
@@ -237,17 +233,16 @@ def revert(ledger: sqlite3.Connection, target_job: int) -> int:
 
 
 def refuse_tokens(pds: FakePds, write_count: int) -> None:
-    """Expire the whole session just before each of the next writes arrives."""
+    """Expire every token just before each of the next writes arrives."""
     refusals_left = write_count
 
-    def expire_session(request: ReceivedRequest) -> None:
+    def expire_tokens(request: ReceivedRequest) -> None:
         nonlocal refusals_left
         if request.method == WRITE and refusals_left > 0:
             refusals_left -= 1
             pds.expire_tokens()
-            pds.expire_refresh_tokens()
 
-    pds.before_request = expire_session
+    pds.before_request = expire_tokens
 
 
 def act_before(pds: FakePds, method: str, number: int, action: Callable[[], object]) -> None:
@@ -316,7 +311,7 @@ def test_expired_token_does_not_fail_items(
     assert clock.time == NOW
 
 
-def test_repeated_token_errors_wait_between_sign_ins(
+def test_repeated_token_errors_wait_between_writes(
     ledger: sqlite3.Connection, pds: FakePds, worker: Worker
 ) -> None:
     job_id = start(ledger, ALICE)
@@ -324,14 +319,11 @@ def test_repeated_token_errors_wait_between_sign_ins(
 
     assert worker.finish(worker.build()) == APPLIED
 
-    sign_in_times = [request.time for request in pds.requests if request.method == SIGN_IN]
-    waits = [(later - earlier).total_seconds() for earlier, later in pairwise(sign_in_times)]
-    # The second sign-in replaces a token that may only have expired.
+    write_times = [request.time for request in pds.requests if request.method == WRITE]
+    waits = [(later - earlier).total_seconds() for earlier, later in pairwise(write_times)]
+    # The second token replaces one that may only have expired.
     assert waits == [0, 10, 20, 40, 80]
     assert read_statuses(ledger, job_id) == {ALICE: "applied"}
-    # The sign-ins had limits of their own, which do not apply to writes.
-    limits = ledger.execute("SELECT DISTINCT limit_remaining FROM batches WHERE id < 6").fetchall()
-    assert limits == [(None,)]
 
 
 @pytest.mark.parametrize("refused_token_count", [0, 1])
@@ -537,7 +529,7 @@ def test_cancelling_job_sends_nothing_after_its_batch_is_settled(
     pds.expire_tokens()
     assert worker.attempt(batch) == ResendNeeded(wait_until=NOW)
     assert read_job_status(ledger, job_id) == "cancelling"
-    worker.session.get_access_token()
+    worker.tokens.get_access_token()
     clock.time = NOW + MINUTE
     pds.fail_next(*responses)
 
@@ -621,11 +613,11 @@ def test_reply_says_what_went_wrong(
 ) -> None:
     start(ledger, ALICE)
     batch = worker.build()
-    token = worker.session.get_access_token()
+    token = worker.tokens.get_access_token()
     pds.fail_next(httpx.Response(503))
 
-    failed_reply = send_batch(worker.repository, worker.session, batch, token)
-    reply = send_batch(worker.repository, worker.session, batch, token)
+    failed_reply = send_batch(worker.repository, worker.tokens, batch, token)
+    reply = send_batch(worker.repository, worker.tokens, batch, token)
 
     assert failed_reply.problem is not None
     assert "HTTP 503" in failed_reply.problem
@@ -781,7 +773,7 @@ def test_restart_settles_the_batch_in_flight(
     job_id = start(ledger, ALICE, BOB)
     batch = worker.build()
     if was_sent:
-        send_batch(worker.repository, worker.session, batch, worker.session.get_access_token())
+        send_batch(worker.repository, worker.tokens, batch, worker.tokens.get_access_token())
 
     # The ledger looks the same in both cases.
     assert Worker(ledger, pds, clock).finish_after_restart() == APPLIED
@@ -1454,7 +1446,7 @@ def test_restart_settles_the_delete_batch_in_flight(
     revert_job = revert(ledger, target_job)
     batch = worker.build()
     if was_sent:
-        send_batch(worker.repository, worker.session, batch, worker.session.get_access_token())
+        send_batch(worker.repository, worker.tokens, batch, worker.tokens.get_access_token())
 
     assert load_unsettled_batch(ledger) == batch
     assert Worker(ledger, pds, clock).finish_after_restart() == APPLIED
@@ -1499,7 +1491,7 @@ def test_cancelled_revert_ends_only_after_its_batch_is_settled(
     pds.expire_tokens()
     assert worker.attempt(batch) == ResendNeeded(wait_until=NOW)
     assert read_job_status(ledger, revert_job) == "cancelling"
-    worker.session.get_access_token()
+    worker.tokens.get_access_token()
     if fault is not None:
         pds.fail_next(fault)
 
@@ -1696,11 +1688,9 @@ def test_wait_for_a_late_request_counts_from_the_last_one_without_a_result(
     clock.sleep(600)
     batch = worker.build_resend(batch)
     # The last request has a result, which proves that this one wrote nothing.
-    pds.expire_tokens()
-    pds.expire_refresh_tokens()
     token = pds.issue_token()
     pds.expire_tokens()
-    reply = send_batch(worker.repository, worker.session, batch, token)
+    reply = send_batch(worker.repository, worker.tokens, batch, token)
     settle_batch(ledger, batch, reply, DEFAULT_CAPS, clock)
     assert read_outcomes(ledger) == ["uncertain", "uncertain", "token_refused"]
 

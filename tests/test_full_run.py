@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 from fake_clock import FakeClock
+from fake_oauth import sign_in_earlier
 from fake_pds import FakeBluesky
 
 from bluesky_blocker.cli import run
 from bluesky_blocker.config import (
-    APP_PASSWORD_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
     DEFAULT_DAILY_CAP,
     DEFAULT_HOURLY_CAP,
@@ -93,7 +93,6 @@ def test_full_run_stays_within_the_limits_and_can_be_undone(
     bluesky = FakeBluesky(clock)
     client = bluesky.make_client()
     environment = {
-        APP_PASSWORD_VARIABLE: bluesky.app_password,
         DATA_DIRECTORY_VARIABLE: str(tmp_path),
         MAXIMUM_JOB_SIZE_VARIABLE: str(ACCOUNT_COUNT),
     }
@@ -105,6 +104,7 @@ def test_full_run_stays_within_the_limits_and_can_be_undone(
     bluesky.block("did:plc:manual")
     with closing(open_ledger(tmp_path / LEDGER_FILE, START)) as connection:
         bind_owner(connection, bluesky.did)
+    sign_in_earlier(bluesky, clock, tmp_path)
 
     def command(*arguments: str) -> None:
         assert run(arguments, environment, client, clock) == 0, capsys.readouterr().err

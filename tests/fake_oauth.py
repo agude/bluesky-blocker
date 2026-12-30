@@ -7,9 +7,10 @@ that the fake does not model raises an ordinary exception.
 import json
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
@@ -25,7 +26,11 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from fake_clock import FakeClock
 from fake_pds import FakeBluesky
 
+from bluesky_blocker.oauth import Account, finish_sign_in, read_code, start_sign_in
+from bluesky_blocker.session_file import SessionFile
 from bluesky_blocker.xrpc import XrpcClient
+
+_REFUSED_TOKEN = "synthetic-refused-token"
 
 
 @dataclass(kw_only=True)
@@ -54,6 +59,7 @@ class FakeOAuthServer:
 
     def __init__(self, bluesky: FakeBluesky, clock: FakeClock) -> None:
         self.bluesky = bluesky
+        bluesky.handler = self.handle
         # Every form that arrived with a good proof, with the last part of its address.
         self.forms: list[tuple[str, dict[str, str]]] = []
         # Members that replace those of the next tokens, or remove them if they are None.
@@ -88,6 +94,11 @@ class FakeOAuthServer:
         """The number of sessions that have not ended, also those without a refresh token."""
         return len(self._sessions)
 
+    def expire_access(self) -> None:
+        """Refuse every access token issued so far, although the sessions go on."""
+        for session in self._sessions:
+            session.access_expires_at = self._clock.now()
+
     def end_all_sessions(self) -> None:
         """Do what happens when the user removes the program in Bluesky's settings."""
         self._sessions.clear()
@@ -95,6 +106,20 @@ class FakeOAuthServer:
     def make_client(self) -> XrpcClient:
         """Return a new client, as after a restart."""
         return XrpcClient(self._clock, httpx.MockTransport(self.handle))
+
+    def save_session(self, directory: Path) -> None:
+        """Sign in the owner, and save the session as a command did more than an hour ago.
+
+        Its access token has expired, so a worker has to renew the session before it writes.
+        """
+        client = self.make_client()
+        account = Account(did=self.bluesky.did, handle=self.bluesky.handle)
+        pending = start_sign_in(client, self._clock, account, self.bluesky.origin)
+        code = read_code(pending, self.approve(pending.link))
+        session = finish_sign_in(client, self._clock, pending, code)
+        session_file = SessionFile(directory)
+        with session_file.lock():
+            session_file.write(replace(session, access_expires_at=self._clock.now()))
 
     def change_nonce(self) -> None:
         """Refuse the nonce that clients have, as the real server does every few minutes."""
@@ -153,28 +178,33 @@ class FakeOAuthServer:
             "="
         )
         now = self._clock.now()
-        if not any(
+        is_accepted = any(
             session.access_token == token
             and session.key == key
             and session.access_expires_at is not None
             and session.access_expires_at > now
             for session in self._sessions
-        ):
-            return httpx.Response(401, json={"error": "invalid_token"})
+        )
+        # The PDS gets a request with a refused token too, so that tests can see it.
+        pds_token = self.bluesky.issue_token().text if is_accepted else _REFUSED_TOKEN
         headers = {
             name: value
             for name, value in request.headers.items()
             if name.lower() not in ("authorization", "dpop")
         }
-        return self.bluesky._handle(
+        response = self.bluesky._handle(
             httpx.Request(
                 request.method,
                 request.url,
-                headers={**headers, "Authorization": f"Bearer {self.bluesky.issue_token()}"},
+                headers={**headers, "Authorization": f"DPoP {pds_token}"},
                 content=request.content,
                 extensions=request.extensions,
             )
         )
+        # Any other answer is a fault that a test asked for.
+        if not is_accepted and b"InvalidToken" in response.content:
+            return httpx.Response(401, json={"error": "invalid_token"})
+        return response
 
     def _check_proof(self, claims: dict[str, Any], request: httpx.Request) -> None:
         assert claims["htm"] == "POST"
@@ -216,7 +246,7 @@ class FakeOAuthServer:
                 return self._accept_request(form, key)
             case "token":
                 if form["grant_type"] == "refresh_token":
-                    return self._refresh(form, key)
+                    return self.bluesky.answer_refresh(request, lambda: self._refresh(form, key))
                 return self._exchange_code(form, key)
             case "revoke":
                 self._sessions = [
@@ -347,6 +377,11 @@ class FakeOAuthServer:
             "scope": session.scope,
         }
         return httpx.Response(200, json=_change(tokens, self.token_changes))
+
+
+def sign_in_earlier(bluesky: FakeBluesky, clock: FakeClock, directory: Path) -> None:
+    """Give a server its OAuth server, and save a session for the workers of a directory."""
+    FakeOAuthServer(bluesky, clock).save_session(directory)
 
 
 def _change(values: dict[str, Any], changes: dict[str, object]) -> dict[str, object]:

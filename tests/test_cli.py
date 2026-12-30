@@ -16,7 +16,8 @@ from typing import Any
 
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FakeBluesky, ReceivedRequest
+from fake_oauth import sign_in_earlier
+from fake_pds import BLOCK, REFRESH, FakeBluesky, ReceivedRequest
 
 from bluesky_blocker import __version__, cli
 from bluesky_blocker.batches import Batch, SizeLimits, build_next_batch
@@ -30,7 +31,6 @@ from bluesky_blocker.cli import (
 )
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import (
-    APP_PASSWORD_VARIABLE,
     DAILY_CAP_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
     DEFAULT_DAILY_CAP,
@@ -51,8 +51,6 @@ START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
 LIST_RECORDS = "com.atproto.repo.listRecords"
 APPLY_WRITES = "com.atproto.repo.applyWrites"
-SESSION_METHODS = "com.atproto.server."
-APP_PASSWORD = "synthetic-app-password"
 POST_URL = "https://bsky.app/profile/did:plc:author/post/3aaaaaaaaaaaa"
 POST_URI = "at://did:plc:author/app.bsky.feed.post/3aaaaaaaaaaaa"
 ALICE = "did:plc:alice"
@@ -346,9 +344,10 @@ class _StopWhenIdle:
 
 def _run_worker(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
     """Run the real worker until it has nothing left to do."""
-    environment = {**_environment(data_directory), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    settings = read_settings(_environment(data_directory))
+    sign_in_earlier(bluesky, clock, data_directory)
     stopping_clock = _StopWhenIdle(clock)
-    worker = Worker(read_settings(environment), bluesky.make_client(), stopping_clock)
+    worker = Worker(settings, bluesky.make_client(), stopping_clock)
     stopping_clock.worker = worker
     worker.run()
 
@@ -1227,7 +1226,7 @@ def test_json_errors_have_names_and_numbers(
 
 
 def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
-    environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    environment = _environment(tmp_path)
     list_path = _write(tmp_path / "accounts.txt", f"{ALICE}\n{BOB}\n")
 
     def command_requests(*arguments: str, exit_status: int = 0) -> list[str]:
@@ -1258,7 +1257,7 @@ def test_commands_never_sign_in(tmp_path: Path, bluesky: FakeBluesky, clock: Fak
     methods += command_requests("healthcheck")
 
     assert LIST_RECORDS in methods
-    assert not [method for method in methods if method.startswith(SESSION_METHODS)]
+    assert REFRESH not in methods
     assert APPLY_WRITES not in methods
 
 
@@ -1313,7 +1312,7 @@ def test_worker_with_a_wrong_setting_does_not_start(
 def test_second_worker_does_not_start(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    environment = {**_environment(tmp_path), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    environment = _environment(tmp_path)
 
     with hold_worker_lock(tmp_path):
         assert run(["worker"], environment, bluesky.make_client(), clock) == 1

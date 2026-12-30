@@ -10,12 +10,12 @@ from typing import Any
 
 import pytest
 from fake_clock import FakeClock
+from fake_oauth import sign_in_earlier
 from fake_pds import BLOCK, FakeBluesky
 
 from bluesky_blocker.backup import SNAPSHOT_DIRECTORY, SNAPSHOT_FILE, save_snapshot
 from bluesky_blocker.cli import run
 from bluesky_blocker.config import (
-    APP_PASSWORD_VARIABLE,
     DATA_DIRECTORY_VARIABLE,
     read_settings,
 )
@@ -34,7 +34,6 @@ from bluesky_blocker.worker import LEDGER_FILE, Worker
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 # Later than the keys of the blocks in the unit tests below, which are all made at START.
 LATER = START + timedelta(hours=1)
-APP_PASSWORD = "synthetic-app-password"
 ALICE = "did:plc:alice"
 BOB = "did:plc:bob"
 CAROL = "did:plc:carol"
@@ -82,9 +81,10 @@ def _command(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock, *argu
 
 def _run_worker(data_directory: Path, bluesky: FakeBluesky, clock: FakeClock) -> None:
     """Run the real worker until it has nothing left to do."""
-    environment = {**_environment(data_directory), APP_PASSWORD_VARIABLE: APP_PASSWORD}
+    settings = read_settings(_environment(data_directory))
+    sign_in_earlier(bluesky, clock, data_directory)
     stopping_clock = _StopWhenIdle(clock)
-    worker = Worker(read_settings(environment), bluesky.make_client(), stopping_clock)
+    worker = Worker(settings, bluesky.make_client(), stopping_clock)
     stopping_clock.worker = worker
     worker.run()
 

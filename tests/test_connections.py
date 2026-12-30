@@ -466,9 +466,8 @@ def test_account_is_connected_while_the_worker_waits_for_a_rate_limit(
     clock = RealClock()
     server = FakeOAuthServer(FakeBluesky(clock), clock)
     session_file = SessionFile(tmp_path)
-    settings = Settings(
-        app_password=server.bluesky.app_password, hourly_cap=3, daily_cap=3, data_directory=tmp_path
-    )
+    server.save_session(tmp_path)
+    settings = Settings(hourly_cap=3, daily_cap=3, data_directory=tmp_path)
     web_settings = WebSettings(origin=LOCAL_ORIGIN)
     service = ConnectionService(
         tmp_path / LEDGER_FILE, session_file, web_settings, server.make_client(), clock
@@ -482,6 +481,8 @@ def test_account_is_connected_while_the_worker_waits_for_a_rate_limit(
     thread.start()
     try:
         wait_for(lambda: len(server.bluesky.blocks) == 1)
+        earlier_session = session_file.read()
+        assert earlier_session is not None
         connection_id = connections_module.request_connection(ledger, clock.now())
 
         def read() -> connections_module.Connection:
@@ -494,7 +495,9 @@ def test_account_is_connected_while_the_worker_waits_for_a_rate_limit(
         state = httpx.QueryParams(query)["state"]
         assert connections_module.answer_connection(ledger, state, query) == connection_id
         wait_for(lambda: read().status == "done")
-        assert session_file.read() is not None
+        session = session_file.read()
+        assert session is not None
+        assert session.started_at > earlier_session.started_at
         assert len(server.bluesky.blocks) == 1
     finally:
         worker.request_stop()

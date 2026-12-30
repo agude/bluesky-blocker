@@ -19,7 +19,6 @@ any time.
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
 | `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block without `--allow-large` | 10,000 |
 | `BLUESKY_BLOCKER_MAX_SEARCH_SIZE` | The most accounts that one page may lead `collect` to | 100,000 |
-| `BSKY_APP_PASSWORD` | Deprecated. The worker uses this app password while nobody has signed in | |
 
 A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
 refuses a block job above the maximum size, but a revert can have any size.

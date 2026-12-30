@@ -2,13 +2,12 @@
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from bluesky_blocker.xrpc import is_https_origin, is_https_url
 
-APP_PASSWORD_VARIABLE = "BSKY_APP_PASSWORD"
 HOURLY_CAP_VARIABLE = "BLUESKY_BLOCKER_HOURLY_CAP"
 DAILY_CAP_VARIABLE = "BLUESKY_BLOCKER_DAILY_CAP"
 DATA_DIRECTORY_VARIABLE = "BLUESKY_BLOCKER_DATA_DIR"
@@ -50,7 +49,6 @@ class Settings:
     """
 
     # Only the worker uses this, and only while there is no sign-in with OAuth.
-    app_password: str | None = field(default=None, repr=False)
     hourly_cap: int
     daily_cap: int
     data_directory: Path
@@ -173,7 +171,6 @@ def read_settings(environment: Mapping[str, str]) -> Settings:
     Raises SettingsError if a number is invalid.
     """
     return Settings(
-        app_password=environment.get(APP_PASSWORD_VARIABLE) or None,
         hourly_cap=_read_number(environment, HOURLY_CAP_VARIABLE, default=DEFAULT_HOURLY_CAP),
         daily_cap=_read_number(environment, DAILY_CAP_VARIABLE, default=DEFAULT_DAILY_CAP),
         data_directory=Path(environment.get(DATA_DIRECTORY_VARIABLE) or DEFAULT_DATA_DIRECTORY),

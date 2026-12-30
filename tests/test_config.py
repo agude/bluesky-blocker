@@ -19,7 +19,6 @@ from bluesky_blocker.config import (
 def test_supplied_values_are_read() -> None:
     settings = read_settings(
         {
-            "BSKY_APP_PASSWORD": "synthetic-password",
             "BLUESKY_BLOCKER_HOURLY_CAP": "120",
             "BLUESKY_BLOCKER_DAILY_CAP": "900",
             "BLUESKY_BLOCKER_DATA_DIR": "/srv/ledger",
@@ -28,7 +27,6 @@ def test_supplied_values_are_read() -> None:
         }
     )
 
-    assert settings.app_password == "synthetic-password"
     assert settings.hourly_cap == 120
     assert settings.daily_cap == 900
     assert settings.data_directory == Path("/srv/ledger")
@@ -42,7 +40,6 @@ def test_supplied_values_are_read() -> None:
         pytest.param({}, id="unset"),
         pytest.param(
             {
-                "BSKY_APP_PASSWORD": "",
                 "BLUESKY_BLOCKER_HOURLY_CAP": "",
                 "BLUESKY_BLOCKER_DAILY_CAP": "",
                 "BLUESKY_BLOCKER_DATA_DIR": "",
@@ -56,7 +53,6 @@ def test_supplied_values_are_read() -> None:
 def test_every_setting_has_a_default(optional_variables: dict[str, str]) -> None:
     settings = read_settings(optional_variables)
 
-    assert settings.app_password is None
     assert settings.hourly_cap == DEFAULT_HOURLY_CAP
     assert settings.daily_cap == DEFAULT_DAILY_CAP
     assert settings.data_directory == DEFAULT_DATA_DIRECTORY
@@ -113,12 +109,3 @@ def test_smallest_valid_caps_are_accepted() -> None:
     )
 
     assert settings.hourly_cap == settings.daily_cap == POINTS_PER_CREATE
-
-
-def test_password_is_absent_from_repr() -> None:
-    password = "synthetic-password"
-
-    settings = read_settings({"BSKY_APP_PASSWORD": password})
-
-    assert settings.app_password == password
-    assert password not in repr(settings)
