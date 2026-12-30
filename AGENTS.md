@@ -20,6 +20,13 @@ those callers, not for a person at a terminal:
 Only `web.py` may import Starlette or uvicorn, because the command line works without the `web`
 extra.
 
+The pages of the website are plain files in `src/bluesky_blocker/static`, without a build step:
+
+- `logic.js` decides what to show and send. It touches neither the page nor the network, and
+  `tests/logic.test.mjs` tests it with Node.js, which `just test` needs in CI.
+- Names and descriptions come from strangers. Make them text with `textContent` or `make`, never
+  HTML. The Content-Security-Policy refuses `innerHTML`.
+
 ## Commands
 
 Use the `just` recipes. CI calls the same recipes, so a local pass predicts a

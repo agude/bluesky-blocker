@@ -139,6 +139,9 @@ _ITEM_SOURCES_TABLE = f"""
 _IS_FOLLOWED_COLUMN = "is_followed INTEGER NOT NULL DEFAULT 0 CHECK (is_followed IN (0, 1))"
 _IS_BLOCKED_COLUMN = "is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1))"
 
+# How many blocks the preview of a revert would delete. It has no items to count before it starts.
+_BLOCKS_TO_DELETE_COLUMN = "blocks_to_delete INTEGER"
+
 # The last sign-in, without its tokens, for the website. It cannot read the file that has them.
 _SIGN_IN_HANDLE_COLUMN = "sign_in_handle TEXT"
 _SIGN_IN_ENDS_AT_COLUMN = "sign_in_ends_at INTEGER"
@@ -191,6 +194,7 @@ _SCHEMA = (
         created_at INTEGER NOT NULL,
         started_at INTEGER,
         finished_at INTEGER,
+        {_BLOCKS_TO_DELETE_COLUMN},
         CHECK ((action = 'revert') = (reverts_job_id IS NOT NULL)),
         -- A job can be cancelled before or after it starts.
         CHECK (status = 'cancelled' OR (status = 'preview') = (started_at IS NULL))
@@ -291,6 +295,7 @@ _UPGRADES = {
         f"ALTER TABLE items ADD COLUMN {_IS_BLOCKED_COLUMN}",
         "UPDATE items SET is_followed = 1 WHERE exclusion = 'following'",
         "UPDATE items SET is_blocked = 1 WHERE exclusion = 'already_blocked'",
+        f"ALTER TABLE jobs ADD COLUMN {_BLOCKS_TO_DELETE_COLUMN}",
         f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_HANDLE_COLUMN}",
         f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_ENDS_AT_COLUMN}",
         f"ALTER TABLE tasks ADD COLUMN {_REQUEST_COLUMN}",

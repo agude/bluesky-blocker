@@ -145,7 +145,8 @@ def preview_revert(
         apply_new_exclusions(connection, lists, listing_began_at)
         records = _give_up_accounts(connection, job_id)
         connection.execute("""ROLLBACK TO before_changes""")
-    records_to_delete = [record for record in records if record.receiver is None]
+        records_to_delete = [record for record in records if record.receiver is None]
+        _save_count(connection, job_id, len(records_to_delete))
     return RevertSummary(
         job_id=job_id,
         records_to_delete=len(records_to_delete),
@@ -187,6 +188,7 @@ def start_revert(
         count = len(records_to_delete)
         if count != expected_count:
             connection.execute("""ROLLBACK TO after_exclusions""")
+            _save_count(connection, job_id, count)
         else:
             _hand_over(connection, records)
             _add_deletes(connection, job_id, records_to_delete)
@@ -201,6 +203,10 @@ def start_revert(
             expected_count=expected_count,
             actual_count=count,
         )
+
+
+def _save_count(connection: sqlite3.Connection, job_id: int, count: int) -> None:
+    connection.execute("""UPDATE jobs SET blocks_to_delete = ? WHERE id = ?""", (count, job_id))
 
 
 def resume_revert(

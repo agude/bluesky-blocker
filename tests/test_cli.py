@@ -980,8 +980,17 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "items": [carol],
         "next_cursor": None,
     }
-    assert command("deselect", job, BOB) == {"job_id": 1, "accounts_to_block": 1}
-    assert command("select", job, BOB) == {"job_id": 1, "accounts_to_block": 2}
+    bob = {
+        "did": BOB,
+        "handle": None,
+        "status": "skipped",
+        "exclusion": "deselected",
+        "choice": "deselected",
+        "is_followed": False,
+    }
+    deselected = {"job_id": 1, "accounts_to_block": 1, "items": [bob]}
+    assert command("deselect", job, BOB) == deselected
+    assert command("clear-choice", job, BOB)["accounts_to_block"] == 2
     queued = {"job_id": 1, "action": "block", "status": "queued"}
     assert command("start", job, "--expect", str(preview["accounts_to_block"])) == queued
     assert command("cancel", job) == {"job_id": 1, "status": "cancelled"}

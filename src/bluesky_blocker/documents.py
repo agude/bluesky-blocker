@@ -55,9 +55,13 @@ def make_items_document(job_id: int, page: ItemPage) -> Document:
     return {"job_id": job_id, "items": _make_items(page.items), "next_cursor": page.next_cursor}
 
 
-def make_count_document(summary: JobSummary) -> Document:
-    """Describe the size of a preview after a choice."""
-    return {"job_id": summary.job_id, "accounts_to_block": summary.accounts_to_block}
+def make_choice_document(summary: JobSummary, items: Iterable[JobItem]) -> Document:
+    """Describe the size of a preview after a choice, and the accounts that were chosen."""
+    return {
+        "job_id": summary.job_id,
+        "accounts_to_block": summary.accounts_to_block,
+        "items": _make_items(items),
+    }
 
 
 def make_status_document(overview: Overview, job_id: int | None = None) -> Document:
@@ -153,9 +157,14 @@ def _make_job(job: JobReport) -> Document:
         "action": job.action,
         "status": job.status,
         "target_job_id": job.target_job_id,
+        "description": job.description,
+        "blocks_to_delete": job.blocks_to_delete,
         "counts": dict(job.counts),
         "excluded": dict(job.excluded),
+        "followed_count": job.followed_count,
+        "followed_pending_count": job.followed_pending_count,
         "error": job.error,
+        "created_at": _format_time(job.created_at),
         "started_at": _format_time(job.started_at),
         "finished_at": _format_time(job.finished_at),
         "finish_estimate": _format_time(job.finish_estimate),

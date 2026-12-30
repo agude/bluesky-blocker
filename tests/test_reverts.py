@@ -659,7 +659,9 @@ def test_unexpected_count_changes_nothing_but_exclusions(ledger: sqlite3.Connect
 
     assert (raised.value.expected_count, raised.value.actual_count) == (1, 2)
 
-    assert read_job(ledger, summary.job_id) == saved_job
+    # The preview shows the new number, so that the user can confirm it.
+    assert saved_job["blocks_to_delete"] == 1
+    assert read_job(ledger, summary.job_id) == saved_job | {"blocks_to_delete": 2}
     assert read_items(ledger, summary.job_id) == []
     assert read_items(ledger, target_job) == saved_target
     assert read_outcomes(ledger, other_job) == {ALICE: "following", BOB: "already_blocked"}

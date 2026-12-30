@@ -296,6 +296,13 @@ def read_item_page(
     )
 
 
+def find_items(
+    connection: sqlite3.Connection, job_id: int, dids: AbstractSet[str]
+) -> list[JobItem]:
+    """Return the items of these accounts, in the order saved, without those not in the job."""
+    return [item for item in list_items(connection, job_id) if item.did in dids]
+
+
 def find_did(connection: sqlite3.Connection, job_id: int, handle: str) -> str:
     """Return the DID of the job's account with this saved handle, ignoring case.
 

@@ -20,12 +20,14 @@ from bluesky_blocker.batches import (
 )
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP
+from bluesky_blocker.exclusions import Choice
 from bluesky_blocker.jobs import (
     AccountLists,
     NamedAccount,
     UnknownJobError,
     cancel_job,
     preview_accounts,
+    set_choices,
     start_job,
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
@@ -272,7 +274,9 @@ def test_preview_shows_what_it_would_block(ledger: sqlite3.Connection) -> None:
     assert text == "Job 1 (block): preview, would block 2 accounts"
 
 
-def test_preview_of_a_revert_has_no_numbers(ledger: sqlite3.Connection, clock: FakeClock) -> None:
+def test_preview_of_a_revert_shows_what_it_would_delete(
+    ledger: sqlite3.Connection, clock: FakeClock
+) -> None:
     block_job, batch = _applied_block_job(ledger, clock, [ALICE, BOB], NOW - 25 * HOUR)
     listing = AccountLists(
         followed_dids=frozenset(),
@@ -284,7 +288,23 @@ def test_preview_of_a_revert_has_no_numbers(ledger: sqlite3.Connection, clock: F
 
     text = _text(ledger, DEFAULT_CAPS, NOW)
 
-    assert text.endswith("Job 2 (revert of job 1): preview")
+    assert text.endswith("Job 2 (revert of job 1): preview, would delete 2 blocks")
+    # As in a ledger of an older version.
+    ledger.execute("UPDATE jobs SET blocks_to_delete = NULL")
+    assert _text(ledger, DEFAULT_CAPS, NOW).endswith("Job 2 (revert of job 1): preview")
+
+
+def test_followed_accounts_are_counted_also_if_they_are_blocked_anyway(
+    ledger: sqlite3.Connection,
+) -> None:
+    lists = AccountLists(followed_dids=frozenset({ALICE, BOB}), block_records={})
+    accounts = [NamedAccount(did=did) for did in (ALICE, BOB, CAROL)]
+    job_id = preview_accounts(ledger, accounts, lists, NOW).job_id
+    set_choices(ledger, job_id, {ALICE}, Choice.SELECTED)
+
+    (job,) = read_report(ledger, DEFAULT_CAPS, NOW).jobs
+
+    assert (job.followed_count, job.followed_pending_count) == (2, 1)
 
 
 def test_job_details_show_counts_and_reasons(ledger: sqlite3.Connection) -> None:

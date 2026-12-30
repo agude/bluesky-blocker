@@ -276,7 +276,12 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 
 ### Website
 
-Only the start of the website is there: a browser can sign in and out, and can then use the HTTP API.
+Paste the address of a post, a profile, or a list. The website finds the accounts, shows each one with
+its name and picture, and lets you leave some out. Nobody is blocked until you confirm the number. The
+worker does all of the work, so you can close the page at any time and go on in another browser.
+
+Names, pictures, and descriptions come straight from Bluesky's public API to the browser. The website
+does not store them.
 
 A browser signs in with Bluesky, and only the account of the ledger may come in. Bluesky tells the
 website who the user is, and nothing else. The website cannot read or change the account with that

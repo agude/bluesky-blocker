@@ -1,0 +1,24 @@
+<h1>Block accounts</h1>
+<p id="obstacle" class="card notice" hidden></p>
+<form id="collect" class="card">
+  <label for="url">The address of a post, a profile, or a list on bsky.app</label>
+  <input id="url" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false"
+         placeholder="https://bsky.app/profile/...">
+  <div data-page="post" hidden>
+    <label class="choice"><input type="checkbox" name="likers" checked> People who liked it</label>
+    <label class="choice"><input type="checkbox" name="reposters" checked> People who reposted it</label>
+  </div>
+  <p data-page="profile" hidden>Finds the followers of this profile, and not the profile itself.</p>
+  <p data-page="list" hidden>Finds the members of this list.</p>
+  <label class="choice">
+    <input type="checkbox" name="include_followed"> Also block people I follow
+  </label>
+  <p id="collect-problem" class="card notice" role="alert" hidden></p>
+  <button id="find" class="main">Find accounts</button>
+  <p class="quiet small">Nobody is blocked yet. You see the accounts first.</p>
+</form>
+<section id="recent" hidden>
+  <h2>Recent searches</h2>
+  <p id="refresh-problem" class="card notice" hidden></p>
+  <ul id="searches" class="list"></ul>
+</section>

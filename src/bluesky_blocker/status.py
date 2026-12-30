@@ -35,9 +35,17 @@ class JobReport:
     action: JobAction
     status: JobStatus
     target_job_id: int | None
+    # Where the accounts of a block job came from, or the rule of a candidates file.
+    description: str | None
+    # Only for a revert, and only correct while it is a preview.
+    blocks_to_delete: int | None
     counts: Mapping[ItemStatus, int]
     excluded: Mapping[Exclusion, int]
+    # The accounts that the user followed before the start, and those of them that are pending.
+    followed_count: int
+    followed_pending_count: int
     error: str | None
+    created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
     finish_estimate: datetime | None
@@ -93,12 +101,13 @@ def read_report(
         ).fetchone()
         job_rows = connection.execute(
             """
-            SELECT id, action, status, reverts_job_id, error, started_at, finished_at
+            SELECT id, action, status, reverts_job_id, error, started_at, finished_at,
+                rule, blocks_to_delete, created_at
             FROM jobs ORDER BY id
             """
         ).fetchall()
         job_ids = [job_id for job_id, *_ in job_rows]
-        counts = _read_item_counts(connection, job_ids)
+        counts, followed_counts = _read_item_counts(connection, job_ids)
         excluded = _read_exclusion_counts(connection, job_ids)
         history = read_history(connection, now)
 
@@ -117,14 +126,30 @@ def read_report(
             action=JobAction(action),
             status=JobStatus(status),
             target_job_id=target_job_id,
+            description=description,
+            blocks_to_delete=blocks_to_delete,
             counts=counts[job_id],
             excluded=excluded[job_id],
+            followed_count=sum(followed_counts[job_id].values()),
+            followed_pending_count=followed_counts[job_id][ItemStatus.PENDING],
             error=error,
+            created_at=from_microseconds(created_at),
             started_at=_optional_time(started_at),
             finished_at=_optional_time(finished_at),
             finish_estimate=finish_estimates.get(job_id),
         )
-        for job_id, action, status, target_job_id, error, started_at, finished_at in job_rows
+        for (
+            job_id,
+            action,
+            status,
+            target_job_id,
+            error,
+            started_at,
+            finished_at,
+            description,
+            blocks_to_delete,
+            created_at,
+        ) in job_rows
     )
     return Report(
         now=now,
@@ -201,14 +226,17 @@ def count_words(count: int, singular: str, plural: str) -> str:
 
 def _read_item_counts(
     connection: sqlite3.Connection, job_ids: Sequence[int]
-) -> dict[int, dict[ItemStatus, int]]:
-    counts: dict[int, dict[ItemStatus, int]] = {
-        job_id: dict.fromkeys(ItemStatus, 0) for job_id in job_ids
-    }
-    rows = connection.execute("SELECT job_id, status, count(*) FROM items GROUP BY job_id, status")
-    for job_id, status, count in rows:
+) -> tuple[dict[int, dict[ItemStatus, int]], dict[int, dict[ItemStatus, int]]]:
+    """Return the number of items of each job by status, and that of the followed accounts."""
+    counts = {job_id: dict.fromkeys(ItemStatus, 0) for job_id in job_ids}
+    followed_counts = {job_id: dict.fromkeys(ItemStatus, 0) for job_id in job_ids}
+    rows = connection.execute(
+        "SELECT job_id, status, count(*), sum(is_followed) FROM items GROUP BY job_id, status"
+    )
+    for job_id, status, count, followed_count in rows:
         counts[job_id][ItemStatus(status)] = count
-    return counts
+        followed_counts[job_id][ItemStatus(status)] = followed_count
+    return counts, followed_counts
 
 
 def _read_exclusion_counts(
@@ -282,7 +310,10 @@ def _describe_job_line(job: JobReport, now: datetime) -> str:
     pending = job.counts[ItemStatus.PENDING]
     if job.status == JobStatus.PREVIEW:
         if job.action == JobAction.REVERT:
-            return f"{header}: preview"
+            if job.blocks_to_delete is None:
+                return f"{header}: preview"
+            blocks = count_words(job.blocks_to_delete, "block", "blocks")
+            return f"{header}: preview, would delete {blocks}"
         return f"{header}: preview, would block {count_words(pending, 'account', 'accounts')}"
 
     total = sum(count for status, count in job.counts.items() if status != ItemStatus.SKIPPED)

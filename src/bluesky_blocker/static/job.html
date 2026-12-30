@@ -1,0 +1,30 @@
+<p id="refresh-problem" class="card notice" hidden></p>
+<div id="job" hidden>
+  <h1 id="title"></h1>
+  <p id="source" class="quiet"></p>
+  <p id="obstacle" class="card notice" hidden></p>
+  <section class="card">
+    <p id="state"></p>
+    <progress id="progress" hidden></progress>
+    <p id="task" role="status" hidden></p>
+    <p id="action-problem" class="card notice" role="alert" hidden></p>
+    <div class="actions">
+      <button id="start" class="danger" hidden></button>
+    </div>
+  </section>
+  <section id="accounts" hidden>
+    <h2>Accounts</h2>
+    <div id="filters" class="filters"></div>
+    <p id="item-problem" class="card notice" role="alert" hidden></p>
+    <ul id="items" class="list"></ul>
+    <p id="empty" class="quiet" hidden>Nobody.</p>
+    <button id="more" hidden>Show more</button>
+  </section>
+</div>
+<dialog id="confirm" class="card">
+  <p id="question"></p>
+  <form method="dialog" class="actions">
+    <button value="no" autofocus>Cancel</button>
+    <button id="yes" value="yes" class="danger"></button>
+  </form>
+</dialog>

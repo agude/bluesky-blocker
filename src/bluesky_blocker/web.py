@@ -46,7 +46,7 @@ from bluesky_blocker.clock import Clock, SystemClock
 from bluesky_blocker.config import Settings, WebSettings
 from bluesky_blocker.documents import (
     Document,
-    make_count_document,
+    make_choice_document,
     make_items_document,
     make_job_status_document,
     make_status_document,
@@ -54,10 +54,10 @@ from bluesky_blocker.documents import (
 from bluesky_blocker.errors import USER_ERRORS, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.identity import IdentityError
-from bluesky_blocker.jobs import ItemFilter, cancel_job, read_item_page, set_choices
+from bluesky_blocker.jobs import ItemFilter, cancel_job, find_items, read_item_page, set_choices
 from bluesky_blocker.ledger import ItemStatus, open_ledger
 from bluesky_blocker.oauth import NotSignedInError, SignInError
-from bluesky_blocker.pages import make_home_page, make_problem_page
+from bluesky_blocker.pages import ASSETS, BLOCK_PAGE, JOB_PAGE, make_sign_in_page
 from bluesky_blocker.shown_sign_in import read_shown_sign_in
 from bluesky_blocker.status import read_overview
 from bluesky_blocker.tasks import (
@@ -76,12 +76,29 @@ HEALTH_PATH = "/health"
 _HOME_PATH = "/"
 _SIGN_IN_PATH = "/sign-in"
 _SIGN_OUT_PATH = "/sign-out"
+_ASSET_DIRECTORY = "/static/"
 # A browser needs these before it is signed in. They show nothing about the account.
-_PUBLIC_PATHS = frozenset({_HOME_PATH, _SIGN_IN_PATH, CALLBACK_PATH, _SIGN_OUT_PATH})
+_PUBLIC_PATHS = frozenset(
+    {_SIGN_IN_PATH, CALLBACK_PATH, _SIGN_OUT_PATH, *(_ASSET_DIRECTORY + name for name in ASSETS)}
+)
+_API_DIRECTORY = "/api/"
 
-# After the sign-in form is sent, the browser goes on to Bluesky's page, on any server.
-_CONTENT_SECURITY_POLICY = (
-    "default-src 'none'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
+# Names and descriptions come from strangers. Even if a script made a mistake with one, the browser
+# would run nothing in it, and send nothing to another website.
+_CONTENT_SECURITY_POLICY = "; ".join(
+    [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src https://cdn.bsky.app",
+        "connect-src 'self' https://public.api.bsky.app",
+        # After the sign-in form is sent, the browser goes on to Bluesky's page, on any server.
+        "form-action 'self' https:",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "require-trusted-types-for 'script'",
+        "trusted-types 'none'",
+    ]
 )
 
 # A candidates file with 10,000 accounts has a few megabytes.
@@ -239,9 +256,12 @@ class _AccessGuard:
         if request.scope["path"] in _PUBLIC_PATHS:
             return None
         secret = request.cookies.get(_name_cookie(web_settings, "session"))
-        if secret is None or not await run_in_threadpool(self._is_signed_in, secret):
+        if secret is not None and await run_in_threadpool(self._is_signed_in, secret):
+            return None
+        if is_change or request.scope["path"].startswith(_API_DIRECTORY):
             return _make_unauthorized_answer()
-        return None
+        # A person opened a page. The status tells everything else that it is not that page.
+        return _make_page(make_sign_in_page(), HTTPStatus.UNAUTHORIZED)
 
     def _is_valid_token(self, token: str) -> bool:
         with _open_ledger(self._settings, self._clock) as connection:
@@ -274,11 +294,11 @@ def _make_pages(
             samesite="lax",
         )
 
-    def show_home(request: Request) -> Response:
-        secret = request.cookies.get(session_cookie)
-        with _open_ledger(settings, clock) as connection:
-            is_signed_in = secret is not None and is_valid_session(connection, secret, clock.now())
-        return _make_page(make_home_page(is_signed_in=is_signed_in))
+    async def show_block_page(_: Request) -> Response:
+        return _make_page(BLOCK_PAGE)
+
+    async def show_job_page(_: Request) -> Response:
+        return _make_page(JOB_PAGE)
 
     def start(_: Request) -> Response:
         try:
@@ -313,7 +333,10 @@ def _make_pages(
 
     # Starlette runs a function that is not `async` in a thread.
     return [
-        Route(_HOME_PATH, show_home, methods=["GET"]),
+        Route(_HOME_PATH, show_block_page, methods=["GET"]),
+        # The script of the page finds out whether the job exists.
+        Route("/jobs/{job_id:int}", show_job_page, methods=["GET"]),
+        Route(_ASSET_DIRECTORY + "{name}", _send_asset, methods=["GET"]),
         Route(_SIGN_IN_PATH, start, methods=["POST"]),
         Route(CALLBACK_PATH, finish, methods=["GET"]),
         Route(_SIGN_OUT_PATH, sign_out, methods=["POST"]),
@@ -333,13 +356,13 @@ def _make_problem_answer(error: Exception) -> Response:
     """Show a stranger no more than necessary. An error of a request can name the account."""
     match error:
         case NotSignedInError():
-            return _make_page(make_problem_page(str(error)), HTTPStatus.CONFLICT)
+            return _make_page(make_sign_in_page(str(error)), HTTPStatus.CONFLICT)
         case SignInBusyError():
-            return _make_page(make_problem_page(str(error)), HTTPStatus.SERVICE_UNAVAILABLE)
+            return _make_page(make_sign_in_page(str(error)), HTTPStatus.SERVICE_UNAVAILABLE)
         case SignInError():
-            return _make_page(make_problem_page(str(error)), HTTPStatus.FORBIDDEN)
+            return _make_page(make_sign_in_page(str(error)), HTTPStatus.FORBIDDEN)
         case _:
-            return _make_page(make_problem_page("Bluesky did not answer"), HTTPStatus.BAD_GATEWAY)
+            return _make_page(make_sign_in_page("Bluesky did not answer"), HTTPStatus.BAD_GATEWAY)
 
 
 def _make_page(html: str, status: int = HTTPStatus.OK) -> Response:
@@ -352,6 +375,16 @@ def _make_page(html: str, status: int = HTTPStatus.OK) -> Response:
         "X-Content-Type-Options": "nosniff",
     }
     return HTMLResponse(html, status, headers=headers)
+
+
+async def _send_asset(request: Request) -> Response:
+    asset = ASSETS.get(request.path_params["name"])
+    if asset is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND)
+    content, content_type = asset
+    # A browser must not mix the files of two versions.
+    headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+    return Response(content, headers=headers, media_type=content_type)
 
 
 def _redirect(address: str) -> Response:
@@ -441,8 +474,9 @@ def _choose(call: _Call) -> Document:
         raise CandidatesError("dids must be a list with at least one DID")
     if not isinstance(choice, (str, type(None))) or choice not in choices:
         raise CandidatesError("choice must be selected, deselected, or null")
-    summary = set_choices(call.connection, call.path["job_id"], set(dids), choices[choice])
-    return make_count_document(summary)
+    job_id = call.path["job_id"]
+    summary = set_choices(call.connection, job_id, set(dids), choices[choice])
+    return make_choice_document(summary, find_items(call.connection, job_id, set(dids)))
 
 
 def _cancel(call: _Call) -> Document:

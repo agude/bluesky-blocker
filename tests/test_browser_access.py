@@ -444,11 +444,42 @@ def test_wrong_token_is_refused_even_with_a_good_cookie(browser: Browser) -> Non
     assert response.status_code == 401
 
 
-def test_pages_run_no_script_and_fit_in_no_frame(browser: Browser) -> None:
-    for response in (browser.send("GET", "/"), browser.send("GET", f"{CALLBACK_PATH}?state=x")):
-        policy = response.headers["Content-Security-Policy"]
-        assert "default-src 'none'" in policy
-        assert "frame-ancestors 'none'" in policy
+def test_stranger_sees_only_the_sign_in(browser: Browser) -> None:
+    stranger = Browser(browser.website)
+    browser.sign_in()
+
+    for path in ("/", "/jobs/1", "/unknown"):
+        response = stranger.send("GET", path)
+        assert response.status_code == 401
+        assert 'action="/sign-in"' in response.text
+        assert "<script" not in response.text
+    for path in ("/api/status", "/api/unknown"):
+        assert stranger.send("GET", path).json()["error"]["name"] == "unauthorized"
+    assert 'src="/static/block.js"' in browser.send("GET", "/").text
+    assert 'src="/static/job.js"' in browser.send("GET", "/jobs/1").text
+
+
+def test_files_of_the_pages_are_sent_with_their_types(browser: Browser) -> None:
+    for name, content_type in (("app.css", "text/css"), ("block.js", "text/javascript")):
+        response = browser.send("GET", f"/static/{name}")
+        assert response.status_code == 200
+        assert response.headers["Content-Type"].startswith(content_type)
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+    browser.sign_in()
+    for name in ("unknown.js", "block.html", "..%2fpages.py", "../pages.py"):
+        assert browser.send("GET", f"/static/{name}").status_code == 404
+
+
+def test_pages_run_only_their_own_scripts_and_fit_in_no_frame(browser: Browser) -> None:
+    responses = [browser.send("GET", "/"), browser.send("GET", f"{CALLBACK_PATH}?state=x")]
+    browser.sign_in()
+    responses.append(browser.send("GET", "/jobs/1"))
+    for response in responses:
+        policy = response.headers["Content-Security-Policy"].split("; ")
+        assert {"default-src 'none'", "script-src 'self'", "frame-ancestors 'none'"} <= set(policy)
+        # A name that a stranger chose cannot become a part of the page.
+        assert "require-trusted-types-for 'script'" in policy
+        assert not any("unsafe" in directive for directive in policy)
         assert response.headers["Cache-Control"] == "no-store"
         # A browser hides the origin of a form under `no-referrer`, and the form then fails.
         assert response.headers["Referrer-Policy"] == "same-origin"

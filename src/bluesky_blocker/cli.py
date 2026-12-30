@@ -30,7 +30,7 @@ from bluesky_blocker.config import (
 from bluesky_blocker.documents import (
     Document,
     make_account_document,
-    make_count_document,
+    make_choice_document,
     make_items_document,
     make_job_status_document,
     make_new_token_document,
@@ -55,6 +55,7 @@ from bluesky_blocker.jobs import (
     JobSummary,
     cancel_job,
     find_did,
+    find_items,
     read_item_page,
     set_choices,
 )
@@ -665,7 +666,7 @@ def _run_choice(arguments: argparse.Namespace, session: _Session) -> int:
     _print_result(
         arguments,
         f"Job {arguments.job} would now block {accounts}.",
-        make_count_document(summary),
+        make_choice_document(summary, find_items(connection, arguments.job, dids)),
     )
     return 0
 
