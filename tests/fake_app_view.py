@@ -15,6 +15,7 @@ ORIGIN = "https://public.api.bsky.app"
 LIKES = "app.bsky.feed.getLikes"
 REPOSTS = "app.bsky.feed.getRepostedBy"
 FOLLOWERS = "app.bsky.graph.getFollowers"
+FOLLOWS = "app.bsky.graph.getFollows"
 LIST = "app.bsky.graph.getList"
 POSTS = "app.bsky.feed.getPosts"
 PROFILES = "app.bsky.actor.getProfiles"
@@ -40,6 +41,8 @@ class FakeAppView:
         self.posts: dict[str, dict[str, Any]] = {}
         self.reposters: dict[str, dict[str, str]] = {}
         self.followers: dict[str, dict[str, str]] = {}
+        # By the DID of the account that follows them.
+        self.follows: dict[str, dict[str, str]] = {}
         self.members: dict[str, dict[str, str]] = {}
         # Accounts that count as part of a page but are left out of it.
         self.hidden_dids: set[str] = set()
@@ -92,6 +95,11 @@ class FakeAppView:
                     return make_error(f"Actor not found: {actor}")
                 followers = self.followers[actor]
                 return self._answer_part("followers", followers, parameters, lambda it: it)
+            case "app.bsky.graph.getFollows":
+                actor = parameters["actor"]
+                if actor not in self.follows:
+                    return make_error(f"Actor not found: {actor}")
+                return self._answer_part("follows", self.follows[actor], parameters, lambda it: it)
             case "app.bsky.graph.getList":
                 if parameters["list"] not in self.members:
                     return make_error("List not found")
@@ -126,7 +134,10 @@ class FakeAppView:
                 entries.append({"actor": did, "notFound": True})
                 continue
             uri = f"at://{owner_did}/app.bsky.graph.block/{keys.get(did)}"
-            entries.append({"did": did, **({"blocking": uri} if did in keys else {})})
+            entry = {"did": did, **({"blocking": uri} if did in keys else {})}
+            if did in self.followers.get(owner_did, {}):
+                entry["followedBy"] = f"at://{did}/app.bsky.graph.follow/3follow"
+            entries.append(entry)
         return _ok(actor=owner_did, relationships=entries)
 
     def _answer_part(

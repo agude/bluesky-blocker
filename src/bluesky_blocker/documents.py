@@ -34,6 +34,7 @@ def make_outcome_document(request: Request, outcome: Outcome) -> Document:
                 "accounts_to_block": outcome.accounts_to_block,
                 "excluded": dict(outcome.excluded),
                 "followed": _make_items(outcome.followed),
+                "tie_count": outcome.tie_count,
             }
         case RevertSummary():
             assert isinstance(request, RevertRequest)
@@ -93,6 +94,7 @@ def make_status_document(overview: Overview, job_id: int | None = None) -> Docum
         "sign_in": None if sign_in is None else make_sign_in_document(sign_in),
         "next_send_time": _format_time(report.next_send_time),
         "maximum_job_size": overview.maximum_job_size,
+        "are_ties_complete": report.are_ties_complete,
         "jobs": [_make_job(job) for job in jobs],
     }
 
@@ -169,6 +171,7 @@ def _make_items(items: Iterable[JobItem]) -> list[Document]:
             "exclusion": item.exclusion,
             "choice": item.choice,
             "is_followed": item.is_followed,
+            "tie": None if item.tie is None else asdict(item.tie),
         }
         for item in items
     ]
@@ -188,6 +191,7 @@ def _make_job(job: JobReport) -> Document:
         "excluded": dict(job.excluded),
         "followed_count": job.followed_count,
         "followed_pending_count": job.followed_pending_count,
+        "tie_counts": dict(job.tie_counts),
         "error": job.error,
         "created_at": _format_time(job.created_at),
         "started_at": _format_time(job.started_at),

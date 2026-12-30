@@ -56,6 +56,7 @@ from bluesky_blocker.jobs import (
     ItemFilter,
     JobItem,
     JobSummary,
+    TieKind,
     cancel_job,
     find_did,
     find_items,
@@ -497,6 +498,12 @@ def describe_preview(summary: JobSummary) -> str:
             )
         )
 
+    if summary.tie_count > 0:
+        sections.append(
+            f"You may know {summary.tie_count:,} of the accounts that it would block. "
+            f"To list them: bluesky-blocker items {summary.job_id} --status pending --tie any"
+        )
+
     sections.append(
         f"To block these accounts: bluesky-blocker start {summary.job_id} "
         f"--expect {summary.accounts_to_block}"
@@ -585,7 +592,8 @@ def _describe_post(post: JobPost) -> str:
     content = post.content
     # A stranger wrote it, and a terminal obeys some characters that are not printable.
     words = "".join(char if char.isprintable() else " " for char in content.text)
-    author = content.author_handle if content.author_handle.isprintable() else content.author_did
+    handle = content.author_handle
+    author = handle if handle and handle.isprintable() else content.author_did
     return f"{post.url}\n{author}: {words}"
 
 
@@ -609,6 +617,12 @@ def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
         help="list only the accounts that you followed before the job started",
     )
     items.add_argument(
+        "--tie",
+        choices=[kind.value for kind in TieKind],
+        help="list only the accounts that you may know, directly, through your circle, or by any "
+        "tie, or only the others",
+    )
+    items.add_argument(
         "--limit", metavar="N", type=_positive_number, help="list at most this many accounts"
     )
     items.add_argument(
@@ -629,6 +643,7 @@ def _run_items(arguments: argparse.Namespace, session: _Session) -> int:
             status=None if arguments.status is None else ItemStatus(arguments.status),
             exclusion=None if arguments.excluded is None else Exclusion(arguments.excluded),
             is_followed=True if arguments.followed else None,
+            tie=None if arguments.tie is None else TieKind(arguments.tie),
         ),
         cursor=arguments.after,
         limit=arguments.limit,

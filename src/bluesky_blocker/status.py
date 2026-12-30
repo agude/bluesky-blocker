@@ -14,11 +14,12 @@ from bluesky_blocker.clock import from_microseconds
 from bluesky_blocker.config import Settings
 from bluesky_blocker.exclusions import Exclusion
 from bluesky_blocker.health import describe_silence
-from bluesky_blocker.jobs import UnknownJobError
+from bluesky_blocker.jobs import TIE_KIND, UnknownJobError
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, read_snapshot
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
 from bluesky_blocker.oauth import SignIn
 from bluesky_blocker.saved_posts import SavedPost, load_post
+from bluesky_blocker.ties import are_ties_complete
 
 _MINUTE = timedelta(minutes=1)
 _HOUR = timedelta(hours=1)
@@ -38,7 +39,8 @@ class JobReport:
     target_job_id: int | None
     # Where the accounts of a block job came from, or the rule of a candidates file.
     description: str | None
-    # The posts whose words are known, and the first of them. An undo has none of its own.
+    # The posts whose words are known, and the first of them. An undo has those of its job, or only
+    # the one that it is about, as in `list_job_posts`.
     post_count: int
     first_post: SavedPost | None
     # Only for a revert, and only correct while it is a preview.
@@ -48,6 +50,8 @@ class JobReport:
     # The accounts that the user followed before the start, and those of them that are pending.
     followed_count: int
     followed_pending_count: int
+    # The accounts that the user may know.
+    tie_counts: Mapping[ItemStatus, int]
     error: str | None
     created_at: datetime
     started_at: datetime | None
@@ -66,6 +70,8 @@ class Report:
     worker_error_at: datetime | None
     next_send_time: datetime | None
     jobs: tuple[JobReport, ...]
+    # Whether the worker has found out at least once whom the user may know.
+    are_ties_complete: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,13 +123,18 @@ def read_report(
         job_ids = [job_id for job_id, *_ in job_rows]
         counts, followed_counts = _read_item_counts(connection, job_ids)
         excluded = _read_exclusion_counts(connection, job_ids)
+        tie_counts = _read_tie_counts(connection, job_ids)
+        ties_are_complete = are_ties_complete(connection)
         # With min(), SQLite takes the other columns from the row that has the minimum.
         posts = {
             job_id: (count, load_post(content))
             for job_id, count, content, _ in connection.execute(
                 """
-                SELECT job_id, count(*), content, min(id) FROM posts
-                WHERE content <> 'null' GROUP BY job_id
+                SELECT jobs.id, count(*), posts.content, min(posts.id)
+                FROM jobs JOIN posts ON posts.job_id = coalesce(jobs.reverts_job_id, jobs.id)
+                WHERE posts.content <> 'null'
+                    AND posts.id = coalesce(jobs.reverts_post_id, posts.id)
+                GROUP BY jobs.id
                 """
             )
         }
@@ -163,6 +174,7 @@ def read_report(
             excluded=excluded[job_id],
             followed_count=sum(followed_counts[job_id].values()),
             followed_pending_count=followed_counts[job_id][ItemStatus.PENDING],
+            tie_counts=tie_counts[job_id],
             error=error,
             created_at=from_microseconds(created_at),
             started_at=_optional_time(started_at),
@@ -189,6 +201,7 @@ def read_report(
         worker_error_at=_optional_time(worker_error_at),
         next_send_time=next_send_time,
         jobs=jobs,
+        are_ties_complete=ties_are_complete,
     )
 
 
@@ -269,6 +282,21 @@ def _read_item_counts(
         counts[job_id][ItemStatus(status)] = count
         followed_counts[job_id][ItemStatus(status)] = followed_count
     return counts, followed_counts
+
+
+def _read_tie_counts(
+    connection: sqlite3.Connection, job_ids: Sequence[int]
+) -> dict[int, dict[ItemStatus, int]]:
+    tie_counts = {job_id: dict.fromkeys(ItemStatus, 0) for job_id in job_ids}
+    rows = connection.execute(
+        f"""
+        SELECT job_id, status, count(*) FROM items JOIN ties ON ties.did = items.subject_did
+        WHERE operation = 'create' AND {TIE_KIND} <> 'none' GROUP BY job_id, status
+        """
+    )
+    for job_id, status, count in rows:
+        tie_counts[job_id][ItemStatus(status)] = count
+    return tie_counts
 
 
 def _read_exclusion_counts(

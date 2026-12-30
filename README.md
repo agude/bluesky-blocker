@@ -97,6 +97,16 @@ reposters the file has. `posts` shows them. The ledger has only the addresses of
 The preview names each of them. The authors of the target posts, and accounts that you follow
 later, are still left out.
 
+The preview also points out people that you may know, although you do not follow them. It blocks them
+like all others, unless you leave them out. There are two kinds of tie:
+
+- `direct`: they follow you, or you have liked, reposted, quoted, or answered one of their posts.
+- `circle`: at least 5 of the accounts that you follow also follow them.
+
+`items JOB --tie any` lists them, and the website shows them first, with the reasons. While it has
+nothing else to do, the worker finds out about them from public data. This takes some minutes the
+first time, and until then, `are_ties_complete` in `status --json` is false.
+
 `start` refuses a job that would block more accounts than `BLUESKY_BLOCKER_MAX_JOB_SIZE`, so that a
 mistake cannot block a huge number of people. `--allow-large` lifts that limit for this one job.
 
@@ -153,7 +163,7 @@ with `items`, because another program can also give several blocks one time.
 | `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
 | `preview --dids FILE` | The same for a plain list of DIDs or handles |
 | `collect URL` | The same for the `--likers` and `--reposters` of a post and its `--author`, the `--followers` of a profile, or the `--members` of a list |
-| `items JOB` | List the accounts of a job, or only those with an `--excluded` reason, a `--status`, or `--followed` |
+| `items JOB` | List the accounts of a job, or only those with an `--excluded` reason, a `--status`, `--followed`, or a `--tie` |
 | `posts JOB` | Show what the posts say whose likers or reposters a job has |
 | `select JOB ACCOUNT...`, `deselect JOB ACCOUNT...` | Put accounts into a preview, or leave them out |
 | `clear-choice JOB ACCOUNT...` | Undo `select` or `deselect` |
@@ -266,7 +276,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | Request | Same as the command | Members of the body |
 | --- | --- | --- |
 | `GET /api/status`, `GET /api/jobs/JOB` | `status`, `status JOB` | |
-| `GET /api/jobs/JOB/items` | `items JOB`, at most 100 accounts at a time | In the query: `status`, `excluded`, `followed=true`, `limit` up to 1,000, `after` |
+| `GET /api/jobs/JOB/items` | `items JOB`, at most 100 accounts at a time | In the query: `status`, `excluded`, `followed=true`, `tie`, `limit` up to 1,000, `after` |
 | `GET /api/jobs/JOB/posts` | `posts JOB` | |
 | `GET /api/tasks`, `GET /api/tasks/TASK` | `task`, `task TASK` | |
 | `POST /api/previews` | `preview`, as a task | `text`, `is_plain_list`, `include_followed` |

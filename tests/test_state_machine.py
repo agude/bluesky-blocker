@@ -80,6 +80,9 @@ from bluesky_blocker.xrpc import RateLimitedError, XrpcError
 # What a rule can pick from the machine: a job, a command, a request, or a set of accounts.
 Pickable = TypeVar("Pickable", int, tuple[str, ...])
 
+# The machines tell a listing of the worker by its requests.
+pytestmark = pytest.mark.usefixtures("without_ties")
+
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)

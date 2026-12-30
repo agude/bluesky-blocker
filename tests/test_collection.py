@@ -160,7 +160,11 @@ def test_author_comes_first_and_only_when_asked_for(api: FakeAppView) -> None:
     assert only_author.accounts == (
         CollectedAccount(did=AUTHOR, handle="author.example", kinds=frozenset({author})),
     )
-    assert dids_of(collect(api, POST_URL, like)) == [ALICE, BOB, AUTHOR]
+    without_author = collect(api, POST_URL, like)
+    assert dids_of(without_author) == [ALICE, BOB, AUTHOR]
+    assert without_author.accounts[-1].kinds == {like}
+    api.likers[POST_URI] = PEOPLE
+    assert dids_of(collect(api, POST_URL, like)) == [ALICE, BOB]
 
 
 def test_words_of_the_post_are_collected(api: FakeAppView) -> None:

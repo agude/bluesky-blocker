@@ -8,7 +8,7 @@ import json
 import re
 from base64 import urlsafe_b64encode
 from bisect import bisect_left, insort
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -111,7 +111,7 @@ class FakePds:
         self.app_password = "synthetic-app-password"
 
         self._clock = clock
-        self._collections = {BLOCK: _Collection(), FOLLOW: _Collection()}
+        self._collections: defaultdict[str, _Collection] = defaultdict(_Collection)
         # The hour comes first, because the server reports it if both limits are exceeded.
         self._write_windows = (
             _Window(hourly_limit, timedelta(hours=1)),

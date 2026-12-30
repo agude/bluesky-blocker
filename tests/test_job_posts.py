@@ -16,8 +16,10 @@ from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.job_posts import list_job_posts, read_missing_posts
 from bluesky_blocker.jobs import AccountLists, UnknownJobError, preview_candidates, start_job
 from bluesky_blocker.ledger import bind_owner, open_ledger
+from bluesky_blocker.limits import Caps
 from bluesky_blocker.reverts import preview_revert
-from bluesky_blocker.xrpc import UncertainError, XrpcClient
+from bluesky_blocker.status import read_report
+from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 ALICE = "did:plc:alice"
@@ -106,7 +108,7 @@ def test_many_posts_take_one_request_for_25(ledger: sqlite3.Connection, api: Fak
         publish(api, key, key)
     job_id = save_job(ledger, *((make_url(key), SourceKind.LIKE) for key in keys))
 
-    assert read(ledger, api) == 26
+    assert (read(ledger, api), read(ledger, api)) == (25, 1)
 
     assert [method for method, _ in api.requests] == [POSTS, POSTS]
     assert list(list_texts(ledger, job_id).values()) == keys
@@ -142,26 +144,40 @@ def test_refused_address_does_not_hide_the_other_posts(
     assert read(ledger, api) == 0
 
 
-@pytest.mark.parametrize("problem", ["outage", "bad-did"])
+@pytest.mark.parametrize(
+    ("problem", "author"),
+    [
+        ("outage", AUTHOR),
+        ("outage", "author.example"),
+        ("proxy", AUTHOR),
+        ("proxy", "author.example"),
+        ("bad-did", "author.example"),
+    ],
+)
 def test_failure_leaves_the_posts_for_later(
-    ledger: sqlite3.Connection, api: FakeAppView, problem: str
+    ledger: sqlite3.Connection, api: FakeAppView, problem: str, author: str
 ) -> None:
     publish(api, "3a", "Hello")
-    job_id = save_job(ledger, (make_url("3a", "author.example"), SourceKind.LIKE))
+    job_id = save_job(ledger, (make_url("3a", author), SourceKind.LIKE))
     if problem == "outage":
         api.answers.append(httpx.Response(502))
+    elif problem == "proxy":
+        # Not an answer of the API, so it says nothing about the post.
+        api.before_request = lambda method: api.answers.append(httpx.Response(403))
     else:
         api.answers += [
             httpx.Response(200, json={"profiles": []}),
             httpx.Response(200, json={"did": "x"}),
         ]
 
-    with pytest.raises((UncertainError, IdentityError)):
+    with pytest.raises((XrpcError, IdentityError)):
         read(ledger, api)
 
+    api.before_request = lambda method: None
+    api.answers.clear()
     assert list_texts(ledger, job_id) == {}
     assert read(ledger, api) == 1
-    assert list_texts(ledger, job_id) == {make_url("3a", "author.example"): "Hello"}
+    assert list_texts(ledger, job_id) == {make_url("3a", author): "Hello"}
 
 
 def test_undo_has_the_posts_of_its_job(ledger: sqlite3.Connection, api: FakeAppView) -> None:
@@ -181,5 +197,12 @@ def test_undo_has_the_posts_of_its_job(ledger: sqlite3.Connection, api: FakeAppV
 
     assert list(list_texts(ledger, undo.job_id).values()) == ["3a", "3b"]
     assert list(list_texts(ledger, undo_of_one.job_id).values()) == ["3b"]
+    # The status names the same posts as the list.
+    report = read_report(ledger, Caps(hourly=4500, daily=30000), later)
+    shown = {
+        job.job_id: (job.post_count, job.first_post and job.first_post.text) for job in report.jobs
+    }
+    assert shown[undo.job_id] == shown[job_id] == (2, "3a")
+    assert shown[undo_of_one.job_id] == (1, "3b")
     with pytest.raises(UnknownJobError):
         list_job_posts(ledger, 99)

@@ -9,7 +9,7 @@ from fake_clock import FakeClock
 from fake_pds import FakePds, give_up
 from test_account_lists import NOW
 
-from bluesky_blocker.relationships import find_blocks
+from bluesky_blocker.relationships import read_relationships
 from bluesky_blocker.xrpc import UncertainError, XrpcClient, XrpcError
 
 ALICE = "did:plc:alice"
@@ -22,7 +22,7 @@ def read(
 ) -> Mapping[str, str]:
     client = XrpcClient(FakeClock(NOW), httpx.MockTransport(api.handle))
     on_read = None if counts is None else counts.append
-    return find_blocks(client, FakePds.did, dids, give_up, on_read)
+    return read_relationships(client, FakePds.did, dids, give_up, on_read).block_keys
 
 
 def make_api(blocks: Mapping[str, str]) -> FakeAppView:
@@ -98,5 +98,5 @@ def test_failed_request_is_sent_again() -> None:
 
     client = XrpcClient(FakeClock(NOW), httpx.MockTransport(api.handle))
 
-    assert find_blocks(client, FakePds.did, {ALICE}, wait) == {ALICE: "key"}
+    assert read_relationships(client, FakePds.did, {ALICE}, wait).block_keys == {ALICE: "key"}
     assert failures == [1]

@@ -58,7 +58,14 @@ from bluesky_blocker.errors import USER_ERRORS, ConnectUnavailableError, make_er
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.job_posts import list_job_posts
-from bluesky_blocker.jobs import ItemFilter, cancel_job, find_items, read_item_page, set_choices
+from bluesky_blocker.jobs import (
+    ItemFilter,
+    TieKind,
+    cancel_job,
+    find_items,
+    read_item_page,
+    set_choices,
+)
 from bluesky_blocker.ledger import ItemStatus, open_ledger
 from bluesky_blocker.oauth import NotSignedInError, SignInError
 from bluesky_blocker.pages import (
@@ -478,7 +485,7 @@ def _connect(call: _Call) -> Document:
 
 def _read_items(call: _Call) -> Document:
     query = call.query
-    _check_names(query, {"status", "excluded", "followed", "after", "limit"})
+    _check_names(query, {"status", "excluded", "followed", "tie", "after", "limit"})
     job_id = call.path["job_id"]
     is_followed = _read_choice(query, "followed", {"true": True, "false": False})
     page = read_item_page(
@@ -488,6 +495,7 @@ def _read_items(call: _Call) -> Document:
             status=_read_choice(query, "status", {value.value: value for value in ItemStatus}),
             exclusion=_read_choice(query, "excluded", {value.value: value for value in Exclusion}),
             is_followed=is_followed,
+            tie=_read_choice(query, "tie", {value.value: value for value in TieKind}),
         ),
         cursor=_read_number(query, "after", 0, 0, None),
         limit=_read_number(query, "limit", _DEFAULT_PAGE_SIZE, 1, _MAXIMUM_PAGE_SIZE),

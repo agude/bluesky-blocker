@@ -27,6 +27,9 @@ import {
   summarizePosts,
 } from "./logic.js";
 
+const INCOMPLETE_TIES =
+  "The worker is still finding out whom you may know. In a few minutes, more people can be marked here.";
+
 const jobId = Number(location.pathname.split("/").at(-1));
 let job = null;
 let maximumSize = 0;
@@ -63,7 +66,7 @@ function showJob(jobs) {
   document.title = `${title} - bluesky-blocker`;
   const source = [`Job ${jobId}, made ${formatTime(job.created_at)}`];
   // The card of a post has its own link.
-  const isPostShown = summarizePosts(job, jobs) !== null;
+  const isPostShown = summarizePosts(job) !== null;
   if (url !== null && !isPostShown) source.push(" for ", makeLink(url, url, "source"));
   replaceContent(find("source"), ...source);
 
@@ -138,8 +141,11 @@ const refresh = keepFresh(async () => {
   show(find("task"), task === null ? null : describeJobTask(task));
   showActions(listActions(job, report.jobs, task));
   const canChange = job.status === "preview" && task?.status !== "pending";
-  accounts.update(job, { canChange, choiceNumber });
-  await posts.update(job, report.jobs);
+  const areTiesComplete = report.are_ties_complete;
+  accounts.update(job, { canChange, choiceNumber, areTiesComplete });
+  const mustWait = job.status === "preview" && !areTiesComplete;
+  show(find("ties"), mustWait ? INCOMPLETE_TIES : null);
+  await posts.update(job);
   if (task?.status === "pending") return 1;
   // A small job takes only a few seconds.
   return isActive(job) ? 3 : 60;

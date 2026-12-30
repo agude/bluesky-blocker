@@ -11,11 +11,10 @@ export function showPosts(jobId, element) {
 
   return {
     /** Read the posts again if the worker has read more of them since. */
-    async update(job, jobs) {
-      const source = jobs.find((candidate) => candidate.job_id === job.target_job_id) ?? job;
-      if (source.post_count === shownCount) return;
+    async update(job) {
+      if (job.post_count === shownCount) return;
       const { posts } = await callApi(`jobs/${jobId}/posts`);
-      shownCount = source.post_count;
+      shownCount = job.post_count;
       const cards = posts.map((post) => makePost(post, post.url));
       const others = cards.splice(OPEN_COUNT);
       if (others.length > 0) {

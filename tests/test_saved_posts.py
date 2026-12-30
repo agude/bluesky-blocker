@@ -116,6 +116,10 @@ def test_quote_without_words_is_left_out(record: dict[str, Any]) -> None:
     assert (post.text, post.quoted) == ("Hello", None)
 
 
+def test_handle_that_leads_nowhere_is_left_out() -> None:
+    assert parse_post(make_post(ALICE, "handle.invalid", "Hello")).author_handle == ""
+
+
 @pytest.mark.parametrize(
     "view",
     [

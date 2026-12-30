@@ -111,7 +111,7 @@ class Repository:
         cursor: str | None = None
         while True:
             page, cursor = retry_read(
-                partial(self._read_page, collection, cursor, records[-1:]), wait_to_retry
+                partial(self.read_page, collection, cursor, records[-1:]), wait_to_retry
             )
             # Neither a short page nor a cursor shows whether more records follow.
             if not page:
@@ -150,12 +150,13 @@ class Repository:
         uri = f"at://{self._did}/{BLOCK_COLLECTION}/{write.key}" if is_create else None
         return bool(result.get("uri") == uri)
 
-    def _read_page(
+    def read_page(
         self, collection: str, cursor: str | None, last_records: list[Record]
     ) -> tuple[list[Record], str | None]:
         """Return the page that begins after a cursor, and the cursor for the next one.
 
-        `last_records` has the last record before the page, or none for the first page.
+        `last_records` has the last record before the page, or none for the first page. An empty
+        page is the end.
         """
         method = "com.atproto.repo.listRecords"
         parameters: dict[str, str | int] = {

@@ -19,7 +19,7 @@ import {
 
 function makeJob(job, jobs) {
   const { title, url } = describeJob(job, jobs);
-  const summary = summarizePosts(job, jobs) ?? url;
+  const summary = summarizePosts(job) ?? url;
   const parts = [describeState(job)];
   if (job.finish_estimate !== null) parts.push(`Ends at about ${formatTime(job.finish_estimate)}`);
   return make(

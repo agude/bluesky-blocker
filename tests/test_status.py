@@ -377,6 +377,7 @@ def test_durations_are_rounded_up(wait: timedelta, expected: str) -> None:
         worker_error_at=None,
         next_send_time=NOW + wait,
         jobs=(),
+        are_ties_complete=False,
     )
 
     assert f"(in {expected})." in describe_report(report)

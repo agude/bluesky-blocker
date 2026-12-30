@@ -188,6 +188,7 @@ class Side:
         self.server.bluesky.follow(CAROL)
         self.server.bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", CAROL: "c.example"}
         self.server.bluesky.app_view.posts[POST_URI] = make_post(AUTHOR, "author.example", "Hello")
+        self.server.bluesky.app_view.followers[FakeBluesky.did] = {BOB: "bob.example"}
         self.api = Api(directory, self.clock)
         with closing(open_ledger(directory / LEDGER_FILE, NOW)) as connection:
             connect_account(
@@ -265,6 +266,8 @@ def test_documents_are_those_of_the_command_line(
     compare(f"items 1 --after {after}", "GET", f"/api/jobs/1/items?after={after}")
     compare("items 1 --excluded following", "GET", "/api/jobs/1/items?excluded=following")
     compare("items 1 --followed", "GET", "/api/jobs/1/items?followed=true")
+    (known,) = compare("items 1 --tie any", "GET", "/api/jobs/1/items?tie=any")["items"]
+    assert (known["did"], known["tie"]["follows_user"]) == (BOB, True)
 
     choices = "/api/jobs/1/choices"
     compare(

@@ -16,6 +16,9 @@ from bluesky_blocker.ledger import transaction
 from bluesky_blocker.saved_posts import SavedPost, dump_post, load_post
 from bluesky_blocker.xrpc import RejectedError, XrpcClient, XrpcError
 
+# The name of the error for an address or a handle that has a wrong form.
+_INVALID_REQUEST = "InvalidRequest"
+
 
 @dataclass(frozen=True, kw_only=True)
 class JobPost:
@@ -28,31 +31,29 @@ class JobPost:
 def read_missing_posts(
     connection: sqlite3.Connection, client: XrpcClient, on_read: Callable[[], None]
 ) -> int:
-    """Read and save the posts that nobody has read yet, and return how many there were.
+    """Read and save up to 25 posts that nobody has read yet, and return how many there were.
 
     `on_read` is called before each request. It can raise to end the reading.
 
-    Raises XrpcError or IdentityError at the first failure. What was read before stays saved.
+    Raises XrpcError or IdentityError, and saves nothing, at the first failure.
     """
-    total_count = 0
-    while True:
-        rows = connection.execute(
-            "SELECT id, url FROM posts WHERE content IS NULL ORDER BY id LIMIT ?", (MAXIMUM_POSTS,)
-        ).fetchall()
-        if not rows:
-            return total_count
-        page_by_url = _find_pages(client, [url for _, url in rows], on_read)
-        posts = _read_pages(client, list(dict.fromkeys(page_by_url.values())), on_read)
-        contents = {
-            post_id: posts.get(page_by_url[url]) if url in page_by_url else None
-            for post_id, url in rows
-        }
-        with transaction(connection):
-            connection.executemany(
-                "UPDATE posts SET content = ? WHERE id = ?",
-                ((dump_post(content), post_id) for post_id, content in contents.items()),
-            )
-        total_count += len(rows)
+    rows = connection.execute(
+        "SELECT id, url FROM posts WHERE content IS NULL ORDER BY id LIMIT ?", (MAXIMUM_POSTS,)
+    ).fetchall()
+    if not rows:
+        return 0
+    page_by_url = _find_pages(client, [url for _, url in rows], on_read)
+    posts = _read_pages(client, list(dict.fromkeys(page_by_url.values())), on_read)
+    contents = {
+        post_id: posts.get(page_by_url[url]) if url in page_by_url else None
+        for post_id, url in rows
+    }
+    with transaction(connection):
+        connection.executemany(
+            "UPDATE posts SET content = ? WHERE id = ?",
+            ((dump_post(content), post_id) for post_id, content in contents.items()),
+        )
+    return len(rows)
 
 
 def _find_pages(
@@ -67,13 +68,30 @@ def _find_pages(
             # A candidates file can name an author in a way that no account has.
             continue
     handles = sorted({page.account for page in pages.values() if ":" not in page.account})
-    on_read()
-    dids = resolve_handles(client, handles, _give_up, on_read)
+    dids = _find_dids(client, handles, on_read)
     return {
         url: replace(page, account=did)
         for url, page in pages.items()
         if (did := dids.get(page.account, page.account)) is not None
     }
+
+
+def _find_dids(
+    client: XrpcClient, handles: Sequence[str], on_read: Callable[[], None]
+) -> dict[str, str | None]:
+    """Return the DID of each handle, or None if nobody has it or Bluesky does not take it."""
+    on_read()
+    try:
+        return resolve_handles(client, handles, _give_up, on_read)
+    except RejectedError as error:
+        if error.name != _INVALID_REQUEST:
+            raise
+    if len(handles) == 1:
+        return {handles[0]: None}
+    dids: dict[str, str | None] = {}
+    for handle in handles:
+        dids |= _find_dids(client, [handle], on_read)
+    return dids
 
 
 def _read_pages(
@@ -84,7 +102,10 @@ def _read_pages(
     on_read()
     try:
         return read_posts(client, pages)
-    except RejectedError:
+    except RejectedError as error:
+        # Any other refusal, such as that of a proxy, says nothing about the posts.
+        if error.name != _INVALID_REQUEST:
+            raise
         if len(pages) == 1:
             return {}
     # One bad address spoils the request for all of them.

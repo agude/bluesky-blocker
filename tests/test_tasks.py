@@ -199,6 +199,7 @@ def test_candidates_file_is_previewed_with_its_options(
     assert ledger.execute("SELECT arguments FROM tasks").fetchall() == [(None,)]
 
 
+@pytest.mark.usefixtures("without_ties")
 def test_tasks_that_wait_together_share_their_requests(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
@@ -230,6 +231,7 @@ def test_waiting_worker_notices_a_task_within_a_second(
     assert started_at[0] - added_at <= timedelta(seconds=1.5)
 
 
+@pytest.mark.usefixtures("without_ties")
 def test_no_task_reads_all_blocks(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
@@ -681,6 +683,7 @@ def test_page_above_the_maximum_job_size_still_becomes_a_preview(
     assert set(bluesky.blocks.values()) == {ALICE, BOB}
 
 
+@pytest.mark.usefixtures("without_ties")
 def test_waiting_task_shows_how_far_the_worker_is(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
@@ -838,6 +841,10 @@ def test_posts_that_cannot_be_read_hold_up_no_job(
     app_view = bluesky.app_view
     app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "Hello")
     read_times: list[datetime] = []
+    blocks_before_the_posts: list[list[str]] = []
+    clock.at(
+        NOW + 5 * MINUTE, lambda: blocks_before_the_posts.append(list(bluesky.blocks.values()))
+    )
 
     def fail_once(method: str) -> None:
         if method == POSTS:
@@ -852,7 +859,7 @@ def test_posts_that_cannot_be_read_hold_up_no_job(
 
     run_worker(tmp_path, bluesky, clock, until=NOW + 62 * MINUTE)
 
-    assert list(bluesky.blocks.values()) == [ALICE]
+    assert blocks_before_the_posts == [[ALICE]]
     assert len(read_times) == 2
     assert read_times[1] - read_times[0] >= HOUR
     assert [post.content.text for post in list_job_posts(ledger, 1)] == ["Hello"]

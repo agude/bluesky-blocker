@@ -94,6 +94,7 @@ from bluesky_blocker.tasks import (
     read_pending_tasks,
     save_progress,
 )
+from bluesky_blocker.ties import TieReader
 from bluesky_blocker.xrpc import AccessToken, RateLimitedError, XrpcClient, XrpcError
 
 _LOGGER = logging.getLogger(__name__)
@@ -109,6 +110,8 @@ _LONGEST_SLEEP = timedelta(seconds=1)
 _LONGEST_LISTING_AGE = timedelta(hours=6)
 # How long a failure to read what the posts of the jobs say keeps the worker from another try.
 _POSTS_PAUSE = timedelta(hours=1)
+# The same for a failure to read whom the user may know.
+_TIES_PAUSE = timedelta(minutes=10)
 # How often a task shows its progress.
 _PROGRESS_INTERVAL = timedelta(seconds=2)
 # A wait until this time ends only when a command changes the ledger, or when the worker stops.
@@ -237,6 +240,9 @@ class Worker:
             maximum_job_size=self._settings.maximum_job_size,
             maximum_search_size=self._settings.maximum_search_size,
             snapshots=SnapshotSchedule(connection, self._settings.data_directory, self._clock),
+            ties=TieReader(
+                connection, self._client, Repository(self._client, pds, did), self._clock
+            ),
         )
 
     def _wait_for_owner(self, connection: sqlite3.Connection, waits: "_Waits") -> str:
@@ -300,14 +306,20 @@ class _Waits:
         *,
         problem: str | None = None,
         is_over: Callable[[], bool] = lambda: False,
+        meanwhile: Callable[[], bool] = lambda: False,
     ) -> None:
-        """Sleep until a time, or until `is_over` returns True."""
+        """Sleep until a time, or until `is_over` returns True.
+
+        `meanwhile` can use the time for one request. It returns False if it has nothing to do.
+        """
         self._show_problem(problem)
         time_left = until - self._clock.now()
         while time_left > timedelta(0) and not is_over():
             self._lifecycle.check_in()
-            sleep = min(time_left, _LONGEST_SLEEP)
-            self._clock.sleep(sleep.total_seconds())
+            sleep = timedelta(0)
+            if not meanwhile():
+                sleep = min(time_left, _LONGEST_SLEEP)
+                self._clock.sleep(sleep.total_seconds())
             # If the clock is set back during the wait, count only the sleeps. Otherwise, the
             # wait would grow by the same amount, which can be years.
             time_left = min(time_left - sleep, until - self._clock.now())
@@ -410,6 +422,7 @@ class _JobLoop:
     maximum_job_size: int
     maximum_search_size: int
     snapshots: SnapshotSchedule
+    ties: TieReader
 
     size_limits: SizeLimits = field(default_factory=SizeLimits, init=False)
     sign_in_failures: int = field(default=0, init=False)
@@ -418,6 +431,8 @@ class _JobLoop:
     batch_to_resend: Batch | None = field(default=None, init=False)
     # When to try again to read the posts of the jobs, after a failure.
     next_posts_time: datetime | None = field(default=None, init=False)
+    # The same for whom the user may know.
+    next_ties_time: datetime | None = field(default=None, init=False)
     # Why the last write has to be sent again, unless it is only because of the rate limit.
     write_problem: str | None = field(default=None, init=False)
 
@@ -437,7 +452,6 @@ class _JobLoop:
         self.snapshots.save_if_due()
         if has_pending_tasks(self.connection):
             self._carry_out_tasks()
-        self._read_posts()
 
         batch = load_unsettled_batch(self.connection)
         if batch is not None:
@@ -484,31 +498,58 @@ class _JobLoop:
     def _wait_for_change(self, until: datetime, ledger_version: int) -> None:
         """Wait until a time, or until a command changes the ledger, because a job may be new.
 
+        The wait is also the time to read what the website shows with the jobs.
+
         Do not wait for a task that is still there, because no command will change the ledger.
         """
         self.waits.wait(
             until,
+            meanwhile=self._read_for_people,
             is_over=lambda: (
                 self._read_ledger_version() != ledger_version or has_pending_tasks(self.connection)
             ),
         )
 
-    def _read_posts(self) -> None:
-        """Read what the posts of a candidates file or of an older version say.
+    # What people see with the jobs
 
-        They are only shown to people, so a failure never holds up a job.
+    def _read_for_people(self) -> bool:
+        """Read a little of what no job needs. Return False if there is nothing to read now.
+
+        This runs only during a wait, so it holds up no job and no task, and neither does a failure.
         """
+        return self._read_posts() or self._read_ties()
+
+    def _read_posts(self) -> bool:
+        """Read what some posts of a candidates file or of an older version say."""
         if self.next_posts_time is not None and self.clock.now() < self.next_posts_time:
-            return
+            return False
         self.next_posts_time = None
         try:
             count = read_missing_posts(self.connection, self.client, self.lifecycle.check_in)
-        except (XrpcError, IdentityError) as error:
+        except (XrpcError, IdentityError, sqlite3.OperationalError) as error:
+            # Another program can hold the ledger for a while.
             self.next_posts_time = self.clock.now() + _POSTS_PAUSE
             _LOGGER.warning("Could not read the posts of the jobs (%s)", type(error).__name__)
-            return
+            return False
         if count > 0:
             _LOGGER.info("Read %d posts of the jobs", count)
+        return count > 0
+
+    def _read_ties(self) -> bool:
+        """Send one request to find out whom the user may know."""
+        now = self.clock.now()
+        if now < self.ties.find_next_time():
+            return False
+        if self.next_ties_time is not None and now < self.next_ties_time:
+            return False
+        self.next_ties_time = None
+        try:
+            self.ties.step()
+        except (XrpcError, sqlite3.OperationalError) as error:
+            self.next_ties_time = self.clock.now() + _TIES_PAUSE
+            _LOGGER.warning("Could not read whom the user may know (%s)", type(error).__name__)
+            return False
+        return True
 
     # Tasks
 
@@ -811,6 +852,7 @@ class _JobLoop:
             self.waits.wait(
                 _NEVER,
                 problem=str(error),
+                meanwhile=self._read_for_people,
                 is_over=lambda: (
                     self.session_file.read_version() != file_version
                     or self._read_ledger_version() != ledger_version

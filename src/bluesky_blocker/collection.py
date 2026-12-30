@@ -16,7 +16,7 @@ from bluesky_blocker.candidates import CandidatesError, SourceKind, normalize_ac
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import resolve_handle
 from bluesky_blocker.repository import retry_read
-from bluesky_blocker.saved_posts import SavedPost, parse_post
+from bluesky_blocker.saved_posts import INVALID_HANDLE, SavedPost, parse_post
 from bluesky_blocker.xrpc import RejectedError, UncertainError, XrpcClient, XrpcError
 
 _APP_VIEW = "https://public.api.bsky.app"
@@ -29,8 +29,6 @@ _URL_PATTERN = re.compile(
     r"(?:/(?P<type>post|lists)/(?P<key>[A-Za-z0-9._:~-]{1,512}))?"
     r"/?(?:[?#].*)?"
 )
-# The API gives this in place of a handle that does not lead back to the account.
-_INVALID_HANDLE = "handle.invalid"
 # Other requests that are not valid have the same error name, so the message must match.
 _NOT_FOUND_MESSAGES = ("Actor not found", "List not found")
 
@@ -292,7 +290,7 @@ def read_posts(client: XrpcClient, pages: Sequence[Page]) -> dict[Page, SavedPos
     views = result.body.get("posts")
     if not isinstance(views, list) or not all(isinstance(view, dict) for view in views):
         raise UncertainError(f"{method}: the response has no list of posts", result.limit)
-    view_by_uri = {view.get("uri"): view for view in views}
+    view_by_uri = {str(view.get("uri")): view for view in views}
     found = {page: view_by_uri.get(_name_page(page)) for page in pages}
     return {page: _parse_post(view) for page, view in found.items() if view is not None}
 
@@ -369,7 +367,7 @@ def _parse_profile(entry: object, member: str | None) -> _Profile:
 
 
 def _check_handle(handle: object) -> str | None:
-    if not isinstance(handle, str) or handle == _INVALID_HANDLE:
+    if not isinstance(handle, str) or handle in (INVALID_HANDLE, ""):
         return None
     return normalize_account(handle)
 

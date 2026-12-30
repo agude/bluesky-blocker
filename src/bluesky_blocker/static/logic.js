@@ -58,15 +58,9 @@ function joinWords(words) {
   return `${words.slice(0, -1).join(", ")}, and ${words.at(-1)}`;
 }
 
-/**
- * Say in one line which post a job is about, or return null if nobody knows its words.
- *
- * `jobs` has the job that an undo is for.
- */
-export function summarizePosts(job, jobs) {
-  const { first_post: post, post_count: count } =
-    jobs.find((candidate) => candidate.job_id === job.target_job_id) ?? job;
-  if (!post) return null;
+/** Say in one line which post a job is about, or return null if nobody knows its words. */
+export function summarizePosts({ first_post: post, post_count: count }) {
+  if (post === null) return null;
   const text = post.text.trim().replace(/\s+/g, " ") || "a post without words";
   const others = count > 1 ? ` (and ${countWords(count - 1, "more post")})` : "";
   return `${nameAuthor(post)}: ${text}${others}`;
@@ -74,8 +68,7 @@ export function summarizePosts(job, jobs) {
 
 /** Return what to call the author of a post. An account without a valid handle has only a DID. */
 export function nameAuthor(post) {
-  const handle = post.author_handle;
-  return handle === "" || handle === "handle.invalid" ? post.author_did : `@${handle}`;
+  return post.author_handle === "" ? post.author_did : `@${post.author_handle}`;
 }
 
 /** Say what a task was asked to do. `request` is null for a task of an older version. */
@@ -140,6 +133,12 @@ export function listFilters(job, currentQuery = null) {
     { label: "Blocked", query: "status=applied", count: applied },
     { label: "Failed", query: "status=failed", count: failed },
     { label: "Unblocked", query: "status=reverted", count: reverted },
+    // The ones that matter now: those to block, or later those that were blocked.
+    {
+      label: "You may know",
+      query: `status=${isPreview ? "pending" : "applied"}&tie=any`,
+      count: job.tie_counts[isPreview ? "pending" : "applied"],
+    },
     followed,
     ...reasons.map(([reason, label]) => ({
       label,
@@ -151,6 +150,34 @@ export function listFilters(job, currentQuery = null) {
     (filter, index) =>
       filter.count > 0 || filter.query === currentQuery || (isPreview && index === 0),
   );
+}
+
+// The order of the accounts in every list: first those that the user may know.
+export const TIE_KINDS = ["direct", "circle", "none"];
+
+/** Return how many accounts of a job the user may know, whatever happened to them. */
+export function countTies(job) {
+  return Object.values(job.tie_counts).reduce((sum, count) => sum + count, 0);
+}
+
+/** Say why the user may know an account, or return an empty text. */
+export function describeTie(tie) {
+  if (tie === null) return "";
+  const count = (number, verb) => {
+    if (number === 0) return null;
+    return `you ${verb} ${number === 1 ? "one of their posts" : `${formatCount(number)} of their posts`}`;
+  };
+  const reasons = [
+    tie.follows_user ? "they follow you" : null,
+    count(tie.replies, "answered"),
+    count(tie.quotes, "quoted"),
+    count(tie.reposts, "reposted"),
+    count(tie.likes, "liked"),
+    tie.shared_follows > 0
+      ? `${formatCount(tie.shared_follows)} people you follow follow them`
+      : null,
+  ];
+  return capitalize(reasons.filter((reason) => reason !== null).join(", "));
 }
 
 /** Return the number of accounts of a job by what happens to them. */
@@ -305,8 +332,11 @@ export function askToStart(job, maximumSize) {
     return { question, answer: `Unblock ${accounts}`, extra: null };
   }
   const followedCount = job.followed_pending_count;
-  const warning =
-    followedCount === 0 ? "" : ` You follow ${formatCount(followedCount)} of them.`;
+  const tieCount = job.tie_counts.pending;
+  const warning = [
+    followedCount === 0 ? "" : ` You follow ${formatCount(followedCount)} of them.`,
+    tieCount === 0 ? "" : ` You may know ${formatCount(tieCount)} of them.`,
+  ].join("");
   return {
     question: `Block ${accounts}?${warning} You can undo it later.`,
     answer: `Block ${accounts}`,

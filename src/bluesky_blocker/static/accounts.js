@@ -10,11 +10,14 @@ import {
 import {
   countAccounts,
   countChange,
+  countTies,
   describeItem,
+  describeTie,
   findChange,
   formatCount,
   haveSameCounts,
   listFilters,
+  TIE_KINDS,
 } from "./logic.js";
 import { findPicture, readProfiles } from "./profiles.js";
 
@@ -36,7 +39,10 @@ export function showAccounts(jobId, onChange) {
   let shownCounts = {};
   let filterQuery = null;
   let nextCursor = null;
+  // The kinds of tie that are still to be listed, one after the other. The first is under way.
+  let tieKinds = [];
   let canChange = false;
+  let areTiesComplete = false;
   // Grows with each new list, so that a late answer for an earlier one is dropped.
   let listNumber = 0;
   // Grows before and after each choice of this page.
@@ -44,14 +50,22 @@ export function showAccounts(jobId, onChange) {
 
   async function readMore() {
     const number = listNumber;
-    const after = nextCursor === null ? "" : `&after=${nextCursor}`;
-    const page = await callApi(`jobs/${jobId}/items?${filterQuery}&limit=${PAGE_SIZE}${after}`);
-    if (number !== listNumber) return;
-    for (const item of page.items) addRow(item);
-    nextCursor = page.next_cursor;
-    moreButton.hidden = nextCursor === null;
+    const items = [];
+    do {
+      const query = [filterQuery, `limit=${PAGE_SIZE - items.length}`];
+      if (tieKinds.length > 0) query.push(`tie=${tieKinds[0]}`);
+      if (nextCursor !== null) query.push(`after=${nextCursor}`);
+      const page = await callApi(`jobs/${jobId}/items?${query.join("&")}`);
+      if (number !== listNumber) return;
+      addHeading(page.items);
+      for (const item of page.items) addRow(item);
+      items.push(...page.items);
+      nextCursor = page.next_cursor;
+      if (nextCursor === null) tieKinds.shift();
+    } while (items.length < PAGE_SIZE && tieKinds.length > 0);
+    moreButton.hidden = nextCursor === null && tieKinds.length === 0;
     find("empty").hidden = list.children.length > 0;
-    const dids = page.items.map((item) => item.did).filter((did) => did !== null);
+    const dids = items.map((item) => item.did).filter((did) => did !== null);
     readProfiles(dids, (part, profiles) => {
       for (const did of number === listNumber ? part : []) rows.get(did)?.showProfile(profiles);
     });
@@ -61,6 +75,7 @@ export function showAccounts(jobId, onChange) {
     filterQuery = query;
     shownCounts = countAccounts(job);
     nextCursor = null;
+    tieKinds = countTies(job) > 0 && !query.includes("tie=") ? [...TIE_KINDS] : [];
     listNumber += 1;
     rows.clear();
     list.replaceChildren();
@@ -78,6 +93,16 @@ export function showAccounts(jobId, onChange) {
       moreButton.hidden = false;
       show(problem, `${error.message}.`);
     }
+  }
+
+  /** Tell apart the accounts that the user may know from the others, which follow them. */
+  function addHeading(items) {
+    if (tieKinds.length === 0 || items.length === 0) return;
+    const text = tieKinds[0] === "none" ? "Everybody else" : "People you may know";
+    const headings = [...list.querySelectorAll("h3")].map((heading) => heading.textContent);
+    // Without anybody to know, the others need no name.
+    if (headings.includes(text) || (tieKinds[0] === "none" && headings.length === 0)) return;
+    list.append(make("li", {}, make("h3", {}, text)));
   }
 
   function addRow(firstItem) {
@@ -132,7 +157,10 @@ export function showAccounts(jobId, onChange) {
       // If a choice was made while the job was read, nobody knows whether it is in the numbers.
       // The job is read again after the choice.
       if (options.choiceNumber !== choiceNumber) return;
-      const mustStart = isOutdated(newJob);
+      // Once, when the worker has found out whom the user may know. Others then belong at the top.
+      const hasNewTies = job !== null && options.areTiesComplete && !areTiesComplete;
+      areTiesComplete = options.areTiesComplete;
+      const mustStart = isOutdated(newJob) || hasNewTies;
       const hasNewStatus = job?.status !== newJob.status;
       job = newJob;
       if (canChange !== options.canChange) {
@@ -154,14 +182,17 @@ function makeRow(firstItem, problem, change) {
   const handleText = make("bdi", { className: "handle quiet small" }, handle === null ? "" : did ?? "");
   const about = make("bdi", { className: "about small" });
   const note = make("div", { className: "quiet small" });
+  const tie = make("div", { className: "tie small" }, describeTie(item.tie));
+  tie.hidden = item.tie === null;
   const button = make("button", { type: "button" });
   button.addEventListener("click", () => {
     runAction([button], problem, () => change(did, findChange(item).choice));
   });
   const title = did === null ? name : makeLink(`https://bsky.app/profile/${did}`, "");
   if (did !== null) title.append(name);
-  const words = make("div", { className: "words" }, title, handleText, about, note);
-  const element = make("li", { className: "account" }, picture, words, button);
+  const words = make("div", { className: "words" }, title, handleText, tie, about, note);
+  const className = item.tie === null ? "account" : "account known";
+  const element = make("li", { className }, picture, words, button);
 
   return {
     element,

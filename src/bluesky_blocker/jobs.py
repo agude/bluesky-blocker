@@ -10,12 +10,24 @@ from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 
 from bluesky_blocker.candidates import Account, Candidates, SourceKind
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion, KnownAccounts, find_exclusion
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, Operation, transaction
 from bluesky_blocker.saved_posts import dump_post
+
+# The TieKind of an account, for a query that joins `items` with `ties`. The user's follows follow
+# the user, and an account that the user follows has a stronger protection than a tie.
+TIE_KIND = """
+    CASE
+        WHEN ties.did IS NULL OR items.is_followed OR items.exclusion IS 'self' THEN 'none'
+        WHEN follows_user + likes + reposts + replies + quotes > 0 THEN 'direct'
+        WHEN shared_follows > 0 THEN 'circle'
+        ELSE 'none'
+    END
+"""
 
 _NOBODY: frozenset[str] = frozenset()
 _MILLISECOND = timedelta(milliseconds=1)
@@ -86,6 +98,29 @@ class NamedAccount:
     handle: str | None = None
 
 
+class TieKind(StrEnum):
+    """How close an account is to the user, as `ties.py` explains, or which of these to list."""
+
+    DIRECT = "direct"
+    CIRCLE = "circle"
+    NONE = "none"
+    # Direct or circle.
+    ANY = "any"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Tie:
+    """Why the user may know an account. The numbers count what the user did with its posts."""
+
+    follows_user: bool
+    likes: int
+    reposts: int
+    replies: int
+    quotes: int
+    # How many of the user's follows follow the account, or 0 if there are only a few.
+    shared_follows: int
+
+
 @dataclass(frozen=True, kw_only=True)
 class JobItem:
     """One account in a job, and what the job did or will do with it."""
@@ -97,6 +132,8 @@ class JobItem:
     choice: Choice | None
     # At the last listing before the job started.
     is_followed: bool = False
+    # As it is known now. None for an account that the user follows, because that says more.
+    tie: Tie | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,6 +143,7 @@ class ItemFilter:
     status: ItemStatus | None = None
     exclusion: Exclusion | None = None
     is_followed: bool | None = None
+    tie: TieKind | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -121,13 +159,15 @@ class JobSummary:
     """The numbers to check before a job starts.
 
     `excluded` has a count for every reason. `followed` has every followed account in the
-    job, including those that the user selected anyway.
+    job, including those that the user selected anyway. `tie_count` is the number of accounts to
+    block that the user may know.
     """
 
     job_id: int
     accounts_to_block: int
     excluded: Mapping[Exclusion, int]
     followed: tuple[JobItem, ...]
+    tie_count: int
 
 
 def preview_candidates(
@@ -231,7 +271,20 @@ def summarize_job(connection: sqlite3.Connection, job_id: int) -> JobSummary:
             for reason in Exclusion
         },
         followed=read_item_page(connection, job_id, ItemFilter(is_followed=True)).items,
+        tie_count=count_ties(connection, job_id)[ItemStatus.PENDING],
     )
+
+
+def count_ties(connection: sqlite3.Connection, job_id: int) -> dict[ItemStatus, int]:
+    """Count the accounts of a job that the user may know, by their status."""
+    rows = connection.execute(
+        f"""
+        SELECT status, count(*) FROM items JOIN ties ON ties.did = items.subject_did
+        WHERE job_id = ? AND {TIE_KIND} <> 'none' GROUP BY status
+        """,
+        (job_id,),
+    )
+    return dict.fromkeys(ItemStatus, 0) | {ItemStatus(status): count for status, count in rows}
 
 
 def read_action(connection: sqlite3.Connection, job_id: int) -> JobAction:
@@ -297,12 +350,15 @@ def read_item_page(
         raise ValueError(f"the limit is {limit}, but must be at least 1")
     _read_job_status(connection, job_id)
     rows = connection.execute(
-        """
-        SELECT id, subject_did, handle, status, exclusion, choice, is_followed FROM items
+        f"""
+        SELECT id, subject_did, handle, status, exclusion, choice, is_followed, {TIE_KIND},
+            follows_user, likes, reposts, replies, quotes, shared_follows
+        FROM items LEFT JOIN ties ON ties.did = items.subject_did
         WHERE job_id = :job_id AND id > :cursor
             AND (:status IS NULL OR status = :status)
             AND (:exclusion IS NULL OR exclusion = :exclusion)
             AND (:is_followed IS NULL OR is_followed = :is_followed)
+            AND (:tie IS NULL OR {TIE_KIND} = :tie OR (:tie = 'any' AND {TIE_KIND} <> 'none'))
         ORDER BY id LIMIT :row_limit
         """,
         {
@@ -311,6 +367,7 @@ def read_item_page(
             "status": item_filter.status,
             "exclusion": item_filter.exclusion,
             "is_followed": item_filter.is_followed,
+            "tie": item_filter.tie,
             # One more than asked for shows whether another page follows. SQLite reads -1 as all.
             "row_limit": -1 if limit is None else limit + 1,
         },
@@ -327,11 +384,17 @@ def read_item_page(
                 exclusion=None if reason is None else Exclusion(reason),
                 choice=None if choice is None else Choice(choice),
                 is_followed=bool(is_followed),
+                tie=None if tie_kind == TieKind.NONE else _make_tie(*tie_values),
             )
-            for _, did, handle, status, reason, choice, is_followed in rows
+            for _, did, handle, status, reason, choice, is_followed, tie_kind, *tie_values in rows
         ),
         next_cursor=rows[-1][0] if has_more else None,
     )
+
+
+def _make_tie(follows_user: int, *counts: int) -> Tie:
+    names = ("likes", "reposts", "replies", "quotes", "shared_follows")
+    return Tie(follows_user=bool(follows_user), **dict(zip(names, counts, strict=True)))
 
 
 def find_items(

@@ -91,6 +91,19 @@ class BatchOutcome(StrEnum):
     UNCERTAIN = "uncertain"
 
 
+class TieSource(StrEnum):
+    """What the worker reads to find out whom the user may know. The ledger has the values.
+
+    The circle is the accounts that several of the user's follows follow.
+    """
+
+    LIKES = "likes"
+    REPOSTS = "reposts"
+    POSTS = "posts"
+    FOLLOWERS = "followers"
+    CIRCLE = "circle"
+
+
 class TaskStatus(StrEnum):
     """How far a task has progressed. The values are stored in the ledger."""
 
@@ -192,6 +205,29 @@ _CONNECTIONS_TABLE = """
         CHECK ((status = 'answered') = (answer IS NOT NULL)),
         CHECK ((status = 'failed') = (error IS NOT NULL))
     ) STRICT
+"""
+
+# The accounts that the user may know, and why. The numbers count the user's own likes, reposts,
+# replies, and quotes, and the user's follows who also follow the account.
+_TIES_TABLE = """
+    CREATE TABLE ties (
+        did TEXT PRIMARY KEY,
+        follows_user INTEGER NOT NULL DEFAULT 0 CHECK (follows_user IN (0, 1)),
+        likes INTEGER NOT NULL DEFAULT 0,
+        reposts INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        quotes INTEGER NOT NULL DEFAULT 0,
+        shared_follows INTEGER NOT NULL DEFAULT 0
+    ) STRICT, WITHOUT ROWID
+"""
+
+# When each source of the ties was last read, and the key of the newest record that was there.
+_TIE_SOURCES_TABLE = f"""
+    CREATE TABLE tie_sources (
+        name TEXT PRIMARY KEY CHECK (name IN ({_list_values(TieSource)})),
+        newest_key TEXT,
+        read_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID
 """
 
 _SCHEMA = (
@@ -311,6 +347,8 @@ _SCHEMA = (
     _API_TOKENS_TABLE,
     _BROWSER_SESSIONS_TABLE,
     _CONNECTIONS_TABLE,
+    _TIES_TABLE,
+    _TIE_SOURCES_TABLE,
 )
 
 # SQLite cannot change the list of allowed kinds in a table.
@@ -347,6 +385,8 @@ _UPGRADES = {
         UPDATE posts SET content = 'null'
         WHERE id NOT IN (SELECT post_id FROM item_sources WHERE kind IN ('like', 'repost'))
         """,
+        _TIES_TABLE,
+        _TIE_SOURCES_TABLE,
     ),
 }
 

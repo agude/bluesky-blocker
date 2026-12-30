@@ -69,7 +69,7 @@ function makeSearch(task, jobs) {
   // The same words as for the job that the search becomes.
   const { title, url } = describeJob({ action: "block", description: describeTask(task) }, []);
   const job = jobs.find((candidate) => candidate.job_id === task.result?.job_id);
-  const summary = (job === undefined ? null : summarizePosts(job, jobs)) ?? url;
+  const summary = (job === undefined ? null : summarizePosts(job)) ?? url;
   const state = [describeTaskState(task)];
   if (task.status === "pending") {
     state.push("You can close this page");

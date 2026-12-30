@@ -18,8 +18,9 @@ from functools import partial
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.jobs import AccountLists, apply_new_exclusions
 from bluesky_blocker.ledger import transaction
-from bluesky_blocker.relationships import find_blocks
+from bluesky_blocker.relationships import read_relationships
 from bluesky_blocker.repository import BLOCK_COLLECTION, Record, Repository, retry_read
+from bluesky_blocker.ties import save_followers
 from bluesky_blocker.xrpc import RejectedError, XrpcClient, XrpcError
 
 _FOLLOW_COLLECTION = "app.bsky.graph.follow"
@@ -56,10 +57,11 @@ def check_accounts(
     # Before the lookup, because it misses a block that is written later.
     applied_blocks = {key: did for key, did in _read_applied_blocks(connection) if did in dids}
     try:
-        found_blocks = find_blocks(client, repository.did, dids, wait_to_retry, on_read)
+        found = read_relationships(client, repository.did, dids, wait_to_retry, on_read)
     except RejectedError:
         # Bluesky's index can refuse a DID that the PDS takes.
         return list_everything()
+    found_blocks = found.block_keys
     unconfirmed_blocks = applied_blocks.items() - {(key, did) for did, key in found_blocks.items()}
     if len(unconfirmed_blocks) > MAXIMUM_UNCONFIRMED_BLOCKS:
         return list_everything()
@@ -70,6 +72,7 @@ def check_accounts(
     }
     with transaction(connection):
         _mark_reverted(connection, removed_keys)
+        save_followers(connection, dids, found.follower_dids)
     return AccountLists(
         followed_dids=followed_dids,
         block_records={key: did for did, key in found_blocks.items()},

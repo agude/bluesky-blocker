@@ -55,6 +55,9 @@ from bluesky_blocker.worker import (
     run_worker,
 )
 
+# These tests count requests and waits.
+pytestmark = pytest.mark.usefixtures("without_ties")
+
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)

@@ -11,6 +11,9 @@ from typing import Any
 
 from bluesky_blocker.did import DID_PATTERN
 
+# The API gives this in place of a handle that does not lead back to the account.
+INVALID_HANDLE = "handle.invalid"
+
 
 @dataclass(frozen=True, kw_only=True)
 class Picture:
@@ -33,6 +36,7 @@ class SavedPost:
     """A post as it was when it was read. Every text comes from a stranger."""
 
     author_did: str
+    # Empty if the account has no valid one.
     author_handle: str
     author_name: str
     text: str
@@ -88,9 +92,10 @@ def _parse_words(post: Mapping[str, Any], record: Mapping[str, Any]) -> SavedPos
         raise ValueError("a post has no valid author")
     if not isinstance(text, str):
         raise ValueError("a post has no text")
+    handle = _read_text(author, "handle")
     return SavedPost(
         author_did=did,
-        author_handle=_read_text(author, "handle"),
+        author_handle="" if handle == INVALID_HANDLE else handle,
         author_name=_read_text(author, "displayName").strip(),
         text=text,
         created_at=_read_text(record, "createdAt"),

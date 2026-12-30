@@ -270,6 +270,7 @@ def test_job_that_has_sent_everything_is_completed_without_a_sign_in(
     assert read_worker_error(ledger) == (None, None)
 
 
+@pytest.mark.usefixtures("without_ties")
 def test_paused_worker_sends_nothing(
     ledger: sqlite3.Connection,
     server: FakeOAuthServer,

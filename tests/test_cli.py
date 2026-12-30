@@ -963,6 +963,7 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "exclusion": "following",
         "choice": None,
         "is_followed": True,
+        "tie": None,
     }
     assert preview["excluded"].pop("following") == 1
     assert set(preview["excluded"].values()) == {0}
@@ -973,6 +974,7 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "accounts_to_block": 2,
         "excluded": preview["excluded"],
         "followed": [carol],
+        "tie_count": 0,
     }
     job = str(preview["job_id"])
     assert command("items", job, "--excluded", "following") == {
@@ -987,6 +989,7 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "exclusion": "deselected",
         "choice": "deselected",
         "is_followed": False,
+        "tie": None,
     }
     deselected = {"job_id": 1, "accounts_to_block": 1, "items": [bob]}
     assert command("deselect", job, BOB) == deselected

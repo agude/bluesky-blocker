@@ -16,6 +16,7 @@ const PREVIEW = {
   excluded: {},
   followed_count: 0,
   followed_pending_count: 0,
+  tie_counts: COUNTS,
   target_job_id: null,
   blocks_to_delete: null,
   started_at: null,
@@ -42,7 +43,9 @@ const ITEM = {
   exclusion: null,
   choice: null,
   is_followed: false,
+  tie: null,
 };
+const TIE = { follows_user: false, likes: 0, reposts: 0, replies: 0, quotes: 0, shared_follows: 0 };
 
 test("every address has the same type as on the server", () => {
   const examples = JSON.parse(process.env.PAGE_EXAMPLES);
@@ -95,6 +98,27 @@ test("the question before a block names the number and the followed accounts", (
   assert.equal(logic.askToStart(PREVIEW, 10_000).question, question);
   const withFollowed = logic.askToStart({ ...PREVIEW, followed_pending_count: 1 }, 10_000);
   assert.match(withFollowed.question, /You follow 1 of them/);
+});
+
+test("an account that the user may know comes with the reasons", () => {
+  const { describeTie } = logic;
+  assert.equal(describeTie(null), "");
+  assert.equal(describeTie({ ...TIE, likes: 1 }), "You liked one of their posts");
+  const tie = { ...TIE, follows_user: true, likes: 1234, replies: 2, shared_follows: 5 };
+  const words = "They follow you, you answered 2 of their posts, you liked 1,234 of their posts";
+  assert.equal(describeTie(tie), `${words}, 5 people you follow follow them`);
+});
+
+test("the accounts that the user may know have a filter and are in the question", () => {
+  const job = { ...PREVIEW, tie_counts: { ...COUNTS, pending: 7 } };
+  const findFilter = (it) => logic.listFilters(it).find(({ label }) => label === "You may know");
+  assert.deepEqual(findFilter(job).query, "status=pending&tie=any");
+  assert.equal(findFilter(PREVIEW), undefined);
+  const done = { ...DONE, tie_counts: { ...COUNTS, applied: 2 } };
+  assert.equal(findFilter(done).query, "status=applied&tie=any");
+  assert.equal(logic.countTies(done), 2);
+  assert.match(logic.askToStart(job, 9999).question, /You may know 7 of them\./);
+  assert.doesNotMatch(logic.askToStart(PREVIEW, 9999).question, /may know/);
 });
 
 test("only a job above the usual size asks for a second yes", () => {
@@ -166,17 +190,16 @@ test("a job has a title, and a link only to bsky.app", () => {
   assert.equal(logic.describeJob({ ...PREVIEW, description: null }, []).title, "A list of accounts");
 });
 
-test("a job shows the words of its post, and an undo those of its job", () => {
+test("a job shows the words of its post", () => {
   const post = { author_did: "did:plc:author", author_handle: "author.example", text: " Hello\n you " };
   const job = { ...DONE, first_post: post, post_count: 1 };
   const summary = "@author.example: Hello you";
-  assert.equal(logic.summarizePosts(job, [job, UNDO]), summary);
-  assert.equal(logic.summarizePosts(UNDO, [job, UNDO]), summary);
-  assert.equal(logic.summarizePosts({ ...job, post_count: 3 }, []), `${summary} (and 2 more posts)`);
-  const picture = { ...post, author_handle: "handle.invalid", text: "" };
-  const silent = logic.summarizePosts({ ...job, first_post: picture }, []);
+  assert.equal(logic.summarizePosts(job), summary);
+  assert.equal(logic.summarizePosts({ ...job, post_count: 3 }), `${summary} (and 2 more posts)`);
+  const picture = { ...post, author_handle: "", text: "" };
+  const silent = logic.summarizePosts({ ...job, first_post: picture });
   assert.equal(silent, "did:plc:author: a post without words");
-  assert.equal(logic.summarizePosts({ ...job, first_post: null, post_count: 0 }, []), null);
+  assert.equal(logic.summarizePosts({ ...job, first_post: null, post_count: 0 }), null);
 });
 
 test("a task says what it was asked, also after an upgrade", () => {
