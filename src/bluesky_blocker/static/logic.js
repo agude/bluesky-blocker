@@ -72,7 +72,7 @@ export function describeProgress(progress) {
     case "collecting":
       return `Found ${countWords(progress.count, "account")} so far`;
     case "listing":
-      return `Reading your follows and blocks, ${formatCount(progress.count)} so far`;
+      return `Checking whom you follow or block, ${formatCount(progress.count)} so far`;
     default:
       return "Waiting for the worker";
   }
@@ -200,7 +200,7 @@ const VERBS = { start: "start", resume: "continue", revert: "count what to undo"
 /** Say what a task does to its job now, or why it failed. */
 export function describeJobTask(task) {
   if (task.status === "pending") {
-    return `${describeProgress(task.progress)}. This can take a few minutes, and you can close this page.`;
+    return `${describeProgress(task.progress)}. You can close this page.`;
   }
   const { name, message, expected_count: expected, actual_count: actual } = task.error;
   if (name === "unexpected_count") {

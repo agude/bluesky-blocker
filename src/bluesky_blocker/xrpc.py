@@ -11,7 +11,8 @@ error holds the whole request, so none of them reaches a caller.
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections import defaultdict, deque
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -30,8 +31,14 @@ from bluesky_blocker.limits import LimitHeaders
 # For each of: connecting, sending, and every wait for more of the response.
 _TIMEOUT_SECONDS = 30
 
-# At most 5 reads per second.
-_READ_INTERVAL = timedelta(milliseconds=200)
+# At most this many reads from one server in any window. A PDS allows 1,200 per minute, and this
+# is half of that, because the user's own apps share the limit. Most tasks need fewer reads than
+# this in all, so they never wait.
+MAXIMUM_READS = 100
+READ_WINDOW = timedelta(seconds=10)
+
+# The parameters of a query. One with several values appears several times in the address.
+Parameters = Mapping[str, str | int | Sequence[str]]
 
 _DEFAULT_RATE_LIMIT_WAIT = timedelta(minutes=10)
 # If the local clock is ahead, the reported reset time can already have passed.
@@ -131,7 +138,7 @@ AccessToken = str | ProvenToken
 
 
 class XrpcClient:
-    """Sends one request at a time, and spaces out the reads.
+    """Sends one request at a time, and limits how many reads each server gets.
 
     Each method takes an origin, such as https://pds.example, and raises ValueError if it is
     not one. Every other failure raises a subclass of XrpcError.
@@ -140,7 +147,10 @@ class XrpcClient:
     def __init__(self, clock: Clock, transport: httpx.BaseTransport | None = None) -> None:
         """Use the network, or a transport that replaces it in tests."""
         self._clock = clock
-        self._last_read_at: datetime | None = None
+        # When each server got its latest reads, by origin.
+        self._read_times: defaultdict[str, deque[datetime]] = defaultdict(
+            partial(deque, maxlen=MAXIMUM_READS)
+        )
         # The last nonce of each server, by origin.
         self._nonces: dict[str, str] = {}
         self._http = httpx.Client(
@@ -151,7 +161,7 @@ class XrpcClient:
             transport=transport,
         )
 
-    def query(self, origin: str, method: str, parameters: Mapping[str, str | int]) -> XrpcResult:
+    def query(self, origin: str, method: str, parameters: Parameters) -> XrpcResult:
         """Read with an XRPC method, without signing in."""
         return self._read(origin, f"/xrpc/{method}", parameters)
 
@@ -167,7 +177,7 @@ class XrpcClient:
         body: Mapping[str, object] | None = None,
         token: AccessToken | None = None,
     ) -> XrpcResult:
-        """Call an XRPC method that can change something. Procedures are not spaced out.
+        """Call an XRPC method that can change something. Procedures do not count as reads.
 
         Raises ValueError, without the token, if the token is not visible ASCII.
         """
@@ -246,20 +256,20 @@ class XrpcClient:
         answer = exchange()
         return exchange() if answer.is_nonce_refused else answer
 
-    def _read(
-        self, origin: str, path: str, parameters: Mapping[str, str | int] | None
-    ) -> XrpcResult:
+    def _read(self, origin: str, path: str, parameters: Parameters | None) -> XrpcResult:
         _check_origin(origin)
-        self._wait_to_read()
+        self._wait_to_read(origin)
         return self._send(self._http.build_request("GET", f"{origin}{path}", params=parameters))
 
-    def _wait_to_read(self) -> None:
-        if self._last_read_at is not None:
-            wait = self._last_read_at + _READ_INTERVAL - self._clock.now()
+    def _wait_to_read(self, origin: str) -> None:
+        times = self._read_times[origin]
+        if len(times) == MAXIMUM_READS:
+            wait = times[0] + READ_WINDOW - self._clock.now()
             if wait > timedelta(0):
                 # If the clock was set back, the difference can be hours.
-                self._clock.sleep(min(wait, _READ_INTERVAL).total_seconds())
-        self._last_read_at = self._clock.now()
+                self._clock.sleep(min(wait, READ_WINDOW).total_seconds())
+        # This pushes out the oldest time.
+        times.append(self._clock.now())
 
     def _send(self, request: httpx.Request) -> XrpcResult:
         answer = self._exchange(request)

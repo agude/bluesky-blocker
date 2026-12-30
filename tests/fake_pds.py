@@ -25,6 +25,10 @@ from bluesky_blocker.xrpc import XrpcClient, XrpcError
 BLOCK = "app.bsky.graph.block"
 FOLLOW = "app.bsky.graph.follow"
 
+# How long a read takes. The first one of a test takes no time, so that a test can expect it, and
+# neither does a write.
+_READ_SECONDS = 0.2
+
 _CREATE = "com.atproto.repo.applyWrites#create"
 _DELETE = "com.atproto.repo.applyWrites#delete"
 _POINTS = {_CREATE: 3, _DELETE: 1}
@@ -123,10 +127,11 @@ class FakePds:
         self._access_tokens: dict[str, datetime] = {}
         self._refresh_tokens: dict[str, datetime] = {}
         self._last_manual_key: str | None = None
+        self._has_read = False
 
     def make_client(self) -> XrpcClient:
         """Return a new client, as after a restart, that is connected to this PDS."""
-        return XrpcClient(self._clock, httpx.MockTransport(self._handle))
+        return XrpcClient(self._clock, httpx.MockTransport(self._take_time))
 
     @property
     def blocks(self) -> dict[str, str]:
@@ -195,6 +200,13 @@ class FakePds:
             collection, key, {"$type": collection, "subject": did, "createdAt": created_at}
         )
         return key
+
+    def _take_time(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            if self._has_read:
+                self._clock.sleep(_READ_SECONDS)
+            self._has_read = True
+        return self._handle(request)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         received = self._parse_request(request)
@@ -415,6 +427,7 @@ class FakeBluesky(FakePds):
         self.other_handles: dict[str, str | None] = {}
         # The posts, profiles, and lists that anybody can read.
         self.app_view = FakeAppView()
+        self.app_view.read_blocks = lambda owner_did: self.blocks if owner_did == self.did else {}
         self.lookup_times: list[datetime] = []
         # The answers to the next lookups, in place of the right ones.
         self.lookup_answers: deque[httpx.Response] = deque()
@@ -424,6 +437,8 @@ class FakeBluesky(FakePds):
         if address.startswith(self.origin):
             return super()._handle(request)
         if address.startswith(_APP_VIEW_PREFIX):
+            handles = {self.handle: self.handle_did, **self.other_handles}
+            self.app_view.handles |= {it: did for it, did in handles.items() if did is not None}
             return self.app_view.handle(request)
         self.lookup_times.append(self._clock.now())
         handle_prefix = f"{_HANDLE_RESOLVER}?handle="

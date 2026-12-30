@@ -67,6 +67,11 @@ class Repository:
         self._pds = pds
         self._did = did
 
+    @property
+    def did(self) -> str:
+        """The account that the repository belongs to."""
+        return self._did
+
     def get_record(self, collection: str, key: str) -> Record | None:
         """Return a record, or None if the PDS reports that it does not exist."""
         method = "com.atproto.repo.getRecord"

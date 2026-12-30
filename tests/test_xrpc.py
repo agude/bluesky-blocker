@@ -14,6 +14,8 @@ from fake_clock import FakeClock
 import bluesky_blocker
 from bluesky_blocker.limits import LimitHeaders
 from bluesky_blocker.xrpc import (
+    MAXIMUM_READS,
+    READ_WINDOW,
     ExpiredTokenError,
     ProvenToken,
     RateLimitedError,
@@ -28,7 +30,6 @@ NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)
 HOUR = timedelta(hours=1)
-MAXIMUM_READS_PER_SECOND = 5
 
 PDS = "https://pds.example"
 READ_METHOD = "com.atproto.repo.getRecord"
@@ -399,35 +400,49 @@ def test_rate_limited_response_waits_at_least_a_minute(
     assert caught.value.limit == LimitHeaders(remaining=0, reset_at=NOW + expected_wait)
 
 
-def test_reads_are_paced() -> None:
+def test_reads_from_one_server_are_limited() -> None:
     clock = FakeClock(NOW)
     read_times: list[datetime] = []
 
     def record_time(request: httpx.Request) -> httpx.Response:
         read_times.append(clock.time)
+        clock.time += timedelta(milliseconds=1)
         return httpx.Response(200, json={})
 
     client = make_client(record_time, clock)
-    for _ in range(2 * MAXIMUM_READS_PER_SECOND):
+    for _ in range(3 * MAXIMUM_READS):
+        read(client)
+
+    # The first ones do not wait, and no window ever has more than the maximum.
+    assert read_times[MAXIMUM_READS - 1] - NOW < SECOND
+    later_times = read_times[MAXIMUM_READS:]
+    assert all(
+        later - earlier >= READ_WINDOW
+        for earlier, later in zip(read_times, later_times, strict=False)
+    )
+    assert read_times[-1] - NOW < 3 * READ_WINDOW
+
+
+def test_each_server_has_its_own_limit() -> None:
+    clock = FakeClock(NOW)
+    client = make_client(lambda request: httpx.Response(200, json={}), clock)
+
+    for _ in range(MAXIMUM_READS):
         read(client)
     client.fetch_document("https://directory.example", "/did:plc:alice")
 
-    next_second = read_times[MAXIMUM_READS_PER_SECOND:]
-    assert all(
-        later - earlier >= SECOND for earlier, later in zip(read_times, next_second, strict=False)
-    )
-    assert read_times[-1] - read_times[0] == 2 * SECOND
+    assert clock.time == NOW
 
 
-def test_failed_reads_are_paced() -> None:
+def test_failed_reads_count_toward_the_limit() -> None:
     clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(500), clock)
 
-    for _ in range(MAXIMUM_READS_PER_SECOND + 1):
+    for _ in range(MAXIMUM_READS + 1):
         with pytest.raises(UncertainError):
             read(client)
 
-    assert clock.time - NOW == SECOND
+    assert clock.time - NOW == READ_WINDOW
 
 
 def test_slow_reads_do_not_wait() -> None:
@@ -447,21 +462,22 @@ def test_slow_reads_do_not_wait() -> None:
 def test_clock_set_back_does_not_delay_reads() -> None:
     clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(200, json={}), clock)
-    read(client)
+    for _ in range(MAXIMUM_READS):
+        read(client)
     clock.time = NOW - HOUR
 
     read(client)
 
-    assert clock.time <= NOW - HOUR + SECOND
+    assert clock.time == NOW - HOUR + READ_WINDOW
 
 
-def test_writes_are_not_paced() -> None:
+def test_writes_do_not_count_as_reads() -> None:
     clock = FakeClock(NOW)
     client = make_client(lambda request: httpx.Response(200, json={}), clock)
 
-    read(client)
-    write(client)
-    write(client)
+    for _ in range(MAXIMUM_READS):
+        write(client)
+        read(client)
 
     assert clock.time == NOW
 

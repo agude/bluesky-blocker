@@ -97,8 +97,10 @@ later, are still left out.
 mistake cannot block a huge number of people. `--allow-large` lifts that limit for this one job.
 
 `start` queues nothing if the job would now block another number of accounts than `--expect`
-says. `preview`, `collect`, `start`, `resume`, and `revert` first list all of your follows and
-blocks, which takes minutes for tens of thousands of them.
+says. `preview`, `collect`, `start`, `resume`, and `revert` first read whom you follow, and ask
+Bluesky which of the job's accounts you already block. This takes one request for 30 accounts,
+however many blocks you have. Bluesky's answer can be a few seconds old, so somebody whom you block
+by hand just before a start can get a second block.
 
 ### Undo a job
 
@@ -218,8 +220,8 @@ If the exit status is 2, standard output is empty.
 pass the `next_cursor` of each part to `--after`, until it is null. `select`, `deselect`, and
 `clear-choice` change all of the accounts that they name, or none if the job lacks one of them.
 
-`preview`, `collect`, `start`, `resume`, and `revert` read all of your follows and blocks. A caller
-that cannot wait for that, such as a web server, adds `--background`. The command then returns at
+`preview`, `collect`, `start`, `resume`, and `revert` read from Bluesky, which takes seconds for a
+small job, but minutes for a page with 10,000 people. A caller that cannot wait for that, such as a web server, adds `--background`. The command then returns at
 once, and the worker does the work:
 
 ```sh
@@ -228,8 +230,8 @@ bluesky-blocker task 1 --json                                     # The status o
 ```
 
 The `status` of a task is `pending`, `done`, or `failed`. While it is `pending`, `progress` can show
-the `step`, which is `collecting` or `listing`, and the `count` of accounts or records so far. When it is `done`, `result` is the object
-that the command would have printed. When it is `failed`, `error` has a name from the table. `task`
+the `step`, which is `collecting` or `listing`, and the `count` of accounts or records so far. When
+it is `done`, `result` is the object that the command would have printed. When it is `failed`, `error` has a name from the table. `task`
 exits with 0 in both cases. Tasks need a running worker, which `status --json` shows as
 `worker.is_running`. The worker carries out tasks during a rate limit too, but during an outage of
 Bluesky they wait.

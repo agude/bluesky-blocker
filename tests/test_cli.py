@@ -1149,6 +1149,7 @@ def test_background_command_sends_nothing_and_names_its_task(
     }[command]
     bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
     request_count = len(bluesky.requests)
+    bluesky.app_view.requests.clear()
 
     task = _json_command(tmp_path, bluesky, clock, capsys, command, *arguments, "--background")
     assert (task["task_id"], task["operation"], task["status"]) == (1, command, "pending")

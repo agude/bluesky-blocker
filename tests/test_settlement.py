@@ -981,8 +981,8 @@ def test_rejected_batch_isolates_the_bad_record(
 @pytest.mark.parametrize(
     ("is_cancelled", "expected_job"),
     [
-        (False, ("failed", "InvalidRequest", to_microseconds(NOW + MINUTE))),
-        (True, ("cancelled", None, to_microseconds(NOW + MINUTE))),
+        (False, ("failed", "InvalidRequest")),
+        (True, ("cancelled", None)),
     ],
 )
 def test_repeated_rejections_fail_the_job(
@@ -991,7 +991,7 @@ def test_repeated_rejections_fail_the_job(
     clock: FakeClock,
     worker: Worker,
     is_cancelled: bool,
-    expected_job: tuple[str, str | None, int],
+    expected_job: tuple[str, str | None],
 ) -> None:
     dids = make_dids(8)
     pds.refused_subjects.update(dids)
@@ -1006,8 +1006,9 @@ def test_repeated_rejections_fail_the_job(
     clock.time = NOW + MINUTE
     assert worker.finish(batch) == REJECTED
 
-    job = ledger.execute("SELECT status, error, finished_at FROM jobs").fetchone()
-    assert job == expected_job
+    *job, finished_at = ledger.execute("SELECT status, error, finished_at FROM jobs").fetchone()
+    assert tuple(job) == expected_job
+    assert finished_at == to_microseconds(clock.time)
     assert list(read_statuses(ledger, job_id).values()) == ["failed"] * 5 + ["pending"] * 3
     result = build_next_batch(ledger, DEFAULT_CAPS, worker.size_limits, clock)
     assert result == NothingToDo()

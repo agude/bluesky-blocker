@@ -4,11 +4,12 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
 from fake_clock import FakeClock
-from fake_pds import BLOCK, FakeBluesky, Fault
+from fake_pds import BLOCK, FOLLOW, FakeBluesky, Fault
 
 from bluesky_blocker import account_access
 from bluesky_blocker.account_access import AccountAccess
@@ -20,6 +21,7 @@ from bluesky_blocker.xrpc import RateLimitedError, XrpcError
 
 START = datetime(2026, 12, 28, 12, tzinfo=UTC)
 LIST_RECORDS = "com.atproto.repo.listRecords"
+ACCOUNTS = frozenset({"did:plc:bob", "did:plc:carol"})
 
 
 @pytest.fixture
@@ -60,7 +62,7 @@ def test_failed_page_is_read_again_after_a_wait(
     bluesky.fail_next(Fault.DROP_REQUEST)
     start = clock.now()
 
-    current = access.list_current()
+    current = access.read_current(ACCOUNTS)
 
     assert clock.now() - start >= timedelta(seconds=10)
     assert any("Trying again in 10 seconds" in message for message in messages)
@@ -87,7 +89,7 @@ def test_rate_limit_ends_the_listing_at_once(
     start = clock.now()
 
     with pytest.raises(RateLimitedError):
-        access.list_current()
+        access.read_current(ACCOUNTS)
 
     assert clock.now() - start < timedelta(hours=1)
     assert messages == []
@@ -109,7 +111,7 @@ def test_listing_time_is_from_before_the_first_page(
     # Each request moves the clock, so a time read after the listing would be too late.
     bluesky.before_request = lambda _request: clock.sleep(60)
 
-    current = access.list_current()
+    current = access.read_current(ACCOUNTS)
 
     first_request = bluesky.requests[0]
     assert first_request.method == LIST_RECORDS
@@ -125,7 +127,7 @@ def test_failed_lookup_of_the_account_is_repeated(
 ) -> None:
     bluesky.lookup_answers.append(_server_error())
 
-    access.list_current()
+    access.read_current(ACCOUNTS)
 
     assert len(bluesky.lookup_times) == 2
     assert clock.now() - START >= timedelta(seconds=10)
@@ -139,7 +141,7 @@ def test_lookup_gives_up_after_five_failures(
         bluesky.lookup_answers.append(_server_error())
 
     with pytest.raises(XrpcError):
-        access.list_current()
+        access.read_current(ACCOUNTS)
 
     assert len(bluesky.lookup_times) == MAXIMUM_PAGE_FAILURES
     assert len(messages) == MAXIMUM_PAGE_FAILURES - 1
@@ -151,7 +153,7 @@ def test_ledger_without_an_account_is_refused(
     with closing(open_ledger(tmp_path / "new.db", clock.now())) as connection:
         access = AccountAccess(connection, bluesky.make_client(), clock, messages.append)
         with pytest.raises(NotSignedInError, match="sign-in HANDLE"):
-            access.list_current()
+            access.read_current(ACCOUNTS)
 
     assert bluesky.requests == []
 
@@ -161,34 +163,35 @@ def test_progress_is_shown_for_each_thousand_records(
 ) -> None:
     for index in range(1_000):
         bluesky.add_record(
-            BLOCK,
-            f"block{index:04d}",
-            {
-                "$type": BLOCK,
-                "subject": f"did:plc:account{index}",
-                "createdAt": "2026-12-28T12:00:00.000Z",
-            },
+            FOLLOW, f"follow{index:04d}", {"$type": FOLLOW, "subject": f"did:plc:account{index}"}
         )
 
-    current = access.list_current()
+    current = access.read_current(ACCOUNTS)
 
-    assert len(current.lists.block_records) == 1_000
-    assert messages == ["Listed 1,000 records"]
+    assert len(current.lists.followed_dids) == 1_000
+    assert messages == ["Read 1,000 records"]
 
 
 def test_progress_is_shown_after_a_short_page(
     access: AccountAccess, monkeypatch: pytest.MonkeyPatch, messages: list[str]
 ) -> None:
-    def reconcile(
-        _connection: object, _repository: object, _wait: object, on_page: Callable[[int], None]
-    ) -> AccountLists:
-        # The follows, with a short first page, and then the blocks, which are counted again.
+    def check(*arguments: object) -> AccountLists:
+        on_read = cast("Callable[[int], None]", arguments[-1])
+        # The follows, with a short first page, and then the accounts, which are counted again.
         for count in [*range(99, 2_100, 100), *range(99, 1_100, 100)]:
-            on_page(count)
+            on_read(count)
         return AccountLists(followed_dids=frozenset(), block_records={})
 
-    monkeypatch.setattr(account_access, "reconcile_ledger", reconcile)
+    monkeypatch.setattr(account_access, "check_accounts", check)
 
-    access.list_current()
+    access.read_current(ACCOUNTS)
 
-    assert messages == ["Listed 1,099 records", "Listed 2,099 records", "Listed 1,099 records"]
+    assert messages == ["Read 1,099 records", "Read 2,099 records", "Read 1,099 records"]
+
+
+def test_handles_are_resolved_together(access: AccountAccess, bluesky: FakeBluesky) -> None:
+    bluesky.other_handles = {"bob.example": "did:plc:bob", "nobody.example": None}
+
+    dids = access.find_dids(["bob.example", "nobody.example"])
+
+    assert dids == {"bob.example": "did:plc:bob", "nobody.example": None}

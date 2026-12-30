@@ -65,7 +65,7 @@ function makeSearch(task) {
   const { title, url } = describeJob({ action: "block", description: describeTask(task) }, []);
   const state = [describeTaskState(task)];
   if (task.status === "pending") {
-    state.push("This can take a few minutes, and you can close this page");
+    state.push("You can close this page");
   }
   const link =
     task.status === "done"
@@ -98,7 +98,7 @@ const refresh = keepFresh(async () => {
   }
   replaceContent(find("searches"), ...searches.slice(0, 10).map(makeSearch));
   find("recent").hidden = searches.length === 0;
-  return searches.some((task) => task.status === "pending") ? 2 : 30;
+  return searches.some((task) => task.status === "pending") ? 1 : 30;
 }, find("refresh-problem"));
 
 urlInput.addEventListener("input", showChoices);

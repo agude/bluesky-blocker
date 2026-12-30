@@ -6,7 +6,6 @@ A job has a finish time only while it is cancelled, completed, or failed.
 """
 
 import sqlite3
-from collections import Counter
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -57,14 +56,22 @@ class JobTooLargeError(JobError):
 
 @dataclass(frozen=True, kw_only=True)
 class AccountLists:
-    """What one complete listing of the ledger's account returned.
+    """Whom the ledger's account follows and blocks.
 
     `block_records` maps the key of each block record to the DID that it blocks. Pass every
-    record of the listing. `classify_items` decides which of them still count.
+    record that was read. `classify_items` decides which of them still count.
+
+    The follows are always complete. If only some accounts were checked for a block,
+    `checked_dids` has them. Otherwise it is None, and the blocks are complete too.
     """
 
     followed_dids: AbstractSet[str]
     block_records: Mapping[str, str]
+    checked_dids: AbstractSet[str] | None = None
+
+    def covers(self, did: str) -> bool:
+        """Say whether the lists show if this account is blocked."""
+        return self.checked_dids is None or did in self.checked_dids
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,13 +216,20 @@ def summarize_job(connection: sqlite3.Connection, job_id: int) -> JobSummary:
 
     Raises UnknownJobError if there is no such job.
     """
-    items = list_items(connection, job_id)
-    exclusion_counts = Counter(item.exclusion for item in items)
+    _read_job_status(connection, job_id)
+    # The website shows this after each choice, and a job can have 100,000 accounts.
+    counts = connection.execute(
+        "SELECT status, exclusion, count(*) FROM items WHERE job_id = ? GROUP BY status, exclusion",
+        (job_id,),
+    ).fetchall()
     return JobSummary(
         job_id=job_id,
-        accounts_to_block=sum(item.status == ItemStatus.PENDING for item in items),
-        excluded={reason: exclusion_counts[reason] for reason in Exclusion},
-        followed=tuple(item for item in items if item.is_followed),
+        accounts_to_block=sum(count for status, _, count in counts if status == ItemStatus.PENDING),
+        excluded={
+            reason: sum(count for _, exclusion, count in counts if exclusion == reason)
+            for reason in Exclusion
+        },
+        followed=read_item_page(connection, job_id, ItemFilter(is_followed=True)).items,
     )
 
 
@@ -228,6 +242,29 @@ def read_action(connection: sqlite3.Connection, job_id: int) -> JobAction:
     if row is None:
         raise UnknownJobError(f"there is no job {job_id}")
     return JobAction(row[0])
+
+
+def read_dids_to_check(
+    connection: sqlite3.Connection, job_id: int, *, only_blocked: bool = False
+) -> AbstractSet[str]:
+    """Return the accounts of a job whose blocks decide what its start or its revert does.
+
+    For a revert, or with `only_blocked`, these are the accounts of its target, or of the job
+    itself, that the ledger has blocked in any job.
+    """
+    rows = connection.execute(
+        """
+        SELECT DISTINCT items.subject_did
+        FROM jobs JOIN items ON items.job_id = coalesce(jobs.reverts_job_id, jobs.id)
+        WHERE jobs.id = :job_id AND items.subject_did IS NOT NULL AND (
+            (jobs.action = 'block' AND NOT :only_blocked) OR items.subject_did IN (
+                SELECT subject_did FROM items WHERE operation = 'create' AND status = 'applied'
+            )
+        )
+        """,
+        {"job_id": job_id, "only_blocked": only_blocked},
+    )
+    return {did for (did,) in rows}
 
 
 def list_items(
@@ -607,7 +644,9 @@ def _classify(
         owner_did=_read_owner(connection),
         followed_dids=lists.followed_dids,
         target_author_dids={did for _, did, is_target_author, *_ in items if is_target_author},
-        blocked_dids=_find_blocked_dids(connection, lists.block_records),
+        blocked_dids=_find_blocked_dids(connection, lists.block_records)
+        # What an earlier check found still counts for an account that this one left out.
+        | {did for _, did, *_, is_blocked in items if is_blocked and not lists.covers(did)},
     )
 
     changes = []

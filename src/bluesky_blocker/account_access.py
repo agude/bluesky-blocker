@@ -4,15 +4,15 @@ This module makes no writes to Bluesky. The worker has its own sign-in and its o
 """
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 
-from bluesky_blocker.account_lists import reconcile_ledger
+from bluesky_blocker.account_lists import check_accounts
 from bluesky_blocker.candidates import SourceKind
 from bluesky_blocker.clock import Clock
 from bluesky_blocker.collection import CollectedPage, Page, collect_accounts
-from bluesky_blocker.identity import find_pds, resolve_handle
+from bluesky_blocker.identity import find_pds, resolve_handles
 from bluesky_blocker.ledger import read_owner
 from bluesky_blocker.oauth import NotSignedInError
 from bluesky_blocker.operations import CurrentLists
@@ -45,9 +45,9 @@ class AccountAccess:
         self._show = show
         self._last_count = 0
 
-    def find_did(self, handle: str) -> str | None:
-        """Return the DID of a handle, or None if nobody has the handle."""
-        return retry_read(lambda: resolve_handle(self._client, handle), self._wait_to_retry)
+    def find_dids(self, handles: Sequence[str]) -> dict[str, str | None]:
+        """Return the DID of each handle, or None if nobody has the handle."""
+        return resolve_handles(self._client, handles, self._wait_to_retry)
 
     def collect(
         self, page: Page, kinds: AbstractSet[SourceKind], maximum_count: int
@@ -62,22 +62,29 @@ class AccountAccess:
             on_read=self._show_accounts,
         )
 
-    def list_current(self) -> CurrentLists:
-        """List the follows and blocks of the ledger's account, and mark the blocks that are gone.
+    def read_current(self, dids: AbstractSet[str]) -> CurrentLists:
+        """Read whom the ledger's account follows, and which of these accounts it blocks.
+
+        This marks those of the ledger's blocks of these accounts that are gone.
 
         Raises NotSignedInError before the first sign-in, IdentityError if the account has no
-        PDS, RateLimitedError at once, and XrpcError if a listing keeps failing.
+        PDS, RateLimitedError at once, and XrpcError if a request keeps failing.
         """
         repository, began_at = self._find_repository()
-        lists = reconcile_ledger(
-            self._connection, repository, self._wait_to_retry, self._show_records
+        lists = check_accounts(
+            self._connection,
+            self._client,
+            repository,
+            dids,
+            self._wait_to_retry,
+            self._show_records,
         )
         return CurrentLists(lists=lists, began_at=began_at)
 
     def list_blocks(self) -> list[Record]:
-        """List every block record of the ledger's account, with the same errors as `list_current`.
+        """List every block record of the ledger's account, with the same errors as `read_current`.
 
-        Unlike `list_current`, this changes no job, so it works when the ledger has lost its jobs.
+        Unlike `read_current`, this changes no job, so it works when the ledger has lost its jobs.
         """
         repository, _began_at = self._find_repository()
         return repository.list_records(BLOCK_COLLECTION, self._wait_to_retry, self._show_records)
@@ -104,7 +111,7 @@ class AccountAccess:
         self._clock.sleep(delay.total_seconds())
 
     def _show_records(self, count: int) -> None:
-        self._show_progress(f"Listed {count:,} records", count)
+        self._show_progress(f"Read {count:,} records", count)
 
     def _show_accounts(self, count: int) -> None:
         self._show_progress(f"Collected {count:,} accounts", count)

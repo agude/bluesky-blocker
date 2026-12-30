@@ -134,8 +134,9 @@ const refresh = keepFresh(async () => {
   showActions(listActions(job, report.jobs, task));
   const canChange = job.status === "preview" && task?.status !== "pending";
   accounts.update(job, { canChange, choiceNumber });
-  if (task?.status === "pending") return 2;
-  return isActive(job) ? 10 : 60;
+  if (task?.status === "pending") return 1;
+  // A small job takes only a few seconds.
+  return isActive(job) ? 3 : 60;
 }, find("refresh-problem"));
 
 // All of them are off during an action, because two actions at once would contradict each other.

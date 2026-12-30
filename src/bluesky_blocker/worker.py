@@ -22,14 +22,14 @@ import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import TypeVar
 
 from bluesky_blocker.access import SignInNeededError, WriteAccess
-from bluesky_blocker.account_lists import list_followed_dids, reconcile_started_jobs
+from bluesky_blocker.account_lists import check_accounts, check_started_jobs, reconcile_started_jobs
 from bluesky_blocker.backup import SnapshotSchedule
 from bluesky_blocker.batches import (
     Batch,
@@ -52,17 +52,20 @@ from bluesky_blocker.config import Settings, WebSettings
 from bluesky_blocker.connections import ConnectionService
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.health import HEARTBEAT_FILE
-from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
+from bluesky_blocker.identity import IdentityError, find_pds, resolve_handles
+from bluesky_blocker.jobs import AccountLists
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import SignInError
 from bluesky_blocker.operations import (
     CollectRequest,
     CurrentLists,
+    NewAccounts,
+    find_accounts_to_check,
     only_saves_preview,
     resolve_accounts,
 )
-from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Record, Repository
+from bluesky_blocker.repository import Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session, WrongAccountError
 from bluesky_blocker.session_file import SessionFile
@@ -81,6 +84,7 @@ from bluesky_blocker.settlement import (
 )
 from bluesky_blocker.shown_sign_in import show_sign_in
 from bluesky_blocker.tasks import (
+    PendingTask,
     TaskProgress,
     TaskStep,
     carry_out_task,
@@ -99,7 +103,8 @@ _T = TypeVar("_T")
 LEDGER_FILE = "state.db"
 LOCK_FILE = "worker.lock"
 
-_LONGEST_SLEEP = timedelta(seconds=5)
+# Somebody waits in front of the website for the worker to notice a task.
+_LONGEST_SLEEP = timedelta(seconds=1)
 _LONGEST_LISTING_AGE = timedelta(hours=6)
 # How often a task shows its progress.
 _PROGRESS_INTERVAL = timedelta(seconds=2)
@@ -408,8 +413,6 @@ class _JobLoop:
     read_failures: int = field(default=0, init=False)
     # An unsettled batch that can be sent again without a look at its records.
     batch_to_resend: Batch | None = field(default=None, init=False)
-    # The last complete listing. The ledger does not store it, because it can have 100,000 blocks.
-    last_listing: CurrentLists | None = field(default=None, init=False)
     # Why the last write has to be sent again, unless it is only because of the rate limit.
     write_problem: str | None = field(default=None, init=False)
 
@@ -487,12 +490,13 @@ class _JobLoop:
     # Tasks
 
     def _carry_out_tasks(self) -> None:
-        """Read the account once, and then carry out the tasks that were waiting before.
+        """Check the accounts of all waiting tasks at once, and then carry out the tasks.
 
-        If all of them only save a preview, the blocks of the last listing are enough.
+        Unless all of them only save a preview, this also checks the accounts that the active jobs
+        have yet to block. A job that one of the tasks starts then needs no listing of its own.
 
         Collecting can take minutes, so the tasks from the second collection on wait for the
-        next round, and a batch can go first. All tasks still wait after a listing that failed.
+        next round, and a batch can go first. All tasks still wait after a check that failed.
         """
         ready_tasks = []
         has_collected = False
@@ -503,7 +507,7 @@ class _JobLoop:
                 has_collected = True
             try:
                 accounts = resolve_accounts(
-                    task.request, self._find_did, partial(self._collect, task.task_id)
+                    task.request, self._find_dids, partial(self._collect, task.task_id)
                 )
                 ready_tasks.append((task, accounts))
             except (CandidatesError, CollectionError, IdentityError, XrpcError) as error:
@@ -511,11 +515,7 @@ class _JobLoop:
                 _LOGGER.info("Task %d: failed (%s)", task.task_id, name)
         if not ready_tasks:
             return
-        may_reuse_blocks = all(only_saves_preview(task.request) for task, _ in ready_tasks)
-        task_ids = [task.task_id for task, _ in ready_tasks]
-        current = (
-            self._list_follows(task_ids) if may_reuse_blocks else self._list_accounts(task_ids)
-        )
+        current = self._check_accounts(ready_tasks)
         if current is None:
             return
         for task, accounts in ready_tasks:
@@ -530,22 +530,42 @@ class _JobLoop:
             result = "done" if error_name is None else f"failed ({error_name})"
             _LOGGER.info("Task %d: %s", task.task_id, result)
 
-    def _find_did(self, handle: str) -> str | None:
-        """Return the DID of a handle, or None if nobody has it.
+    def _check_accounts(
+        self, ready_tasks: Sequence[tuple[PendingTask, NewAccounts]]
+    ) -> CurrentLists | None:
+        """Return what these tasks need to know, or None after a wait if a request failed."""
+        dids = frozenset[str]().union(
+            *(
+                find_accounts_to_check(self.connection, task.request, accounts)
+                for task, accounts in ready_tasks
+            )
+        )
+        changes_a_job = not all(only_saves_preview(task.request) for task, _ in ready_tasks)
+        began_at = self.clock.now()
+
+        def check(
+            wait_to_retry: Callable[[XrpcError, int], None], on_read: Callable[[int], None]
+        ) -> AccountLists:
+            reader = (self.connection, self.client, self.repository, dids)
+            if changes_a_job:
+                return check_started_jobs(*reader, began_at, wait_to_retry, on_read)
+            return check_accounts(*reader, wait_to_retry, on_read)
+
+        lists = self._list(
+            check, "accounts of the tasks", [task.task_id for task, _ in ready_tasks]
+        )
+        return None if lists is None else CurrentLists(lists=lists, began_at=began_at)
+
+    def _find_dids(self, handles: Sequence[str]) -> dict[str, str | None]:
+        """Return the DID of each handle, or None if nobody has it.
 
         Raises the last error after several failures. One handle that Bluesky never answers for
         must not stop every job.
         """
-        failure_count = 0
-        while True:
-            self.lifecycle.check_in()
-            try:
-                return resolve_handle(self.client, handle)
-            except (XrpcError, IdentityError) as error:
-                failure_count += 1
-                if failure_count == MAXIMUM_PAGE_FAILURES:
-                    raise
-                self.waits.wait_to_retry(error, failure_count)
+        self.lifecycle.check_in()
+        return resolve_handles(
+            self.client, handles, self.waits.wait_to_retry, self.lifecycle.check_in
+        )
 
     def _collect(self, task_id: int, page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
         """Read the accounts that a page leads to. If the worker has to stop, the task waits."""
@@ -582,57 +602,25 @@ class _JobLoop:
 
     def _is_listing_due(self) -> bool:
         (listed_at,) = self.connection.execute("SELECT listed_at FROM ledger_meta").fetchone()
-        return listed_at is None or self._is_outdated(from_microseconds(listed_at))
+        if listed_at is None:
+            return True
+        return self.clock.now() - from_microseconds(listed_at) > _LONGEST_LISTING_AGE
 
-    def _is_outdated(self, listed_at: datetime) -> bool:
-        return self.clock.now() - listed_at > _LONGEST_LISTING_AGE
-
-    def _list_accounts(self, task_ids: Sequence[int] = ()) -> CurrentLists | None:
-        """Leave out accounts that the user has followed or blocked since the last listing.
-
-        `task_ids` are the tasks that wait for this, which then show the progress. Return the lists, or None after a wait if the listing failed.
-        """
+    def _list_accounts(self) -> None:
+        """Leave out accounts that the user has followed or blocked since the last listing."""
         began_at = self.clock.now()
-        lists = self._list(
+        self._list(
             lambda wait_to_retry, on_page: reconcile_started_jobs(
                 self.connection, self.repository, began_at, wait_to_retry, on_page
             ),
             "follows and blocks",
-            task_ids,
         )
-        if lists is None:
-            return None
-        self.last_listing = CurrentLists(lists=lists, began_at=began_at)
-        return self.last_listing
-
-    def _list_follows(self, task_ids: Sequence[int]) -> CurrentLists | None:
-        """Return the current follows with the blocks of the last listing.
-
-        Whoever classifies a job adds the blocks that the ledger has made or removed since. Without
-        a listing from the last hours, list the blocks too. Return None after a wait if the
-        listing failed.
-        """
-        last_listing = self.last_listing
-        if last_listing is None or self._is_outdated(last_listing.began_at):
-            return self._list_accounts(task_ids)
-        began_at = self.clock.now()
-        followed_dids = self._list(
-            lambda wait_to_retry, on_page: list_followed_dids(
-                self.repository, wait_to_retry, on_page
-            ),
-            "follows",
-            task_ids,
-        )
-        if followed_dids is None:
-            return None
-        lists = replace(last_listing.lists, followed_dids=followed_dids)
-        return CurrentLists(lists=lists, began_at=began_at)
 
     def _list(
         self,
         read: Callable[[Callable[[XrpcError, int], None], Callable[[int], None]], _T],
         description: str,
-        task_ids: Sequence[int],
+        task_ids: Sequence[int] = (),
     ) -> _T | None:
         """Run a listing, which takes `wait_to_retry` and `on_page`. Return None if it failed."""
         page_count = 0
@@ -660,7 +648,7 @@ class _JobLoop:
             self._wait_after_failed_read(error)
             return None
         self.read_failures = 0
-        _LOGGER.info("Listed the %s, in %d pages", description, page_count)
+        _LOGGER.info("Read the %s, in %d parts", description, page_count)
         return result
 
     # Batches

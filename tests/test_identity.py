@@ -6,9 +6,17 @@ from typing import Any
 
 import httpx
 import pytest
+from fake_app_view import PROFILES, RESOLVE, FakeAppView, make_error
 from fake_clock import FakeClock
+from fake_pds import give_up
 
-from bluesky_blocker.identity import IdentityError, find_handle, find_pds, resolve_handle
+from bluesky_blocker.identity import (
+    IdentityError,
+    find_handle,
+    find_pds,
+    resolve_handle,
+    resolve_handles,
+)
 from bluesky_blocker.xrpc import (
     RateLimitedError,
     RejectedError,
@@ -236,3 +244,41 @@ def test_did_document_without_a_handle_is_an_error(names: object) -> None:
 
     with pytest.raises(IdentityError, match="has no handle"):
         find_handle(client, ALICE)
+
+
+def test_many_handles_take_few_requests() -> None:
+    handles = [f"account-{number}.example" for number in range(60)]
+    api = FakeAppView()
+    api.handles = {handle: f"did:web:{handle}" for handle in handles}
+    # Bluesky does not show this account, but it knows the handle.
+    api.hidden_dids = {"did:web:account-3.example"}
+    read_count = 0
+
+    def count_read() -> None:
+        nonlocal read_count
+        read_count += 1
+
+    dids = resolve_handles(
+        make_client(api.handle), [*handles, "nobody.example"], give_up, count_read
+    )
+
+    assert dids == {**api.handles, "nobody.example": None}
+    methods = [method for method, _ in api.requests]
+    assert (methods.count(PROFILES), methods.count(RESOLVE)) == (3, 2)
+    assert read_count == len(methods)
+
+
+def test_handles_are_looked_up_one_by_one_if_bluesky_refuses_them_together() -> None:
+    api = FakeAppView()
+    api.handles = {"alice.example": ALICE, "bob.example": "did:plc:bob"}
+    api.answers.append(make_error("a handle is not valid"))
+
+    dids = resolve_handles(make_client(api.handle), ["alice.example", "bob.example"], give_up)
+
+    assert dids == api.handles
+
+
+@pytest.mark.parametrize("body", [{}, {"profiles": None}, {"profiles": ["alice"]}])
+def test_answer_without_profiles_is_a_failure(body: object) -> None:
+    with pytest.raises(UncertainError):
+        resolve_handles(answer(200, body), ["alice.example"], give_up)

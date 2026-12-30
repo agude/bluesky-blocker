@@ -2,15 +2,16 @@
 
 They are preview, collect, start, resume, and revert.
 
-Reading the account takes minutes, so a command and the worker can each do it. Both use this
+Reading from Bluesky can take a while, so a command and the worker can each do it. Both use this
 module, so that a request has the same result either way.
 
-This module makes no requests to Bluesky. First call `check_request`, then `resolve_accounts`, and
-then read the account and call `carry_out`.
+This module makes no requests to Bluesky. First call `check_request`, then `resolve_accounts`. Then
+read whether the user follows or blocks the accounts that `find_accounts_to_check` names, and call
+`carry_out`.
 """
 
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,6 +42,7 @@ from bluesky_blocker.jobs import (
     preview_accounts,
     preview_candidates,
     read_action,
+    read_dids_to_check,
     require_action,
     require_started,
     require_status,
@@ -53,10 +55,7 @@ from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert
 
 @dataclass(frozen=True, kw_only=True)
 class CurrentLists:
-    """The follows and blocks of the account, and the time when the listing of the follows began.
-
-    For a request that only saves a preview, the blocks can be hours older.
-    """
+    """The follows and blocks of the account, and the time when the reading of them began."""
 
     lists: AccountLists
     began_at: datetime
@@ -186,21 +185,18 @@ def check_job(connection: sqlite3.Connection, request: Request) -> None:
 
 
 def only_saves_preview(request: Request) -> bool:
-    """Say whether a request changes no job, and so can use an older listing of the blocks.
-
-    A wrong number in a preview does no harm, because the start checks it with a new listing.
-    """
+    """Say whether a request changes no job, so that the worker need not check the active jobs."""
     return isinstance(request, (PreviewRequest, CollectRequest, RevertRequest))
 
 
 def resolve_accounts(
     request: Request,
-    find_did: Callable[[str], str | None],
+    find_dids: Callable[[Sequence[str]], Mapping[str, str | None]],
     collect: Callable[[Page, AbstractSet[SourceKind]], CollectedPage],
 ) -> NewAccounts:
     """Return the accounts of a new preview, or nothing for any other request.
 
-    `find_did` returns the DID of a handle, or None if nobody has it. `collect` reads the
+    `find_dids` returns the DID of each handle, or None if nobody has it. `collect` reads the
     accounts of a page. Neither is called for a candidates file.
 
     Raises CandidatesError if two entries of a plain list are the same account, and
@@ -208,7 +204,7 @@ def resolve_accounts(
     """
     match request:
         case PreviewRequest(is_plain_list=True):
-            return _resolve_entries(parse_account_list(request.text), find_did)
+            return _resolve_entries(parse_account_list(request.text), find_dids)
         case PreviewRequest():
             return parse_candidates(request.text)
         case CollectRequest():
@@ -219,16 +215,17 @@ def resolve_accounts(
 
 
 def _resolve_entries(
-    entries: Iterable[str], find_did: Callable[[str], str | None]
+    entries: Sequence[str], find_dids: Callable[[Sequence[str]], Mapping[str, str | None]]
 ) -> tuple[NamedAccount, ...]:
     """Find the DIDs of a plain list, in its order. An entry with a colon is a DID already."""
+    did_by_handle = find_dids([entry for entry in entries if ":" not in entry])
     accounts: list[NamedAccount] = []
     entry_by_did: dict[str, str] = {}
     for entry in entries:
         if ":" in entry:
             account = NamedAccount(did=entry)
         else:
-            account = NamedAccount(did=find_did(entry), handle=entry)
+            account = NamedAccount(did=did_by_handle[entry], handle=entry)
         if account.did is not None:
             if account.did in entry_by_did:
                 raise CandidatesError(f"{entry} is the same account as {entry_by_did[account.did]}")
@@ -256,6 +253,23 @@ def _make_candidates(collected: CollectedPage, kinds: AbstractSet[SourceKind]) -
             for account in collected.accounts
         ),
     )
+
+
+def find_accounts_to_check(
+    connection: sqlite3.Connection, request: Request, accounts: NewAccounts
+) -> AbstractSet[str]:
+    """Return the accounts whose blocks a request depends on.
+
+    `accounts` is the result of `resolve_accounts`. A job that does not exist has none.
+    """
+    match request:
+        case PreviewRequest() | CollectRequest():
+            named = accounts.accounts if isinstance(accounts, Candidates) else accounts
+            return {account.did for account in named if account.did is not None}
+        case StartRequest() | ResumeRequest():
+            return read_dids_to_check(connection, request.job_id)
+        case RevertRequest():
+            return read_dids_to_check(connection, request.job_id, only_blocked=True)
 
 
 def carry_out(

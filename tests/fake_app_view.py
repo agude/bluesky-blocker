@@ -5,7 +5,7 @@ ordinary exception, so that the test fails.
 """
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
@@ -17,11 +17,15 @@ REPOSTS = "app.bsky.feed.getRepostedBy"
 FOLLOWERS = "app.bsky.graph.getFollowers"
 LIST = "app.bsky.graph.getList"
 POSTS = "app.bsky.feed.getPosts"
+PROFILES = "app.bsky.actor.getProfiles"
+RELATIONSHIPS = "app.bsky.graph.getRelationships"
 RESOLVE = "com.atproto.identity.resolveHandle"
 
 _MAXIMUM_PAGE_SIZE = 100
+_MAXIMUM_PROFILES = 25
+_MAXIMUM_RELATIONSHIPS = 30
 # A reading that never ends fails its test here.
-_MAXIMUM_REQUESTS = 100
+_MAXIMUM_REQUESTS = 500
 
 
 class FakeAppView:
@@ -36,6 +40,8 @@ class FakeAppView:
         self.members: dict[str, dict[str, str]] = {}
         # Accounts that count as part of a page but are left out of it.
         self.hidden_dids: set[str] = set()
+        # The block records of each account, by its DID, as maps from the key to the blocked DID.
+        self.read_blocks: Callable[[str], Mapping[str, str]] = lambda owner_did: {}
         self.requests: list[tuple[str, dict[str, str]]] = []
         # The answers to the next requests, in place of the right ones.
         self.answers: deque[httpx.Response] = deque()
@@ -52,9 +58,11 @@ class FakeAppView:
         self.before_request(method)
         if self.answers:
             return self.answers.popleft()
-        return self._answer(method, parameters)
+        return self._answer(method, parameters, request.url.params)
 
-    def _answer(self, method: str, parameters: dict[str, str]) -> httpx.Response:
+    def _answer(
+        self, method: str, parameters: dict[str, str], all_values: httpx.QueryParams
+    ) -> httpx.Response:
         match method:
             case "com.atproto.identity.resolveHandle":
                 did = self.handles.get(parameters["handle"])
@@ -82,7 +90,37 @@ class FakeAppView:
                     return make_error("List not found")
                 members = self.members[parameters["list"]]
                 return self._answer_part("items", members, parameters, lambda it: {"subject": it})
+            case "app.bsky.actor.getProfiles":
+                return self._answer_profiles(all_values.get_list("actors"))
+            case "app.bsky.graph.getRelationships":
+                return self._answer_relationships(
+                    parameters["actor"], all_values.get_list("others")
+                )
         raise AssertionError(f"the fake does not have {method}")
+
+    def _answer_profiles(self, handles: list[str]) -> httpx.Response:
+        assert 1 <= len(handles) <= _MAXIMUM_PROFILES
+        found = {handle: self.handles[handle] for handle in handles if handle in self.handles}
+        return _ok(
+            profiles=[
+                {"did": did, "handle": handle}
+                for handle, did in found.items()
+                if did not in self.hidden_dids
+            ]
+        )
+
+    def _answer_relationships(self, owner_did: str, dids: list[str]) -> httpx.Response:
+        assert 1 <= len(dids) <= _MAXIMUM_RELATIONSHIPS
+        # If there are several blocks of an account, the real one also shows only one of them.
+        keys = {did: key for key, did in self.read_blocks(owner_did).items()}
+        entries: list[dict[str, Any]] = []
+        for did in dids:
+            if did in self.hidden_dids:
+                entries.append({"actor": did, "notFound": True})
+                continue
+            uri = f"at://{owner_did}/app.bsky.graph.block/{keys.get(did)}"
+            entries.append({"did": did, **({"blocking": uri} if did in keys else {})})
+        return _ok(actor=owner_did, relationships=entries)
 
     def _answer_part(
         self,

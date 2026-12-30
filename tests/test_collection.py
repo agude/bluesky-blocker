@@ -1,6 +1,6 @@
 """Tests for collecting the accounts that a page of bsky.app leads to."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -64,7 +64,7 @@ def collect(
     def wait_to_retry(error: XrpcError, failure_count: int) -> None:
         waits.append(failure_count)
 
-    collected = collect_accounts(
+    return collect_accounts(
         XrpcClient(clock, httpx.MockTransport(api.handle)),
         parse_page_url(url),
         kinds,
@@ -72,9 +72,6 @@ def collect(
         wait_to_retry=wait_to_retry,
         on_read=None if counts is None else counts.append,
     )
-    # At most 5 reads per second.
-    assert clock.time - NOW >= timedelta(milliseconds=200) * (len(api.requests) - 1)
-    return collected
 
 
 def dids_of(collected: CollectedPage) -> list[str]:

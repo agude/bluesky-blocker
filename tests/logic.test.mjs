@@ -107,7 +107,7 @@ test("a task that waits says how far the worker is", () => {
   const describe = (progress) => logic.describeTaskState({ status: "pending", progress });
   assert.equal(describe(null), "Waiting for the worker");
   assert.equal(describe({ step: "collecting", count: 6200 }), "Found 6,200 accounts so far");
-  assert.match(describe({ step: "listing", count: 34000 }), /follows and blocks, 34,000 so far/);
+  assert.match(describe({ step: "listing", count: 34000 }), /follow or block, 34,000 so far/);
 });
 
 test("a job shows the start that waits, or why the last one failed", () => {

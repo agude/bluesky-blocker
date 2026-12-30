@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fake_app_view import LIKES
+from fake_app_view import LIKES, RELATIONSHIPS
 from fake_clock import FakeClock
 from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
 
@@ -198,7 +198,7 @@ def test_candidates_file_is_previewed_with_its_options(
     assert ledger.execute("SELECT arguments FROM tasks").fetchall() == [(None,)]
 
 
-def test_tasks_that_wait_together_share_one_listing(
+def test_tasks_that_wait_together_share_their_requests(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
     task_ids = [add_task(ledger, preview(did), NOW) for did in (ALICE, BOB, CAROL)]
@@ -206,13 +206,33 @@ def test_tasks_that_wait_together_share_one_listing(
     run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
 
     assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [1, 2, 3]
-    assert (count_listings(bluesky), count_listings(bluesky, "follow")) == (1, 1)
+    assert count_listings(bluesky, "follow") == 1
+    assert [method for method, _ in bluesky.app_view.requests] == [RELATIONSHIPS]
 
 
-def test_preview_reads_the_follows_but_not_the_blocks_again(
+def test_waiting_worker_notices_a_task_within_a_second(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
-    """It knows the block that a job has made since the listing, and the one it has removed."""
+    """Somebody waits for it in front of the website."""
+    added_at = NOW + MINUTE + timedelta(milliseconds=100)
+    clock.at(added_at, lambda: add_task(ledger, preview(ALICE), clock.time))
+
+    def note_time(request: ReceivedRequest) -> None:
+        started_at.append(clock.time)
+
+    started_at: list[datetime] = []
+    bluesky.before_request = note_time
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+
+    # The first read of the task can take a moment itself.
+    assert started_at[0] - added_at <= timedelta(seconds=1.5)
+
+
+def test_no_task_reads_all_blocks(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """A user can have 100,000 blocks. Each task still knows every change since the last one."""
     bluesky.block(CAROL)
     accounts = preview(ALICE, BOB, CAROL)
     task_ids: list[int] = []
@@ -228,16 +248,12 @@ def test_preview_reads_the_follows_but_not_the_blocks_again(
     clock.at(NOW + 3 * MINUTE, lambda: bluesky.follow(BOB))
     add_after(4, accounts)
     add_after(5, RevertRequest(job_id=1))
-    clock.at(NOW + 6 * MINUTE, lambda: block_listings.append(count_listings(bluesky)))
     add_after(7, StartRequest(job_id=3, expected_count=1))
     add_after(8, accounts)
-    block_listings: list[int] = []
 
     run_worker(tmp_path, bluesky, clock, until=NOW + 9 * MINUTE)
 
-    # One for the first preview, one for each start, and none for the other previews.
-    assert (block_listings, count_listings(bluesky)) == ([2], 3)
-    assert count_listings(bluesky, "follow") == 6
+    assert (count_listings(bluesky), count_listings(bluesky, "follow")) == (0, 6)
     after_block = read_result(ledger, task_ids[2])
     assert (after_block["accounts_to_block"], after_block["excluded"]["following"]) == (0, 1)
     assert after_block["excluded"]["already_blocked"] == 2
@@ -275,65 +291,29 @@ def test_revert_preview_knows_a_follow_after_the_start_of_another_job(
     assert (after["blocks_to_delete"], after["blocks_to_hand_over"]) == (1, 0)
 
 
-@pytest.mark.parametrize(("age", "listing_count"), [(6 * HOUR, 1), (6 * HOUR + MINUTE, 2)])
-def test_preview_lists_the_blocks_again_after_six_hours(
-    tmp_path: Path,
-    ledger: sqlite3.Connection,
-    bluesky: FakeBluesky,
-    clock: ActingClock,
-    age: timedelta,
-    listing_count: int,
-) -> None:
-    add_task(ledger, preview(ALICE), NOW)
-    listed_at: list[datetime] = []
-    task_ids: list[int] = []
-
-    def plan_second_preview(request: ReceivedRequest) -> None:
-        if request.method == LIST and not listed_at:
-            listed_at.append(clock.time)
-            clock.at(clock.time + MINUTE, lambda: bluesky.block(ALICE))
-            clock.at(
-                clock.time + age - timedelta(seconds=5),
-                lambda: task_ids.append(add_task(ledger, preview(ALICE), clock.time)),
-            )
-
-    bluesky.before_request = plan_second_preview
-
-    run_worker(tmp_path, bluesky, clock, until=NOW + age + 10 * MINUTE)
-
-    assert count_listings(bluesky) == listing_count
-    is_block_known = listing_count == 2
-    assert read_result(ledger, task_ids[0])["accounts_to_block"] == (0 if is_block_known else 1)
-
-
-def test_start_after_a_fast_preview_gives_the_new_count(
+def test_start_refuses_a_count_that_has_changed_since_the_preview(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
-    add_task(ledger, preview(ALICE), NOW)
+    preview_id = add_task(ledger, preview(BOB, CAROL), NOW)
     clock.at(NOW + MINUTE, lambda: bluesky.block(BOB))
-    preview_ids: list[int] = []
-    clock.at(
-        NOW + 2 * MINUTE,
-        lambda: preview_ids.append(add_task(ledger, preview(BOB, CAROL), clock.time)),
-    )
     start_ids: list[int] = []
     clock.at(
-        NOW + 3 * MINUTE,
+        NOW + 2 * MINUTE,
         lambda: start_ids.append(
-            add_task(ledger, StartRequest(job_id=2, expected_count=2), clock.time)
+            add_task(ledger, StartRequest(job_id=1, expected_count=2), clock.time)
         ),
     )
 
-    run_worker(tmp_path, bluesky, clock, until=NOW + 4 * MINUTE)
+    run_worker(tmp_path, bluesky, clock, until=NOW + 3 * MINUTE)
 
-    assert read_result(ledger, preview_ids[0])["accounts_to_block"] == 2
+    assert read_result(ledger, preview_id)["accounts_to_block"] == 2
     error = read_task(ledger, start_ids[0]).error
     assert error is not None
     assert (error["name"], error["actual_count"]) == ("unexpected_count", 1)
     assert list(bluesky.blocks.values()) == [BOB]
 
 
-def test_started_job_uses_the_listing_of_its_task(
+def test_started_job_needs_no_listing_of_its_own(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
     add_task(ledger, preview(ALICE), NOW)
@@ -342,7 +322,24 @@ def test_started_job_uses_the_listing_of_its_task(
     run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
 
     assert list(bluesky.blocks.values()) == [ALICE]
-    assert count_listings(bluesky) == 2
+    assert count_listings(bluesky) == 0
+
+
+def test_started_task_checks_the_accounts_of_the_other_active_jobs(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    """The first job waits for the rate limit, and the second one goes on without a listing."""
+    add_task(ledger, preview(ALICE, BOB), NOW)
+    add_task(ledger, preview(CAROL), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    start_job(ledger, 1, NO_LISTS, clock.time, expected_count=2)
+    bluesky.block(BOB)
+    add_task(ledger, StartRequest(job_id=2, expected_count=1), clock.time)
+
+    run_worker(tmp_path, bluesky, clock, until=clock.time + MINUTE)
+
+    assert sorted(bluesky.blocks.values()) == [ALICE, BOB, CAROL]
+    assert count_listings(bluesky) == 0
 
 
 def test_failed_task_has_a_named_error_and_does_not_stop_the_others(
@@ -396,6 +393,7 @@ def test_handle_that_cannot_be_resolved_does_not_stop_the_worker(
     tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
 ) -> None:
     bluesky.other_handles["odd.example"] = ALICE
+    bluesky.app_view.hidden_dids.add(ALICE)
 
     def refuse_lookups() -> None:
         bluesky.lookup_answers.extend([httpx.Response(400, json={"error": "Odd"})] * 5)
@@ -689,8 +687,6 @@ def test_waiting_task_shows_how_far_the_worker_is(
     bluesky.app_view.likers[POST_URI] = people
     for did in people:
         bluesky.follow(did)
-    for n in range(2_500):
-        bluesky.block(f"did:web:blocked-{n}.example")
     task_id = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
     seen: list[tuple[str, int]] = []
 
@@ -709,9 +705,9 @@ def test_waiting_task_shows_how_far_the_worker_is(
     assert [step for step, _ in seen] == ["collecting"] * len(collected) + ["listing"] * len(listed)
     # Often enough for a person, but not after each of the parts.
     assert 2 < len(collected) < 10
-    assert 2 < len(listed) < 10
+    assert 2 < len(listed) < 20
     assert collected == sorted(collected)
-    # The follows and the blocks are one count, which never goes back.
+    # The follows and the checked accounts are one count, which never goes back.
     assert listed == sorted(listed)
     assert listed[-1] > 3_000
     assert read_task(ledger, task_id).progress is None

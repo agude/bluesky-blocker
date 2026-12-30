@@ -80,6 +80,7 @@ from bluesky_blocker.operations import (
     StartRequest,
     carry_out,
     check_request,
+    find_accounts_to_check,
     resolve_accounts,
 )
 from bluesky_blocker.rebuild import RebuiltJob, SharedTime, find_shared_times, rebuild_job
@@ -106,7 +107,7 @@ from bluesky_blocker.xrpc import XrpcClient
 
 # These commands run until they are stopped, or answer only with their exit status.
 _COMMANDS_WITHOUT_JSON = frozenset({"worker", "web", "healthcheck"})
-# These commands read all follows and blocks of the account, which takes minutes.
+# These commands read from Bluesky, which can take minutes for a large page.
 _BACKGROUND_COMMANDS = ("preview", "collect", "start", "resume", "revert")
 
 # How many tasks `task` lists. All that still wait are always there.
@@ -428,10 +429,10 @@ def _run_operation(arguments: argparse.Namespace, session: _Session, request: Re
     access = _account_access(session)
     accounts = resolve_accounts(
         request,
-        access.find_did,
+        access.find_dids,
         partial(access.collect, maximum_count=session.settings.maximum_search_size),
     )
-    current = access.list_current()
+    current = access.read_current(find_accounts_to_check(session.connection, request, accounts))
     outcome = carry_out(
         session.connection,
         request,
@@ -908,7 +909,7 @@ def _describe_progress(progress: TaskProgress | None) -> str:
         case TaskProgress(step=TaskStep.COLLECTING, count=count):
             return f"found {count_words(count, 'account', 'accounts')} so far"
         case TaskProgress(step=TaskStep.LISTING, count=count):
-            return f"has read {count_words(count, 'follow or block', 'follows and blocks')} so far"
+            return f"has read {count_words(count, 'record', 'records')} so far"
         case _:
             return "waits for the worker"
 
