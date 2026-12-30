@@ -1,6 +1,6 @@
 [project]
 name = "bluesky-blocker"
-version = "0.3.0"
+version = "0.4.0"
 description = "Block large lists of Bluesky accounts within the rate limits, and undo any run."
 readme = "README.md"
 requires-python = ">=3.11"
