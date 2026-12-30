@@ -1,14 +1,20 @@
 """Settings read from environment variables."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from bluesky_blocker.xrpc import is_https_origin, is_https_url
 
 APP_PASSWORD_VARIABLE = "BSKY_APP_PASSWORD"
 HOURLY_CAP_VARIABLE = "BLUESKY_BLOCKER_HOURLY_CAP"
 DAILY_CAP_VARIABLE = "BLUESKY_BLOCKER_DAILY_CAP"
 DATA_DIRECTORY_VARIABLE = "BLUESKY_BLOCKER_DATA_DIR"
 MAXIMUM_JOB_SIZE_VARIABLE = "BLUESKY_BLOCKER_MAX_JOB_SIZE"
+WEB_ORIGIN_VARIABLE = "BLUESKY_BLOCKER_WEB_ORIGIN"
+WEB_CLIENT_ID_VARIABLE = "BLUESKY_BLOCKER_WEB_CLIENT_ID"
 
 # Bluesky allows 5,000 points per rolling hour and 35,000 per rolling 24 hours.
 # The defaults leave the rest for the account's normal posts, likes, and follows.
@@ -60,6 +66,71 @@ class Settings:
             raise SettingsError(
                 f"{MAXIMUM_JOB_SIZE_VARIABLE} is {self.maximum_job_size}, but must be at least 1"
             )
+
+
+_LOCAL_ORIGIN_PATTERN = re.compile(r"http://127\.0\.0\.1(:[1-9][0-9]{0,4})?")
+
+
+@dataclass(frozen=True, kw_only=True)
+class WebSettings:
+    """The address of the website, as browsers show it, and its name at Bluesky.
+
+    `client_id` is the address of a public file. It is None for a website on 127.0.0.1, which
+    only the browser on the same computer can open.
+
+    Raises SettingsError if the two do not fit together.
+    """
+
+    origin: str
+    client_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if _LOCAL_ORIGIN_PATTERN.fullmatch(self.origin):
+            if self.client_id is not None:
+                raise SettingsError(f"{WEB_CLIENT_ID_VARIABLE} is not for a website on 127.0.0.1")
+            return
+        if (
+            not is_https_origin(self.origin)
+            or self.origin != self.origin.lower()
+            or self.origin.endswith(":443")
+        ):
+            raise SettingsError(
+                f"{WEB_ORIGIN_VARIABLE} is {self.origin!r}, but must be like "
+                "https://blocker.example.com, in lower case and without a slash at the end"
+            )
+        if self.client_id is None:
+            raise SettingsError(f"{WEB_ORIGIN_VARIABLE} needs {WEB_CLIENT_ID_VARIABLE} too")
+        parts = urlsplit(self.client_id)
+        # Bluesky refuses the address of a file with a port.
+        if not is_https_url(self.client_id) or parts.path in ("", "/") or ":" in parts.netloc:
+            raise SettingsError(
+                f"{WEB_CLIENT_ID_VARIABLE} is {self.client_id!r}, but must be the https address of "
+                "a public file, without a port"
+            )
+
+    @property
+    def host(self) -> str:
+        """What a browser sends as the host, with a port only if it is not the usual one."""
+        return urlsplit(self.origin).netloc
+
+    @property
+    def is_local(self) -> bool:
+        """Whether the website is only for the browser on the same computer, without HTTPS."""
+        return self.client_id is None
+
+
+def read_web_settings(environment: Mapping[str, str]) -> WebSettings | None:
+    """Read the settings of the website, or return None if browsers cannot use it.
+
+    Raises SettingsError if they are not valid.
+    """
+    origin = environment.get(WEB_ORIGIN_VARIABLE)
+    client_id = environment.get(WEB_CLIENT_ID_VARIABLE) or None
+    if not origin:
+        if client_id is not None:
+            raise SettingsError(f"{WEB_CLIENT_ID_VARIABLE} needs {WEB_ORIGIN_VARIABLE} too")
+        return None
+    return WebSettings(origin=origin, client_id=client_id)
 
 
 def read_settings(environment: Mapping[str, str]) -> Settings:

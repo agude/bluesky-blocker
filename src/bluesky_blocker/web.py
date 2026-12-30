@@ -1,8 +1,11 @@
-"""The HTTP API of the website, which bots use too.
+"""The website and its HTTP API, which bots use too.
 
-It answers with the documents and the error names of the command line. It reads and writes only
-the ledger, and never sends a request to Bluesky. Work that needs the account becomes a task for
-the worker, and the answer is that task.
+The API answers with the documents and the error names of the command line. It reads and writes
+only the ledger. Work that needs the account becomes a task for the worker, and the answer is that
+task. Only the sign-in of a browser sends requests to Bluesky.
+
+A program shows a token. A browser has a cookie, which it also sends if another website makes it
+do so. The rules for the host and the origin are against that.
 
 Only this module needs the `web` extra.
 """
@@ -13,6 +16,7 @@ from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import MISSING, dataclass, fields
+from datetime import timedelta
 from http import HTTPStatus
 from typing import Any, TypeVar, get_type_hints
 
@@ -22,15 +26,23 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bluesky_blocker import operations
 from bluesky_blocker.api_tokens import is_valid_token
+from bluesky_blocker.browser_access import (
+    CALLBACK_PATH,
+    SESSION_LIFETIME,
+    SIGN_IN_LIFETIME,
+    BrowserSignIns,
+    end_session,
+    is_valid_session,
+)
 from bluesky_blocker.candidates import CandidatesError, is_storable
 from bluesky_blocker.clock import Clock, SystemClock
-from bluesky_blocker.config import Settings
+from bluesky_blocker.config import Settings, WebSettings
 from bluesky_blocker.documents import (
     Document,
     make_count_document,
@@ -40,8 +52,11 @@ from bluesky_blocker.documents import (
 )
 from bluesky_blocker.errors import USER_ERRORS, make_error_document
 from bluesky_blocker.exclusions import Choice, Exclusion
+from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import ItemFilter, cancel_job, read_item_page, set_choices
 from bluesky_blocker.ledger import ItemStatus, open_ledger
+from bluesky_blocker.oauth import NotSignedInError, SignInError
+from bluesky_blocker.pages import make_home_page, make_problem_page
 from bluesky_blocker.shown_sign_in import read_shown_sign_in
 from bluesky_blocker.status import read_overview
 from bluesky_blocker.tasks import (
@@ -52,9 +67,21 @@ from bluesky_blocker.tasks import (
     read_task,
 )
 from bluesky_blocker.worker import LEDGER_FILE
+from bluesky_blocker.xrpc import XrpcClient, XrpcError
 
 # This path says only that the service answers, for the check of a container.
 HEALTH_PATH = "/health"
+
+_HOME_PATH = "/"
+_SIGN_IN_PATH = "/sign-in"
+_SIGN_OUT_PATH = "/sign-out"
+# A browser needs these before it is signed in. They show nothing about the account.
+_PUBLIC_PATHS = frozenset({_HOME_PATH, _SIGN_IN_PATH, CALLBACK_PATH, _SIGN_OUT_PATH})
+
+# After the sign-in form is sent, the browser goes on to Bluesky's page, on any server.
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
+)
 
 # A candidates file with 10,000 accounts has a few megabytes.
 MAXIMUM_BODY_SIZE = 20_000_000
@@ -74,9 +101,11 @@ _STATUS_BY_ERROR = {
 # The errors that only HTTP has. A program can rely on these names, like those in `errors.py`.
 _NAME_BY_STATUS = {
     401: "unauthorized",
+    403: "wrong_origin",
     404: "unknown_address",
     405: "wrong_method",
     413: "body_too_large",
+    421: "wrong_host",
     500: "internal_error",
 }
 
@@ -98,7 +127,7 @@ class _Call:
 _Handler = Callable[[_Call], Document]
 
 
-def run_web(settings: Settings, host: str, port: int) -> None:
+def run_web(settings: Settings, web_settings: WebSettings | None, host: str, port: int) -> None:
     """Answer requests until the process is stopped.
 
     Raises LedgerError or sqlite3.OperationalError at once if the ledger cannot be used.
@@ -106,7 +135,7 @@ def run_web(settings: Settings, host: str, port: int) -> None:
     clock = SystemClock()
     open_ledger(settings.data_directory / LEDGER_FILE, clock.now()).close()
     uvicorn.run(
-        make_app(settings, clock),
+        make_app(settings, web_settings, XrpcClient(clock), clock),
         host=host,
         port=port,
         lifespan="off",
@@ -119,8 +148,10 @@ def run_web(settings: Settings, host: str, port: int) -> None:
     )
 
 
-def make_app(settings: Settings, clock: Clock) -> Starlette:
-    """Return the service as an ASGI application."""
+def make_app(
+    settings: Settings, web_settings: WebSettings | None, client: XrpcClient, clock: Clock
+) -> Starlette:
+    """Return the service as an ASGI application. Without `web_settings`, it has only the API."""
 
     def add_route(method: str, path: str, handle: _Handler, status: int = HTTPStatus.OK) -> Route:
         async def answer(request: Request) -> Response:
@@ -131,8 +162,10 @@ def make_app(settings: Settings, clock: Clock) -> Starlette:
         return Route(path, answer, methods=[method])
 
     task = HTTPStatus.ACCEPTED
+    pages = [] if web_settings is None else _make_pages(settings, web_settings, client, clock)
     return Starlette(
         routes=[
+            *pages,
             Route(HEALTH_PATH, _answer_health, methods=["GET"]),
             add_route("GET", "/api/status", _read_status),
             add_route("GET", "/api/tasks", _read_tasks),
@@ -148,7 +181,9 @@ def make_app(settings: Settings, clock: Clock) -> Starlette:
             add_route("POST", "/api/jobs/{job_id:int}/revert", _revert, task),
         ],
         # Outside the routes, so that a new route cannot forget it.
-        middleware=[Middleware(_TokenGuard, settings=settings, clock=clock)],
+        middleware=[
+            Middleware(_AccessGuard, settings=settings, web_settings=web_settings, clock=clock)
+        ],
         exception_handlers={
             HTTPException: _answer_http_error,
             Exception: _answer_unexpected_error,
@@ -157,37 +192,168 @@ def make_app(settings: Settings, clock: Clock) -> Starlette:
     )
 
 
-class _TokenGuard:
-    """Refuses every request without a valid token, except the one for the health."""
+class _AccessGuard:
+    """Refuses every request without a valid token or a browser that is signed in.
 
-    def __init__(self, app: ASGIApp, settings: Settings, clock: Clock) -> None:
+    Only the health and the pages for the sign-in are open to everybody.
+    """
+
+    def __init__(
+        self, app: ASGIApp, settings: Settings, web_settings: WebSettings | None, clock: Clock
+    ) -> None:
         self._app = app
         self._settings = settings
+        self._web_settings = web_settings
         self._clock = clock
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         assert scope["type"] == "http"
         request = Request(scope)
-        if scope["path"] != HEALTH_PATH:
-            scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        refusal = None
+        if request.scope["path"] != HEALTH_PATH:
             try:
-                is_allowed = scheme.lower() == "bearer" and await run_in_threadpool(
-                    self._is_valid, token.strip()
-                )
+                refusal = await self._find_refusal(request)
             except USER_ERRORS as error:
-                await _answer_user_error(request, error)(scope, receive, send)
-                return
-            if not is_allowed:
-                refusal = _make_http_error(HTTPStatus.UNAUTHORIZED, "a valid token is necessary")
-                refusal.headers["WWW-Authenticate"] = "Bearer"
-                await refusal(scope, receive, send)
-                return
-        await self._app(scope, receive, send)
+                refusal = _answer_user_error(request, error)
+        await (refusal or self._app)(scope, receive, send)
 
-    def _is_valid(self, token: str) -> bool:
-        path = self._settings.data_directory / LEDGER_FILE
-        with closing(open_ledger(path, self._clock.now())) as connection:
+    async def _find_refusal(self, request: Request) -> Response | None:
+        """Return the answer to a request that must go no further, or None."""
+        scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "bearer":
+            # No other website can make a browser send this header.
+            is_allowed = await run_in_threadpool(self._is_valid_token, token.strip())
+            return None if is_allowed else _make_unauthorized_answer()
+        web_settings = self._web_settings
+        if web_settings is None:
+            return _make_unauthorized_answer()
+
+        # Another website can have a name that leads to this address, and then read the answers.
+        if request.headers.getlist("Host") != [web_settings.host]:
+            return _make_http_error(421, f"open {web_settings.origin} instead")
+        # A cookie alone does not show which website made the browser send a request.
+        is_change = request.method not in ("GET", "HEAD")
+        if is_change and request.headers.getlist("Origin") != [web_settings.origin]:
+            return _make_http_error(403, "the request came from another website")
+        if request.scope["path"] in _PUBLIC_PATHS:
+            return None
+        secret = request.cookies.get(_name_cookie(web_settings, "session"))
+        if secret is None or not await run_in_threadpool(self._is_signed_in, secret):
+            return _make_unauthorized_answer()
+        return None
+
+    def _is_valid_token(self, token: str) -> bool:
+        with _open_ledger(self._settings, self._clock) as connection:
             return is_valid_token(connection, token)
+
+    def _is_signed_in(self, secret: str) -> bool:
+        with _open_ledger(self._settings, self._clock) as connection:
+            return is_valid_session(connection, secret, self._clock.now())
+
+
+# Pages
+
+
+def _make_pages(
+    settings: Settings, web_settings: WebSettings, client: XrpcClient, clock: Clock
+) -> list[Route]:
+    """Return the routes for a browser, which signs in, comes back from Bluesky, and signs out."""
+    sign_ins = BrowserSignIns(web_settings, client, clock)
+    session_cookie = _name_cookie(web_settings, "session")
+    sign_in_cookie = _name_cookie(web_settings, "sign-in")
+
+    def set_cookie(response: Response, name: str, value: str, lifetime: timedelta) -> None:
+        response.set_cookie(
+            name,
+            value,
+            max_age=int(lifetime.total_seconds()),
+            httponly=True,
+            secure=not web_settings.is_local,
+            # Not `strict`, because the browser comes back from Bluesky's page.
+            samesite="lax",
+        )
+
+    def show_home(request: Request) -> Response:
+        secret = request.cookies.get(session_cookie)
+        with _open_ledger(settings, clock) as connection:
+            is_signed_in = secret is not None and is_valid_session(connection, secret, clock.now())
+        return _make_page(make_home_page(is_signed_in=is_signed_in))
+
+    def start(_: Request) -> Response:
+        try:
+            with _open_ledger(settings, clock) as connection:
+                secret, link = sign_ins.start(connection)
+        except (SignInError, IdentityError, XrpcError) as error:
+            return _make_problem_answer(error)
+        response = _redirect(link)
+        set_cookie(response, sign_in_cookie, secret, SIGN_IN_LIFETIME)
+        return response
+
+    def finish(request: Request) -> Response:
+        try:
+            with _open_ledger(settings, clock) as connection:
+                secret = sign_ins.finish(
+                    connection, request.cookies.get(sign_in_cookie, ""), request.url.query
+                )
+                end_session(connection, request.cookies.get(session_cookie, ""))
+        except (SignInError, XrpcError) as error:
+            return _make_problem_answer(error)
+        response = _redirect(_HOME_PATH)
+        set_cookie(response, session_cookie, secret, SESSION_LIFETIME)
+        set_cookie(response, sign_in_cookie, "", timedelta(0))
+        return response
+
+    def sign_out(request: Request) -> Response:
+        with _open_ledger(settings, clock) as connection:
+            end_session(connection, request.cookies.get(session_cookie, ""))
+        response = _redirect(_HOME_PATH)
+        set_cookie(response, session_cookie, "", timedelta(0))
+        return response
+
+    # Starlette runs a function that is not `async` in a thread.
+    return [
+        Route(_HOME_PATH, show_home, methods=["GET"]),
+        Route(_SIGN_IN_PATH, start, methods=["POST"]),
+        Route(CALLBACK_PATH, finish, methods=["GET"]),
+        Route(_SIGN_OUT_PATH, sign_out, methods=["POST"]),
+    ]
+
+
+def _name_cookie(web_settings: WebSettings, name: str) -> str:
+    """Return the full name of a cookie.
+
+    With the prefix, a browser takes the cookie only from this host, and not from another one of
+    the same domain. The prefix needs HTTPS.
+    """
+    return name if web_settings.is_local else f"__Host-{name}"
+
+
+def _make_problem_answer(error: Exception) -> Response:
+    """Show a stranger no more than necessary. An error of a request can name the account."""
+    match error:
+        case NotSignedInError():
+            return _make_page(make_problem_page(str(error)), HTTPStatus.CONFLICT)
+        case SignInError():
+            return _make_page(make_problem_page(str(error)), HTTPStatus.FORBIDDEN)
+        case _:
+            return _make_page(make_problem_page("Bluesky did not answer"), HTTPStatus.BAD_GATEWAY)
+
+
+def _make_page(html: str, status: int = HTTPStatus.OK) -> Response:
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": _CONTENT_SECURITY_POLICY,
+        # The address of the page after the sign-in has the code, so no other website may see it.
+        # With `no-referrer`, a browser would hide the origin of the forms from this one too.
+        "Referrer-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+    }
+    return HTMLResponse(html, status, headers=headers)
+
+
+def _redirect(address: str) -> Response:
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "same-origin"}
+    return RedirectResponse(address, HTTPStatus.SEE_OTHER, headers=headers)
 
 
 # Handlers
@@ -286,11 +452,15 @@ def _cancel(call: _Call) -> Document:
 # Requests
 
 
+def _open_ledger(settings: Settings, clock: Clock) -> "closing[sqlite3.Connection]":
+    return closing(open_ledger(settings.data_directory / LEDGER_FILE, clock.now()))
+
+
 def _carry_out(
     settings: Settings, clock: Clock, handle: _Handler, request: Request, body: Document
 ) -> Document:
     """Run a handler with its own connection, because each request runs in some thread."""
-    with closing(open_ledger(settings.data_directory / LEDGER_FILE, clock.now())) as connection:
+    with _open_ledger(settings, clock) as connection:
         call = _Call(
             connection=connection,
             settings=settings,
@@ -402,6 +572,12 @@ def _answer_http_error(_: Request, error: Exception) -> Response:
 def _answer_unexpected_error(_: Request, __: Exception) -> Response:
     # Starlette raises the error again after this answer, so that its traceback is in the log.
     return _make_http_error(HTTPStatus.INTERNAL_SERVER_ERROR, "the service has a fault")
+
+
+def _make_unauthorized_answer() -> Response:
+    answer = _make_http_error(HTTPStatus.UNAUTHORIZED, "a valid token is necessary")
+    answer.headers["WWW-Authenticate"] = "Bearer"
+    return answer
 
 
 def _make_http_error(status: int, message: str) -> Response:

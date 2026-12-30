@@ -155,6 +155,14 @@ _API_TOKENS_TABLE = """
     ) STRICT
 """
 
+# The browsers that are signed in to the website. A secret cannot be found from its hash.
+_BROWSER_SESSIONS_TABLE = """
+    CREATE TABLE browser_sessions (
+        secret_hash TEXT PRIMARY KEY,
+        ends_at INTEGER NOT NULL
+    ) STRICT
+"""
+
 _SCHEMA = (
     f"""
     CREATE TABLE ledger_meta (
@@ -267,6 +275,7 @@ _SCHEMA = (
     "CREATE INDEX batches_by_time ON batches (sent_at)",
     _TASKS_TABLE.format(more_columns=f", {_REQUEST_COLUMN}"),
     _API_TOKENS_TABLE,
+    _BROWSER_SESSIONS_TABLE,
 )
 
 # The statements that bring a ledger from each older version to the next one.
@@ -286,6 +295,7 @@ _UPGRADES = {
         f"ALTER TABLE ledger_meta ADD COLUMN {_SIGN_IN_ENDS_AT_COLUMN}",
         f"ALTER TABLE tasks ADD COLUMN {_REQUEST_COLUMN}",
         _API_TOKENS_TABLE,
+        _BROWSER_SESSIONS_TABLE,
     ),
 }
 

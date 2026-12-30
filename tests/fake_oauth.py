@@ -33,6 +33,8 @@ class _Session:
     """The tokens of one sign-in. Only the newest ones work."""
 
     key: str
+    scope: str
+    can_refresh: bool
     access_token: str = ""
     access_expires_at: datetime | None = None
     refresh_token: str = ""
@@ -61,6 +63,8 @@ class FakeOAuthServer:
         self.resource: dict[str, object] = {"authorization_servers": [self.issuer]}
         # Answers to the next forms by the last part of the address, in place of the right ones.
         self.answers: dict[str, httpx.Response] = {}
+        # The public files of clients, by their addresses.
+        self.client_files: dict[str, dict[str, Any]] = {}
         # Runs before each form is carried out, with the last part of its address.
         self.before_form: Callable[[str], object] = lambda name: None
         # The last parts of the addresses whose next answer is lost, after the form was carried out.
@@ -78,6 +82,11 @@ class FakeOAuthServer:
     def live_refresh_tokens(self) -> list[str]:
         """The refresh token of each session that has not ended."""
         return [session.refresh_token for session in self._sessions]
+
+    @property
+    def live_session_count(self) -> int:
+        """The number of sessions that have not ended, also those without a refresh token."""
+        return len(self._sessions)
 
     def end_all_sessions(self) -> None:
         """Do what happens when the user removes the program in Bluesky's settings."""
@@ -210,26 +219,50 @@ class FakeOAuthServer:
                 self._sessions = [
                     session
                     for session in self._sessions
-                    if (session.refresh_token, session.key) != (form["token"], key)
+                    if form["token"] not in (session.refresh_token, session.access_token)
+                    or session.key != key
                 ]
                 return httpx.Response(200)
         raise AssertionError(f"the fake does not serve {request.url}")
 
     def _accept_request(self, form: dict[str, str], key: str) -> httpx.Response:
-        client = urlsplit(form["client_id"])
-        assert f"{client.scheme}://{client.netloc}{client.path}" == "http://localhost"
-        declared = parse_qs(client.query, strict_parsing=True)
-        redirect = urlsplit(form["redirect_uri"])
-        # The server compares everything except the port.
-        if f"http://{redirect.hostname}{redirect.path}" not in declared["redirect_uri"]:
+        client = self._describe_client(form["client_id"])
+        redirect_uri = form["redirect_uri"]
+        if client["application_type"] == "native":
+            # The server compares everything except the port.
+            redirect = urlsplit(redirect_uri)
+            redirect_uri = f"{redirect.scheme}://{redirect.hostname}{redirect.path}"
+        if redirect_uri not in client["redirect_uris"]:
             return _refuse("invalid_request")
-        if not set(form["scope"].split()) <= set(declared["scope"][0].split()):
+        if not set(form["scope"].split()) <= set(client["scope"].split()):
             return _refuse("invalid_scope")
         assert form["response_type"] == "code"
         assert form["code_challenge_method"] == "S256"
         self._sign_ins.append(_SignIn(form=form, key=key))
         uri = f"urn:request:{len(self._sign_ins) - 1}"
         return httpx.Response(201, json={"request_uri": uri, "expires_in": 299})
+
+    def _describe_client(self, client_id: str) -> dict[str, Any]:
+        """Return the public file of a client, or what the server assumes about a local one."""
+        if client_id in self.client_files:
+            client = self.client_files[client_id]
+            assert client["client_id"] == client_id
+            assert client["dpop_bound_access_tokens"] is True
+            assert client["token_endpoint_auth_method"] == "none"
+            assert "code" in client["response_types"]
+            assert "authorization_code" in client["grant_types"]
+            assert all(uri.startswith("https://") for uri in client["redirect_uris"])
+            return client
+        parts = urlsplit(client_id)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == "http://localhost"
+        declared = parse_qs(parts.query, strict_parsing=True)
+        assert all(uri.startswith("http://127.0.0.1/") for uri in declared["redirect_uri"])
+        return {
+            "application_type": "native",
+            "redirect_uris": declared["redirect_uri"],
+            "scope": declared["scope"][0],
+            "grant_types": ["authorization_code", "refresh_token"],
+        }
 
     def _exchange_code(self, form: dict[str, str], key: str) -> httpx.Response:
         assert form["grant_type"] == "authorization_code"
@@ -248,7 +281,12 @@ class FakeOAuthServer:
             return _refuse("invalid_grant")
         sign_in.is_code_used = True
 
-        session = _Session(key=key)
+        client = self._describe_client(form["client_id"])
+        session = _Session(
+            key=key,
+            scope=sign_in.form["scope"],
+            can_refresh="refresh_token" in client["grant_types"],
+        )
         self._sessions.append(session)
         return self._issue_tokens(session)
 
@@ -272,11 +310,11 @@ class FakeOAuthServer:
         session.refresh_token = f"synthetic-refresh-{self._token_count}"
         tokens = {
             "access_token": session.access_token,
-            "refresh_token": session.refresh_token,
+            "refresh_token": session.refresh_token if session.can_refresh else None,
             "token_type": "DPoP",
             "expires_in": 3_599,
             "sub": self.bluesky.did,
-            "scope": "atproto repo:app.bsky.graph.block",
+            "scope": session.scope,
         }
         return httpx.Response(200, json=_change(tokens, self.token_changes))
 

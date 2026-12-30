@@ -9,6 +9,7 @@ A client with this ID needs no public file, but its sessions last two weeks at m
 """
 
 import secrets
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -21,6 +22,7 @@ from bluesky_blocker.repository import BLOCK_COLLECTION
 from bluesky_blocker.xrpc import (
     RejectedError,
     XrpcClient,
+    XrpcError,
     XrpcResult,
     is_https_origin,
     is_https_url,
@@ -31,14 +33,38 @@ from bluesky_blocker.xrpc import (
 # makes it unlikely that another program answers, and reads the code.
 CALLBACK = "http://127.0.0.1:18472/callback"
 
+# This one only proves who the user is.
+IDENTITY_SCOPE = "atproto"
 _BLOCK_PERMISSION = f"repo:{BLOCK_COLLECTION}"
-_SCOPE = f"atproto {_BLOCK_PERMISSION}"
-_CLIENT_ID = "http://localhost?" + urlencode(
-    {"redirect_uri": "http://127.0.0.1/callback", "scope": _SCOPE}, quote_via=quote
-)
 # Bluesky does not say when a session ends. This is SESSION_LIFETIME in its oauth-provider
 # package, for a client without a key of its own.
 _SESSION_LIFETIME = timedelta(weeks=2)
+
+
+@dataclass(frozen=True, kw_only=True)
+class OAuthClient:
+    """How this program shows itself to Bluesky, and what it asks for.
+
+    `redirect_uri` is the address to which the browser goes after the sign-in.
+    """
+
+    client_id: str
+    redirect_uri: str
+    scope: str
+
+
+def make_local_client(redirect_uri: str, scope: str) -> OAuthClient:
+    """Return a client that needs no public file, but only works with an address on 127.0.0.1."""
+    parts = urlsplit(redirect_uri)
+    declared_uri = f"{parts.scheme}://{parts.hostname}{parts.path}"
+    query = urlencode({"redirect_uri": declared_uri, "scope": scope}, quote_via=quote)
+    return OAuthClient(
+        client_id=f"http://localhost?{query}", redirect_uri=redirect_uri, scope=scope
+    )
+
+
+# The client that can block. Its tokens never leave this computer.
+_WRITING_CLIENT = make_local_client(CALLBACK, f"{IDENTITY_SCOPE} {_BLOCK_PERMISSION}")
 
 
 class SignInError(Exception):
@@ -104,6 +130,7 @@ class PendingSignIn:
     """A sign-in that waits for the user, who has to open `link`."""
 
     account: Account
+    client: OAuthClient
     link: str
     server: "_Server" = field(repr=False)
     key: SessionKey = field(repr=False)
@@ -122,7 +149,13 @@ class _Server:
     revocation_url: str
 
 
-def start_sign_in(client: XrpcClient, clock: Clock, account: Account, pds: str) -> PendingSignIn:
+def start_sign_in(
+    client: XrpcClient,
+    clock: Clock,
+    account: Account,
+    pds: str,
+    oauth_client: OAuthClient = _WRITING_CLIENT,
+) -> PendingSignIn:
     """Ask Bluesky for a sign-in, and return the link that the user has to open.
 
     Raises XrpcError if a request fails, and SignInError if the PDS has no usable OAuth server.
@@ -132,10 +165,10 @@ def start_sign_in(client: XrpcClient, clock: Clock, account: Account, pds: str) 
     verifier = secrets.token_urlsafe(48)
     state = secrets.token_urlsafe(24)
     request = {
-        "client_id": _CLIENT_ID,
+        "client_id": oauth_client.client_id,
         "response_type": "code",
-        "redirect_uri": CALLBACK,
-        "scope": _SCOPE,
+        "redirect_uri": oauth_client.redirect_uri,
+        "scope": oauth_client.scope,
         "state": state,
         "code_challenge": encode_base64url(sha256(verifier.encode("ascii")).digest()),
         "code_challenge_method": "S256",
@@ -145,9 +178,12 @@ def start_sign_in(client: XrpcClient, clock: Clock, account: Account, pds: str) 
     request_uri = answer.body.get("request_uri")
     if not isinstance(request_uri, str):
         raise SignInError(f"{server.issuer} did not accept the sign-in")
-    query = urlencode({"client_id": _CLIENT_ID, "request_uri": request_uri}, quote_via=quote)
+    query = urlencode(
+        {"client_id": oauth_client.client_id, "request_uri": request_uri}, quote_via=quote
+    )
     return PendingSignIn(
         account=account,
+        client=oauth_client,
         link=f"{server.page_url}?{query}",
         server=server,
         key=key,
@@ -163,8 +199,9 @@ def read_code(pending: PendingSignIn, address: str) -> str:
     refused the sign-in.
     """
     address = address.strip().strip("'\"<>").strip()
-    if not address.startswith(f"{CALLBACK}?"):
-        raise WrongAddressError(f"that is not the whole address, which starts with {CALLBACK}?")
+    beginning = f"{pending.client.redirect_uri}?"
+    if not address.startswith(beginning):
+        raise WrongAddressError(f"that is not the whole address, which starts with {beginning}")
     values = parse_qs(urlsplit(address).query)
     # An address without a state was cut off, or is not from Bluesky.
     states, issuers = values.get("state", []), values.get("iss", [])
@@ -194,20 +231,7 @@ def finish_sign_in(
     """
     # The session can only start later than this, so it never seems to last longer than it does.
     now = clock.now()
-    request = {
-        "client_id": _CLIENT_ID,
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": CALLBACK,
-        "code_verifier": pending.verifier,
-    }
-    try:
-        answer = _post(client, clock, pending.server.token_url, request, pending.key).body
-    except RejectedError as error:
-        if error.name != "invalid_grant":
-            raise
-        raise SignInError("Bluesky refused the code, because it is too old or was used") from error
-
+    answer = _exchange_code(client, clock, pending, code)
     session = OAuthSession(
         account=pending.account,
         issuer=pending.server.issuer,
@@ -222,6 +246,44 @@ def finish_sign_in(
     return session
 
 
+def confirm_identity(client: XrpcClient, clock: Clock, pending: PendingSignIn, code: str) -> None:
+    """Exchange the code only to learn who signed in, and end the session at once.
+
+    Raises SignInError if the code is refused, or if it was not the account of `pending`. Raises
+    XrpcError if the exchange fails.
+    """
+    answer = _exchange_code(client, clock, pending, code)
+    # Ending the session with either token ends it for both.
+    token = answer.get("refresh_token") or answer.get("access_token")
+    if is_token(token):
+        # Nobody has the token after this, so a failure does not matter.
+        with suppress(XrpcError):
+            _revoke_token(client, clock, pending.server, pending.client, token, pending.key)
+    scope = answer.get("scope")
+    if not isinstance(scope, str) or IDENTITY_SCOPE not in scope.split():
+        raise SignInError("Bluesky did not confirm who signed in")
+    if answer.get("sub") != pending.account.did:
+        raise SignInError("the sign-in was for another account")
+
+
+def _exchange_code(
+    client: XrpcClient, clock: Clock, pending: PendingSignIn, code: str
+) -> dict[str, Any]:
+    request = {
+        "client_id": pending.client.client_id,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": pending.client.redirect_uri,
+        "code_verifier": pending.verifier,
+    }
+    try:
+        return _post(client, clock, pending.server.token_url, request, pending.key).body
+    except RejectedError as error:
+        if error.name != "invalid_grant":
+            raise
+        raise SignInError("Bluesky refused the code, because it is too old or was used") from error
+
+
 def refresh_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> OAuthSession:
     """Get new tokens for a session. The old ones must not be used again, whatever happens.
 
@@ -234,7 +296,7 @@ def refresh_session(client: XrpcClient, clock: Clock, session: OAuthSession) -> 
     server = _fetch_server(client, session.issuer)
     now = clock.now()
     request = {
-        "client_id": _CLIENT_ID,
+        "client_id": _WRITING_CLIENT.client_id,
         "grant_type": "refresh_token",
         "refresh_token": session.refresh_token,
     }
@@ -295,8 +357,19 @@ def _read_tokens(answer: dict[str, Any], requested_at: datetime) -> _Tokens:
 
 
 def _revoke(client: XrpcClient, clock: Clock, server: _Server, session: OAuthSession) -> None:
-    request = {"client_id": _CLIENT_ID, "token": session.refresh_token}
-    _post(client, clock, server.revocation_url, request, session.key)
+    _revoke_token(client, clock, server, _WRITING_CLIENT, session.refresh_token, session.key)
+
+
+def _revoke_token(
+    client: XrpcClient,
+    clock: Clock,
+    server: _Server,
+    oauth_client: OAuthClient,
+    token: str,
+    key: SessionKey,
+) -> None:
+    request = {"client_id": oauth_client.client_id, "token": token}
+    _post(client, clock, server.revocation_url, request, key)
 
 
 def _find_issuer(client: XrpcClient, pds: str) -> str:

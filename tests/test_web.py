@@ -35,6 +35,7 @@ from bluesky_blocker.session_file import SESSION_DIRECTORY, SessionFile
 from bluesky_blocker.shown_sign_in import show_sign_in
 from bluesky_blocker.web import HEALTH_PATH, make_app
 from bluesky_blocker.worker import LEDGER_FILE, Worker
+from bluesky_blocker.xrpc import XrpcClient
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 ALICE = "did:plc:alice"
@@ -45,13 +46,19 @@ POST_URI = "at://did:plc:author/app.bsky.feed.post/3aaaaaaaaaaaa"
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
 
+def refuse(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"there must be no request to {request.url}")
+
+
 class Api:
     """The service of one data directory, and a program with a token."""
 
     def __init__(self, directory: Path, clock: FakeClock) -> None:
         self.directory = directory
         self.clock = clock
-        self.app = make_app(read_settings({DATA_DIRECTORY_VARIABLE: str(directory)}), clock)
+        settings = read_settings({DATA_DIRECTORY_VARIABLE: str(directory)})
+        # Without browsers, the service has nothing to ask Bluesky for.
+        self.app = make_app(settings, None, XrpcClient(clock, httpx.MockTransport(refuse)), clock)
         with closing(open_ledger(directory / LEDGER_FILE, clock.time)) as connection:
             self.token = create_token(connection, "bot", clock.time)
 

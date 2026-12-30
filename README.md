@@ -154,7 +154,9 @@ with `items`, because another program can also give several blocks one time.
 | `task [TASK]` | Show the result of a command that ran with `--background`, or list the newest tasks |
 | `rebuild [--created-at TIME]` | Get lost blocks back into their job, or list what is lost |
 | `create-token NAME`, `tokens`, `revoke-token NAME` | Choose which programs can use the HTTP API |
-| `web` | Answer the HTTP API |
+| `web` | Run the website, which answers the HTTP API |
+| `client-metadata` | Print the public file that the website needs at Bluesky |
+| `sign-out-browsers` | Sign out every browser from the website |
 | `worker` | Carry out the started jobs |
 | `healthcheck` | Exit with 0 if the worker has checked in within the last 5 minutes |
 
@@ -268,9 +270,42 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
   `wrong_method`, `body_too_large`, and `internal_error`.
 - A token can do everything that the API can. The ledger stores only a hash of it. A restored copy of
   the ledger accepts the tokens that it had then, so revoke the old ones again.
-- The service never sends a request to Bluesky, and needs neither the sign-in nor its directory
-  `oauth`. It has no encryption of its own. Put a proxy with HTTPS in front of it before other
-  computers use it.
+- The service needs neither the right to block nor the directory `oauth`, which has the tokens for
+  it. It has no encryption of its own. Put a proxy with HTTPS in front of it before other computers
+  use it.
+
+### Website
+
+Only the start of the website is there: a browser can sign in and out, and can then use the HTTP API.
+
+A browser signs in with Bluesky, and only the account of the ledger may come in. Bluesky tells the
+website who the user is, and nothing else. The website cannot read or change the account with that
+sign-in, and never sees a password. The right to block comes from the command `sign-in`, as before.
+
+To try it on one computer, without HTTPS, open `http://127.0.0.1:8080` after this:
+
+```sh
+BLUESKY_BLOCKER_WEB_ORIGIN=http://127.0.0.1:8080 bluesky-blocker web
+```
+
+For other devices, the website needs a name with HTTPS and a public file:
+
+1. Set these variables for `web`:
+
+   | Variable | Meaning |
+   | --- | --- |
+   | `BLUESKY_BLOCKER_WEB_ORIGIN` | The address of the website, such as `https://blocker.example.com`. Bluesky does not have to reach it, but it refuses names that end in `.local` or `.test` |
+   | `BLUESKY_BLOCKER_WEB_CLIENT_ID` | The address of the public file, which can be on any other server |
+
+2. Run `bluesky-blocker client-metadata` with the same variables, and publish its output at the
+   second address. Bluesky must get it with the status 200, the type `application/json`, and no
+   redirect. The file has no secret, but it shows the name of the website to everybody.
+3. Let the proxy pass the `Host` header on unchanged.
+
+A browser stays signed in for 30 days. `sign-out-browsers` ends that for every browser, such as after
+the loss of a phone. A request with a cookie is refused if it has another host than the website
+(`wrong_host`), or if it would change something and does not come from the website itself
+(`wrong_origin`). A request with a token needs neither.
 
 A Python program can call the package instead. `operations.py` has the requests, and `tasks.py`
 adds them and reads their results.

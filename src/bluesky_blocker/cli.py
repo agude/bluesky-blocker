@@ -17,9 +17,16 @@ from bluesky_blocker import __version__
 from bluesky_blocker.account_access import AccountAccess
 from bluesky_blocker.account_connection import connect_account, disconnect_account
 from bluesky_blocker.api_tokens import create_token, list_tokens, revoke_token
+from bluesky_blocker.browser_access import describe_identity_client, end_all_sessions
 from bluesky_blocker.candidates import CandidatesError, normalize_account
 from bluesky_blocker.clock import Clock, SystemClock
-from bluesky_blocker.config import Settings, SettingsError, read_settings
+from bluesky_blocker.config import (
+    WEB_ORIGIN_VARIABLE,
+    Settings,
+    SettingsError,
+    read_settings,
+    read_web_settings,
+)
 from bluesky_blocker.documents import (
     Document,
     make_account_document,
@@ -115,6 +122,7 @@ class _Session:
 
     connection: sqlite3.Connection
     settings: Settings
+    environment: Mapping[str, str]
     client: XrpcClient
     clock: Clock
 
@@ -194,7 +202,13 @@ def run(
         settings = read_settings(environment)
         ledger_path = settings.data_directory / LEDGER_FILE
         with closing(open_ledger(ledger_path, clock.now())) as connection:
-            session = _Session(connection=connection, settings=settings, client=client, clock=clock)
+            session = _Session(
+                connection=connection,
+                settings=settings,
+                environment=environment,
+                client=client,
+                clock=clock,
+            )
             command: Callable[[argparse.Namespace, _Session], int] = arguments.handle_command
             return command(arguments, session)
     except KeyboardInterrupt:
@@ -222,13 +236,14 @@ def _run_worker(environment: Mapping[str, str]) -> int:
 def _run_web(arguments: argparse.Namespace, environment: Mapping[str, str]) -> int:
     try:
         settings = read_settings(environment)
+        web_settings = read_web_settings(environment)
         try:
             from bluesky_blocker.web import run_web
         except ModuleNotFoundError as error:
             raise WebNotInstalledError(
                 f"{error.name} is missing. Install the package as bluesky-blocker[web]"
             ) from error
-        run_web(settings, arguments.host, arguments.port)
+        run_web(settings, web_settings, arguments.host, arguments.port)
     except KeyboardInterrupt:
         return 130
     except USER_ERRORS as error:
@@ -833,11 +848,35 @@ def _run_revoke_token(arguments: argparse.Namespace, session: _Session) -> int:
 
 
 def _add_web_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    web = commands.add_parser("web", help="answer the HTTP API, until the process is stopped")
+    metadata = commands.add_parser(
+        "client-metadata", help="print the public file that the website needs at Bluesky"
+    )
+    metadata.set_defaults(handle_command=_run_client_metadata)
+    sign_out = commands.add_parser(
+        "sign-out-browsers", help="sign out every browser from the website"
+    )
+    sign_out.set_defaults(handle_command=_run_sign_out_browsers)
+    web = commands.add_parser("web", help="run the website, until the process is stopped")
     web.add_argument(
         "--host", default="127.0.0.1", help="the address to listen on (default: this computer only)"
     )
     web.add_argument("--port", type=int, default=8080, help="the port to listen on (default: 8080)")
+
+
+def _run_client_metadata(arguments: argparse.Namespace, session: _Session) -> int:
+    web_settings = read_web_settings(session.environment)
+    if web_settings is None or web_settings.is_local:
+        raise SettingsError(f"{WEB_ORIGIN_VARIABLE} is not the https address of a website")
+    document = describe_identity_client(web_settings)
+    _print_result(arguments, json.dumps(document, indent=2), document)
+    return 0
+
+
+def _run_sign_out_browsers(arguments: argparse.Namespace, session: _Session) -> int:
+    count = end_all_sessions(session.connection, session.clock.now())
+    browsers = count_words(count, "browser", "browsers")
+    _print_result(arguments, f"Signed out {browsers}.", {"browser_count": count})
+    return 0
 
 
 def _account_access(session: _Session) -> AccountAccess:
