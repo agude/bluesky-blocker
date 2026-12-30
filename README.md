@@ -73,7 +73,8 @@ bluesky-blocker status
 A preview leaves out your own account, the accounts that you follow or already block, handles
 that nobody has, and, for a candidates file, the authors of the target posts. `select` puts an
 account back into a job, except your own, those that you already block, and handles that nobody
-has.
+has. To undo a `deselect`, use `clear-choice` and not `select`: a selected account is blocked even if
+you follow it before the job starts.
 
 `collect` makes the same preview from the address of a page on bsky.app:
 
@@ -142,8 +143,9 @@ with `items`, because another program can also give several blocks one time.
 | `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
 | `preview --dids FILE` | The same for a plain list of DIDs or handles |
 | `collect URL` | The same for the `--likers` and `--reposters` of a post, the `--followers` of a profile, or the `--members` of a list |
-| `items JOB [--excluded REASON]` | List the accounts of a job |
-| `select JOB ACCOUNT`, `deselect JOB ACCOUNT` | Change a preview |
+| `items JOB` | List the accounts of a job, or only those with an `--excluded` reason, a `--status`, or `--followed` |
+| `select JOB ACCOUNT...`, `deselect JOB ACCOUNT...` | Put accounts into a preview, or leave them out |
+| `clear-choice JOB ACCOUNT...` | Undo `select` or `deselect` |
 | `start JOB --expect N` | Queue a preview of a block job or of a revert |
 | `status [JOB]` | Show the progress, the estimated end, and the worker's last problem |
 | `cancel JOB` | Stop a job. The blocks that it has made stay |
@@ -201,6 +203,10 @@ Decide by the `name`, because the wording of the message can change:
 | `bluesky_unavailable` | Bluesky did not give a usable answer |
 
 If the exit status is 2, standard output is empty.
+
+`items` lists every account of a job at once. To read a large job in parts, add `--limit N`, and then
+pass the `next_cursor` of each part to `--after`, until it is null. `select`, `deselect`, and
+`clear-choice` change all of the accounts that they name, or none if the job lacks one of them.
 
 `preview`, `collect`, `start`, `resume`, and `revert` read all of your follows and blocks. A caller
 that cannot wait for that, such as a web server, adds `--background`. The command then returns at

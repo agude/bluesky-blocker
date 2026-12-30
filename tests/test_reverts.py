@@ -37,7 +37,7 @@ from bluesky_blocker.jobs import (
     preview_accounts,
     preview_candidates,
     resume_job,
-    set_choice,
+    set_choices,
     start_job,
 )
 from bluesky_blocker.ledger import BatchOutcome, bind_owner, open_ledger
@@ -424,7 +424,7 @@ def test_resumed_revert_rechecks_its_target(ledger: sqlite3.Connection) -> None:
 def test_deselected_account_never_receives_a_record(ledger: sqlite3.Connection) -> None:
     target_job = block(ledger, ALICE)
     other_job = preview(ledger, ALICE)
-    set_choice(ledger, other_job, ALICE, Choice.DESELECTED)
+    set_choices(ledger, other_job, {ALICE}, Choice.DESELECTED)
     start_job(ledger, other_job, make_lists(), NOW, expected_count=0)
 
     revert_job = revert(ledger, target_job)

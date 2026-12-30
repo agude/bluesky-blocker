@@ -160,7 +160,11 @@ def test_older_ledger_is_upgraded_and_keeps_its_rows(
         connection.executescript((FIXTURES / f"ledger-v{version}.sql").read_text(encoding="utf-8"))
         connection.execute("ATTACH ? AS filled", (str(path),))
         for table in tables:
-            connection.execute(f"INSERT INTO {table} SELECT * FROM filled.{table}")
+            old_table = connection.execute(f"SELECT * FROM {table}")
+            columns = ", ".join(column for column, *_ in old_table.description)
+            connection.execute(
+                f"INSERT INTO {table} ({columns}) SELECT {columns} FROM filled.{table}"
+            )
         connection.commit()
 
     with closing(open_ledger(old_path, NOW)) as upgraded:
@@ -173,6 +177,24 @@ def test_older_ledger_is_upgraded_and_keeps_its_rows(
 
     with closing(open_ledger(old_path, NOW)) as reopened:
         assert read_schema(reopened) == read_schema(filled_ledger)
+
+
+def test_upgraded_preview_knows_why_it_left_accounts_out(tmp_path: Path) -> None:
+    """A choice that is taken back after the upgrade must not block a followed account."""
+    old_path = tmp_path / "old.db"
+    preview_row = BLOCK_JOB_ROW | {"status": "preview", "started_at": None}
+    with closing(sqlite3.connect(old_path)) as connection:
+        connection.executescript((FIXTURES / "ledger-v2.sql").read_text(encoding="utf-8"))
+        add_row(connection, "jobs", preview_row)
+        for did, reason in ((ALICE, "following"), (BOB, "already_blocked"), (OWNER, "self")):
+            row = {"subject_did": did, "status": "skipped", "exclusion": reason}
+            add_row(connection, "items", CREATE_ROW | row)
+        connection.commit()
+
+    with closing(open_ledger(old_path, NOW)) as upgraded:
+        rows = upgraded.execute("SELECT is_followed, is_blocked FROM items ORDER BY id").fetchall()
+
+    assert rows == [(1, 0), (0, 1), (0, 0)]
 
 
 @pytest.mark.parametrize("outer_fails", [False, True])

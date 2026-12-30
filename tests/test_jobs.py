@@ -17,6 +17,7 @@ from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.jobs import (
     AccountLists,
+    ItemFilter,
     JobError,
     JobStateError,
     JobTooLargeError,
@@ -33,12 +34,13 @@ from bluesky_blocker.jobs import (
     preview_accounts,
     preview_candidates,
     read_action,
+    read_item_page,
     resume_job,
-    set_choice,
+    set_choices,
     start_job,
     summarize_job,
 )
-from bluesky_blocker.ledger import JobAction, bind_owner, open_ledger, transaction
+from bluesky_blocker.ledger import ItemStatus, JobAction, bind_owner, open_ledger, transaction
 from bluesky_blocker.reverts import preview_revert
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "candidates-v1.json"
@@ -182,8 +184,8 @@ def test_choice_survives_reclassification(ledger: sqlite3.Connection) -> None:
     job_id = preview_dids(ledger, ALICE, BOB, lists=lists)
     assert read_outcomes(ledger, job_id) == {ALICE: "following", BOB: "pending"}
 
-    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
-    set_choice(ledger, job_id, BOB, Choice.DESELECTED)
+    set_choices(ledger, job_id, {ALICE}, Choice.SELECTED)
+    set_choices(ledger, job_id, {BOB}, Choice.DESELECTED)
     chosen = {ALICE: "pending", BOB: "deselected"}
     assert read_outcomes(ledger, job_id) == chosen
 
@@ -203,7 +205,7 @@ def test_choice_is_refused_after_start(
     ledger.execute("UPDATE jobs SET status = ?, started_at = ?", (status, started_at))
 
     with pytest.raises(JobStateError, match=status):
-        set_choice(ledger, job_id, ALICE, Choice.DESELECTED)
+        set_choices(ledger, job_id, {ALICE}, Choice.DESELECTED)
 
     assert read_outcomes(ledger, job_id) == {ALICE: "pending"}
 
@@ -274,18 +276,112 @@ def test_choice_reports_an_unknown_job_or_account(ledger: sqlite3.Connection) ->
     preview_dids(ledger, BOB)
 
     with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
-        set_choice(ledger, UNKNOWN_JOB, ALICE, Choice.SELECTED)
+        set_choices(ledger, UNKNOWN_JOB, {ALICE}, Choice.SELECTED)
     with pytest.raises(UnknownAccountError, match=BOB):
-        set_choice(ledger, job_id, BOB, Choice.SELECTED)
+        set_choices(ledger, job_id, {BOB}, Choice.SELECTED)
 
 
 def test_selecting_does_not_override_self_or_already_blocked(ledger: sqlite3.Connection) -> None:
     job_id = preview_dids(ledger, OWNER, ALICE, lists=make_lists(blocks={FIRST_KEY: ALICE}))
 
     for did in (OWNER, ALICE):
-        set_choice(ledger, job_id, did, Choice.SELECTED)
+        set_choices(ledger, job_id, {did}, Choice.SELECTED)
 
     assert read_outcomes(ledger, job_id) == {OWNER: "self", ALICE: "already_blocked"}
+
+
+@pytest.mark.parametrize("first_choice", [Choice.SELECTED, Choice.DESELECTED])
+def test_choice_that_is_taken_back_leaves_no_trace(
+    ledger: sqlite3.Connection, first_choice: Choice
+) -> None:
+    """Otherwise, a followed account would stay in the job after two clicks."""
+    fixture = read_fixture()
+    candidates = Candidates(
+        rule=fixture.rule,
+        target_author_dids=frozenset({ALICE}),
+        posts=fixture.posts,
+        accounts=fixture.accounts,
+    )
+    lists = make_lists(followed={BOB}, blocks={FIRST_KEY: CAROL})
+    job_id = preview_candidates(ledger, candidates, lists, NOW).job_id
+    before = list_items(ledger, job_id)
+    assert read_outcomes(ledger, job_id) == {
+        ALICE: "target_author",
+        BOB: "following",
+        CAROL: "already_blocked",
+        DAVE: "pending",
+    }
+    everybody = {ALICE, BOB, CAROL, DAVE}
+
+    changed = set_choices(ledger, job_id, everybody, first_choice)
+    assert changed.accounts_to_block == (3 if first_choice == Choice.SELECTED else 0)
+    summary = set_choices(ledger, job_id, everybody, None)
+
+    assert summary.accounts_to_block == 1
+    assert list_items(ledger, job_id) == before
+
+
+def test_choice_for_many_accounts_is_made_for_all_or_none(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL)
+    other_job = preview_dids(ledger, ALICE, DAVE)
+
+    with pytest.raises(UnknownAccountError, match=DAVE):
+        set_choices(ledger, job_id, {ALICE, DAVE}, Choice.DESELECTED)
+    assert read_outcomes(ledger, job_id) == {ALICE: "pending", BOB: "pending", CAROL: "pending"}
+
+    summary = set_choices(ledger, job_id, {ALICE, CAROL}, Choice.DESELECTED)
+
+    assert (summary.job_id, summary.accounts_to_block) == (job_id, 1)
+    assert summary.excluded[Exclusion.DESELECTED] == 2
+    assert read_outcomes(ledger, other_job) == {ALICE: "pending", DAVE: "pending"}
+    start(ledger, job_id, expected_count=1)
+
+
+def test_choice_is_refused_for_a_revert(ledger: sqlite3.Connection) -> None:
+    block_job = preview_dids(ledger, ALICE)
+    start(ledger, block_job)
+    cancel(ledger, block_job)
+    revert_job = preview_revert(ledger, block_job, make_lists(), NOW, listing_began_at=NOW).job_id
+
+    with pytest.raises(JobError, match="revert"):
+        set_choices(ledger, revert_job, set(), Choice.DESELECTED)
+
+
+def test_accounts_are_read_in_pages(ledger: sqlite3.Connection) -> None:
+    dids = [f"did:web:account-{n}.example" for n in range(5)]
+    job_id = preview_dids(ledger, *dids)
+    preview_dids(ledger, *dids)
+
+    pages: list[list[str | None]] = []
+    cursor = 0
+    while True:
+        page = read_item_page(ledger, job_id, ItemFilter(), cursor=cursor, limit=2)
+        pages.append([item.did for item in page.items])
+        # An account that leaves the list must not shift the ones after it.
+        set_choices(ledger, job_id, {dids[0]}, Choice.DESELECTED)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+
+    assert pages == [dids[0:2], dids[2:4], dids[4:]]
+    pending = ItemFilter(status=ItemStatus.PENDING)
+    assert read_item_page(ledger, job_id, pending, limit=4).next_cursor is None
+    assert read_item_page(ledger, job_id, pending, limit=3).next_cursor is not None
+
+
+def test_accounts_are_read_by_status_reason_or_follow(ledger: sqlite3.Connection) -> None:
+    lists = make_lists(followed={ALICE, BOB}, blocks={FIRST_KEY: CAROL})
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL, DAVE, lists=lists)
+    set_choices(ledger, job_id, {ALICE}, Choice.SELECTED)
+
+    def read(item_filter: ItemFilter) -> list[str | None]:
+        return [item.did for item in read_item_page(ledger, job_id, item_filter).items]
+
+    assert read(ItemFilter(status=ItemStatus.PENDING)) == [ALICE, DAVE]
+    assert read(ItemFilter(exclusion=Exclusion.ALREADY_BLOCKED)) == [CAROL]
+    assert read(ItemFilter(is_followed=True)) == [ALICE, BOB]
+    assert read(ItemFilter(is_followed=True, status=ItemStatus.SKIPPED)) == [BOB]
+    assert read(ItemFilter(is_followed=False)) == [CAROL, DAVE]
 
 
 def test_accounts_are_classified_again_in_both_directions(ledger: sqlite3.Connection) -> None:
@@ -456,7 +552,7 @@ def test_excluding_never_returns_an_item_to_pending(ledger: sqlite3.Connection) 
 def test_excluding_keeps_a_selected_account(ledger: sqlite3.Connection) -> None:
     lists = make_lists(followed={ALICE})
     job_id = preview_dids(ledger, ALICE, lists=lists)
-    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
+    set_choices(ledger, job_id, {ALICE}, Choice.SELECTED)
     start(ledger, job_id, lists=lists)
 
     exclude_again(ledger, lists)
@@ -502,9 +598,9 @@ def test_summary_counts_accounts_by_outcome(ledger: sqlite3.Connection) -> None:
 def test_summary_lists_followed_accounts_that_were_selected(ledger: sqlite3.Connection) -> None:
     followed = {ALICE, BOB, TARGET}
     job_id = preview_dids(ledger, ALICE, BOB, CAROL, lists=make_lists(followed=followed))
-    set_choice(ledger, job_id, ALICE, Choice.SELECTED)
+    set_choices(ledger, job_id, {ALICE}, Choice.SELECTED)
 
-    summary = summarize_job(ledger, job_id, followed)
+    summary = summarize_job(ledger, job_id)
 
     assert [(item.did, item.status) for item in summary.followed] == [
         (ALICE, "pending"),

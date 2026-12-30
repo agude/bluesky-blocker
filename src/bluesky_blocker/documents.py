@@ -7,7 +7,7 @@ A program relies on these names, so add members, but do not rename or remove any
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from bluesky_blocker.jobs import JobItem, JobSummary
+from bluesky_blocker.jobs import ItemPage, JobItem, JobSummary
 from bluesky_blocker.ledger import JobAction, JobStatus
 from bluesky_blocker.oauth import Account, OAuthSession
 from bluesky_blocker.operations import Outcome, QueuedJob, Request, RevertRequest
@@ -49,9 +49,14 @@ def make_outcome_document(request: Request, outcome: Outcome) -> Document:
             }
 
 
-def make_items_document(job_id: int, items: Iterable[JobItem]) -> Document:
-    """Describe the accounts of a job."""
-    return {"job_id": job_id, "items": _make_items(items)}
+def make_items_document(job_id: int, page: ItemPage) -> Document:
+    """Describe some or all accounts of a job. `next_cursor` is null at the end."""
+    return {"job_id": job_id, "items": _make_items(page.items), "next_cursor": page.next_cursor}
+
+
+def make_count_document(summary: JobSummary) -> Document:
+    """Describe the size of a preview after a choice."""
+    return {"job_id": summary.job_id, "accounts_to_block": summary.accounts_to_block}
 
 
 def make_report_document(
@@ -117,6 +122,7 @@ def _make_items(items: Iterable[JobItem]) -> list[Document]:
             "status": item.status,
             "exclusion": item.exclusion,
             "choice": item.choice,
+            "is_followed": item.is_followed,
         }
         for item in items
     ]

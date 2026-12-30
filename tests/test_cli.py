@@ -374,7 +374,7 @@ def _job_status(data_directory: Path, job_id: int) -> str:
 
 def _accounts_to_block(data_directory: Path, job_id: int) -> int:
     with closing(open_ledger(data_directory / LEDGER_FILE, START)) as connection:
-        return summarize_job(connection, job_id, frozenset()).accounts_to_block
+        return summarize_job(connection, job_id).accounts_to_block
 
 
 def _preview_dids(tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, *dids: str) -> None:
@@ -424,6 +424,45 @@ def test_items_can_show_one_reason_only(
     assert _command(tmp_path, bluesky, clock, "items", "1", "--excluded", "following") == 0
 
     assert capsys.readouterr().out == f"{BOB}\t-\tskipped\tfollowing\n"
+
+
+def test_items_can_be_read_in_parts(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bluesky.follow(BOB)
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB, CAROL)
+    pending = ("items", "1", "--status", "pending", "--limit", "1")
+    capsys.readouterr()
+
+    first = _json_command(tmp_path, bluesky, clock, capsys, *pending)
+    after = ("--after", str(first["next_cursor"]))
+    second = _json_command(tmp_path, bluesky, clock, capsys, *pending, *after)
+    followed = _json_command(tmp_path, bluesky, clock, capsys, "items", "1", "--followed")
+    assert _command(tmp_path, bluesky, clock, *pending) == 0
+
+    assert [item["did"] for item in first["items"]] == [ALICE]
+    assert [item["did"] for item in second["items"]] == [CAROL]
+    assert second["next_cursor"] is None
+    assert [item["did"] for item in followed["items"]] == [BOB]
+    # A person sees that the list goes on.
+    assert after[1] in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _command(tmp_path, bluesky, clock, "items", "1", "--limit", "0")
+
+
+def test_choices_of_several_accounts_can_be_taken_back(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bluesky.follow(BOB)
+    _preview_dids(tmp_path, bluesky, clock, ALICE, BOB, CAROL)
+
+    def change(command: str, *dids: str) -> Any:
+        result = _json_command(tmp_path, bluesky, clock, capsys, command, "1", *dids)
+        return result["accounts_to_block"]
+
+    assert change("deselect", ALICE, CAROL) == 0
+    assert change("select", BOB) == 1
+    assert change("clear-choice", ALICE, BOB, CAROL) == 2
 
 
 def test_deselect_prints_the_new_count(
@@ -923,6 +962,7 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "status": "skipped",
         "exclusion": "following",
         "choice": None,
+        "is_followed": True,
     }
     assert preview["excluded"].pop("following") == 1
     assert set(preview["excluded"].values()) == {0}
@@ -935,7 +975,11 @@ def test_a_program_can_block_and_revert_without_reading_prose(
         "followed": [carol],
     }
     job = str(preview["job_id"])
-    assert command("items", job, "--excluded", "following") == {"job_id": 1, "items": [carol]}
+    assert command("items", job, "--excluded", "following") == {
+        "job_id": 1,
+        "items": [carol],
+        "next_cursor": None,
+    }
     assert command("deselect", job, BOB) == {"job_id": 1, "accounts_to_block": 1}
     assert command("select", job, BOB) == {"job_id": 1, "accounts_to_block": 2}
     queued = {"job_id": 1, "action": "block", "status": "queued"}

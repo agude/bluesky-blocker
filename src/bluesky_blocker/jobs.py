@@ -87,6 +87,24 @@ class JobItem:
     status: ItemStatus
     exclusion: Exclusion | None
     choice: Choice | None
+    is_followed: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ItemFilter:
+    """The accounts of a job to list. None stands for any value."""
+
+    status: ItemStatus | None = None
+    exclusion: Exclusion | None = None
+    is_followed: bool | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ItemPage:
+    """Some accounts of a job. Without `next_cursor`, there are no more."""
+
+    items: tuple[JobItem, ...]
+    next_cursor: int | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -123,7 +141,7 @@ def preview_candidates(
         if include_followed:
             _select_followed(connection, job_id, lists.followed_dids)
         classify_items(connection, job_id, lists)
-        return summarize_job(connection, job_id, lists.followed_dids)
+        return summarize_job(connection, job_id)
 
 
 def preview_accounts(
@@ -144,7 +162,7 @@ def preview_accounts(
         if include_followed:
             _select_followed(connection, job_id, lists.followed_dids)
         classify_items(connection, job_id, lists)
-        return summarize_job(connection, job_id, lists.followed_dids)
+        return summarize_job(connection, job_id)
 
 
 def classify_items(connection: sqlite3.Connection, job_id: int, lists: AccountLists) -> None:
@@ -185,10 +203,8 @@ def apply_new_exclusions(
         _classify(connection, job_id, lists, can_return_to_pending=False)
 
 
-def summarize_job(
-    connection: sqlite3.Connection, job_id: int, followed_dids: AbstractSet[str]
-) -> JobSummary:
-    """Count a job's accounts by outcome, and find those that the user follows.
+def summarize_job(connection: sqlite3.Connection, job_id: int) -> JobSummary:
+    """Count a job's accounts by outcome, and find those that the user followed at the last listing.
 
     Raises UnknownJobError if there is no such job.
     """
@@ -198,7 +214,7 @@ def summarize_job(
         job_id=job_id,
         accounts_to_block=sum(item.status == ItemStatus.PENDING for item in items),
         excluded={reason: exclusion_counts[reason] for reason in Exclusion},
-        followed=tuple(item for item in items if item.did in followed_dids),
+        followed=tuple(item for item in items if item.is_followed),
     )
 
 
@@ -220,25 +236,61 @@ def list_items(
 
     Raises UnknownJobError if there is no such job.
     """
+    return list(read_item_page(connection, job_id, ItemFilter(exclusion=exclusion)).items)
+
+
+def read_item_page(
+    connection: sqlite3.Connection,
+    job_id: int,
+    item_filter: ItemFilter,
+    *,
+    cursor: int = 0,
+    limit: int | None = None,
+) -> ItemPage:
+    """Return the next items after a cursor, in the order saved. Without a limit, return all.
+
+    A choice that changes between two pages can change which items the filter lets through, but no
+    other item is missed or repeated.
+
+    Raises UnknownJobError if there is no such job.
+    """
     _read_job_status(connection, job_id)
     rows = connection.execute(
         """
-        SELECT subject_did, handle, status, exclusion, choice FROM items
-        WHERE job_id = :job_id AND (:exclusion IS NULL OR exclusion = :exclusion)
-        ORDER BY id
+        SELECT id, subject_did, handle, status, exclusion, choice, is_followed FROM items
+        WHERE job_id = :job_id AND id > :cursor
+            AND (:status IS NULL OR status = :status)
+            AND (:exclusion IS NULL OR exclusion = :exclusion)
+            AND (:is_followed IS NULL OR is_followed = :is_followed)
+        ORDER BY id LIMIT :row_limit
         """,
-        {"job_id": job_id, "exclusion": exclusion},
+        {
+            "job_id": job_id,
+            "cursor": cursor,
+            "status": item_filter.status,
+            "exclusion": item_filter.exclusion,
+            "is_followed": item_filter.is_followed,
+            # One more than asked for shows whether another page follows. SQLite reads -1 as all.
+            "row_limit": -1 if limit is None else limit + 1,
+        },
+    ).fetchall()
+    has_more = limit is not None and len(rows) > limit
+    if has_more:
+        rows = rows[:limit]
+    return ItemPage(
+        items=tuple(
+            JobItem(
+                did=did,
+                handle=handle,
+                status=ItemStatus(status),
+                exclusion=None if reason is None else Exclusion(reason),
+                choice=None if choice is None else Choice(choice),
+                is_followed=bool(is_followed),
+            )
+            for _, did, handle, status, reason, choice, is_followed in rows
+        ),
+        next_cursor=rows[-1][0] if has_more else None,
     )
-    return [
-        JobItem(
-            did=did,
-            handle=handle,
-            status=ItemStatus(status),
-            exclusion=None if reason is None else Exclusion(reason),
-            choice=None if choice is None else Choice(choice),
-        )
-        for did, handle, status, reason, choice in rows
-    ]
 
 
 def find_did(connection: sqlite3.Connection, job_id: int, handle: str) -> str:
@@ -265,39 +317,45 @@ def find_did(connection: sqlite3.Connection, job_id: int, handle: str) -> str:
     return match.did
 
 
-def set_choice(connection: sqlite3.Connection, job_id: int, did: str, choice: Choice) -> None:
-    """Select or deselect one account of a preview.
+def set_choices(
+    connection: sqlite3.Connection, job_id: int, dids: AbstractSet[str], choice: Choice | None
+) -> JobSummary:
+    """Select or deselect accounts of a preview, or take back their choices with None.
 
-    An item stores only the first reason to leave it out. If the choice removes that reason,
-    an existing block that it hid is not found until `classify_items` runs again.
+    Return the new numbers of the job. The follows and blocks are those of its last listing.
 
-    Raises UnknownJobError, JobStateError, or UnknownAccountError.
+    Raises UnknownJobError, JobStateError, UnknownAccountError if the job does not have one of the
+    accounts, or JobError for a revert. It then changes nothing.
     """
     with transaction(connection):
         require_status(connection, job_id, JobStatus.PREVIEW)
-        item = connection.execute(
+        require_action(connection, job_id, JobAction.BLOCK)
+        rows = connection.execute(
             """
-            SELECT id, exclusion FROM items
-            WHERE job_id = ? AND operation = 'create' AND subject_did = ?
+            SELECT id, subject_did, is_target_author, is_followed, is_blocked FROM items
+            WHERE job_id = ? AND subject_did IS NOT NULL
             """,
-            (job_id, did),
-        ).fetchone()
-        if item is None:
-            raise UnknownAccountError(f"job {job_id} has no account {did}")
+            (job_id,),
+        ).fetchall()
+        chosen_rows = [row for row in rows if row[1] in dids]
+        missing_dids = dids - {did for _, did, *_ in chosen_rows}
+        if missing_dids:
+            raise UnknownAccountError(f"job {job_id} has no account {min(missing_dids)}")
 
-        item_id, old_exclusion = item
-        # Either choice comes before follows and target authors, so they do not matter here.
         known = KnownAccounts(
             owner_did=_read_owner(connection),
-            followed_dids=_NOBODY,
-            target_author_dids=_NOBODY,
-            blocked_dids={did} if old_exclusion == Exclusion.ALREADY_BLOCKED else _NOBODY,
+            target_author_dids={did for _, did, is_author, _, _ in chosen_rows if is_author},
+            followed_dids={did for _, did, _, is_followed, _ in chosen_rows if is_followed},
+            blocked_dids={did for _, did, _, _, is_blocked in chosen_rows if is_blocked},
         )
-        exclusion = find_exclusion(did, choice, known)
-        connection.execute(
-            "UPDATE items SET choice = ?, status = ?, exclusion = ? WHERE id = ?",
-            (choice, _choose_status(exclusion), exclusion, item_id),
+        changes = []
+        for item_id, did, *_ in chosen_rows:
+            exclusion = find_exclusion(did, choice, known)
+            changes.append((choice, _choose_status(exclusion), exclusion, item_id))
+        connection.executemany(
+            "UPDATE items SET choice = ?, status = ?, exclusion = ? WHERE id = ?", changes
         )
+        return summarize_job(connection, job_id)
 
 
 def start_job(
@@ -319,7 +377,7 @@ def start_job(
         require_status(connection, job_id, JobStatus.PREVIEW)
         require_action(connection, job_id, JobAction.BLOCK)
         classify_items(connection, job_id, lists)
-        count = summarize_job(connection, job_id, lists.followed_dids).accounts_to_block
+        count = summarize_job(connection, job_id).accounts_to_block
         is_too_large = maximum_count is not None and count > maximum_count
         if count == expected_count and not is_too_large:
             connection.execute(
@@ -515,7 +573,8 @@ def _classify(
     """
     items = connection.execute(
         """
-        SELECT id, subject_did, is_target_author, choice, exclusion FROM items
+        SELECT id, subject_did, is_target_author, choice, exclusion, is_followed, is_blocked
+        FROM items
         WHERE job_id = :job_id AND operation = 'create'
             AND (
                 status = 'pending' OR exclusion = 'already_blocked'
@@ -527,18 +586,22 @@ def _classify(
     known = KnownAccounts(
         owner_did=_read_owner(connection),
         followed_dids=lists.followed_dids,
-        target_author_dids={did for _, did, is_target_author, _, _ in items if is_target_author},
+        target_author_dids={did for _, did, is_target_author, *_ in items if is_target_author},
         blocked_dids=_find_blocked_dids(connection, lists.block_records),
     )
 
     changes = []
-    for item_id, did, _, choice, old_exclusion in items:
+    for item_id, did, _, choice, *old_values in items:
         exclusion = find_exclusion(did, choice, known)
         if exclusion is None and not can_return_to_pending:
             continue
-        if exclusion != old_exclusion:
-            changes.append((_choose_status(exclusion), exclusion, item_id))
-    connection.executemany("UPDATE items SET status = ?, exclusion = ? WHERE id = ?", changes)
+        values = [exclusion, did in known.followed_dids, did in known.blocked_dids]
+        if values != old_values:
+            changes.append((_choose_status(exclusion), *values, item_id))
+    connection.executemany(
+        "UPDATE items SET status = ?, exclusion = ?, is_followed = ?, is_blocked = ? WHERE id = ?",
+        changes,
+    )
 
 
 def _choose_status(exclusion: Exclusion | None) -> ItemStatus:

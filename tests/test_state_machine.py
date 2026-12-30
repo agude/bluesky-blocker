@@ -66,7 +66,7 @@ from bluesky_blocker.jobs import (
     cancel_job,
     preview_candidates,
     resume_job,
-    set_choice,
+    set_choices,
     start_job,
 )
 from bluesky_blocker.ledger import ItemStatus, JobStatus, Operation, bind_owner, open_ledger
@@ -910,7 +910,7 @@ class BlockJobs(RuleBasedStateMachine):
     def choose(self, job_id: int, index: int, choice: Choice) -> None:
         job = self.jobs[job_id]
         did = job.accounts[index % len(job.accounts)]
-        set_choice(self.connection, job_id, did, choice)
+        set_choices(self.connection, job_id, {did}, choice)
         job.choices[did] = choice
         self.observe()
         job.expected_count = self.count_pending(job_id)

@@ -22,6 +22,7 @@ from bluesky_blocker.config import Settings, SettingsError, read_settings
 from bluesky_blocker.documents import (
     Document,
     make_account_document,
+    make_count_document,
     make_items_document,
     make_outcome_document,
     make_rebuilt_job_document,
@@ -33,13 +34,13 @@ from bluesky_blocker.errors import USER_ERRORS, NoTerminalError, make_error_docu
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.health import describe_silence
 from bluesky_blocker.jobs import (
+    ItemFilter,
     JobItem,
     JobSummary,
     cancel_job,
     find_did,
-    list_items,
-    set_choice,
-    summarize_job,
+    read_item_page,
+    set_choices,
 )
 from bluesky_blocker.ledger import (
     ItemStatus,
@@ -116,8 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_collect_command(commands)
     _add_items_command(commands)
     _add_status_command(commands)
-    _add_choice_command(commands, "select", Choice.SELECTED)
-    _add_choice_command(commands, "deselect", Choice.DESELECTED)
+    _add_choice_command(commands, "select", Choice.SELECTED, "block accounts of a preview")
+    _add_choice_command(commands, "deselect", Choice.DESELECTED, "leave accounts out of a preview")
+    _add_choice_command(commands, "clear-choice", None, "undo select or deselect")
     _add_start_command(commands)
     _add_cancel_command(commands)
     _add_resume_command(commands)
@@ -509,19 +511,57 @@ def _add_items_command(commands: "argparse._SubParsersAction[argparse.ArgumentPa
         choices=[reason.value for reason in Exclusion],
         help="list only the accounts that were left out for this reason",
     )
+    items.add_argument(
+        "--status",
+        choices=[status.value for status in ItemStatus],
+        help="list only the accounts with this status",
+    )
+    items.add_argument(
+        "--followed",
+        action="store_true",
+        help="list only the accounts that you followed at the last listing",
+    )
+    items.add_argument(
+        "--limit", metavar="N", type=_positive_number, help="list at most this many accounts"
+    )
+    items.add_argument(
+        "--after",
+        metavar="CURSOR",
+        type=int,
+        default=0,
+        help="go on after an earlier list, with its next_cursor",
+    )
     items.set_defaults(handle_command=_run_items)
 
 
 def _run_items(arguments: argparse.Namespace, session: _Session) -> int:
-    exclusion = None if arguments.excluded is None else Exclusion(arguments.excluded)
-    items = list_items(session.connection, arguments.job, exclusion)
+    page = read_item_page(
+        session.connection,
+        arguments.job,
+        ItemFilter(
+            status=None if arguments.status is None else ItemStatus(arguments.status),
+            exclusion=None if arguments.excluded is None else Exclusion(arguments.excluded),
+            is_followed=True if arguments.followed else None,
+        ),
+        cursor=arguments.after,
+        limit=arguments.limit,
+    )
     if arguments.wants_json:
-        print(json.dumps(make_items_document(arguments.job, items)))
+        print(json.dumps(make_items_document(arguments.job, page)))
         return 0
-    for item in items:
+    for item in page.items:
         columns = [_or_dash(item.did), _or_dash(item.handle), item.status, _or_dash(item.exclusion)]
         print("\t".join(columns))
+    if page.next_cursor is not None:
+        _show(f"There are more accounts. To list them, add: --after {page.next_cursor}")
     return 0
+
+
+def _positive_number(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text} is less than 1")
+    return number
 
 
 def _add_status_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -558,24 +598,26 @@ def _run_status(arguments: argparse.Namespace, session: _Session) -> int:
 
 
 def _add_choice_command(
-    commands: "argparse._SubParsersAction[argparse.ArgumentParser]", name: str, choice: Choice
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]",
+    name: str,
+    choice: Choice | None,
+    description: str,
 ) -> None:
-    command = commands.add_parser(name, help=f"{name} an account of a preview")
+    command = commands.add_parser(name, help=description)
     command.add_argument("job", metavar="JOB", type=int)
-    command.add_argument("account", metavar="ACCOUNT", help="a DID or a handle")
+    command.add_argument("accounts", metavar="ACCOUNT", nargs="+", help="a DID or a handle")
     command.set_defaults(handle_command=_run_choice, choice=choice)
 
 
 def _run_choice(arguments: argparse.Namespace, session: _Session) -> int:
     connection = session.connection
-    did = _find_account_did(connection, arguments.job, arguments.account)
-    set_choice(connection, arguments.job, did, arguments.choice)
-    # The count depends on the exclusions only, not on the followed accounts.
-    count = summarize_job(connection, arguments.job, frozenset()).accounts_to_block
+    dids = {_find_account_did(connection, arguments.job, account) for account in arguments.accounts}
+    summary = set_choices(connection, arguments.job, dids, arguments.choice)
+    accounts = count_words(summary.accounts_to_block, "account", "accounts")
     _print_result(
         arguments,
-        f"Job {arguments.job} would now block {count_words(count, 'account', 'accounts')}.",
-        {"job_id": arguments.job, "accounts_to_block": count},
+        f"Job {arguments.job} would now block {accounts}.",
+        make_count_document(summary),
     )
     return 0
 

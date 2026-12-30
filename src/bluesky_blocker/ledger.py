@@ -134,6 +134,11 @@ _ITEM_SOURCES_TABLE = f"""
     ) STRICT, WITHOUT ROWID
 """
 
+# What the last listing showed, also if an earlier reason hides it. Only a preview needs them, so
+# that a changed choice has its effect at once. SQLite adds a column on the line of the last one.
+_IS_FOLLOWED_COLUMN = "is_followed INTEGER NOT NULL DEFAULT 0 CHECK (is_followed IN (0, 1))"
+_IS_BLOCKED_COLUMN = "is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1))"
+
 _SCHEMA = (
     """
     CREATE TABLE ledger_meta (
@@ -192,7 +197,7 @@ _SCHEMA = (
         batch_id INTEGER REFERENCES batches (id),
         status TEXT NOT NULL CHECK (status IN ({_list_values(ItemStatus)})),
         note TEXT,
-        error TEXT,
+        error TEXT, {_IS_FOLLOWED_COLUMN}, {_IS_BLOCKED_COLUMN},
         -- A delete names the record to remove and the create item that owned it.
         CHECK ((operation = 'delete') = (source_item_id IS NOT NULL)),
         CHECK (operation = 'create' OR rkey IS NOT NULL),
@@ -252,6 +257,10 @@ _UPGRADES = {
         _ITEM_SOURCES_TABLE,
         "INSERT INTO item_sources SELECT * FROM old_item_sources",
         "DROP TABLE old_item_sources",
+        f"ALTER TABLE items ADD COLUMN {_IS_FOLLOWED_COLUMN}",
+        f"ALTER TABLE items ADD COLUMN {_IS_BLOCKED_COLUMN}",
+        "UPDATE items SET is_followed = 1 WHERE exclusion = 'following'",
+        "UPDATE items SET is_blocked = 1 WHERE exclusion = 'already_blocked'",
     ),
 }
 
