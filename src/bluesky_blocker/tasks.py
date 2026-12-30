@@ -7,7 +7,6 @@ that is killed never carries out a task twice.
 
 import json
 import sqlite3
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
@@ -15,10 +14,12 @@ from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.clock import from_microseconds, to_microseconds
 from bluesky_blocker.documents import Document, make_outcome_document
 from bluesky_blocker.errors import make_error_document
-from bluesky_blocker.jobs import JobError, NamedAccount
+from bluesky_blocker.jobs import JobError
 from bluesky_blocker.ledger import TaskStatus, UnknownTaskError, transaction
 from bluesky_blocker.operations import (
+    CollectRequest,
     CurrentLists,
+    NewAccounts,
     PreviewRequest,
     Request,
     ResumeRequest,
@@ -31,6 +32,7 @@ from bluesky_blocker.operations import (
 # The names are stored in the ledger.
 _REQUEST_TYPES: dict[str, type[Request]] = {
     "preview": PreviewRequest,
+    "collect": CollectRequest,
     "start": StartRequest,
     "resume": ResumeRequest,
     "revert": RevertRequest,
@@ -138,7 +140,7 @@ def carry_out_task(
     current: CurrentLists,
     now: datetime,
     *,
-    accounts: Sequence[NamedAccount],
+    accounts: NewAccounts,
     maximum_job_size: int,
 ) -> str | None:
     """Do what a task asks for, and save its result or its error.

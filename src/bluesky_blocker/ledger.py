@@ -19,7 +19,7 @@ from bluesky_blocker.candidates import SourceKind
 from bluesky_blocker.clock import to_microseconds
 from bluesky_blocker.exclusions import Choice, Exclusion
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _BUSY_TIMEOUT_SECONDS = 30
 
 
@@ -124,6 +124,16 @@ _TASKS_TABLE = f"""
     ) STRICT
 """
 
+# What each item did to qualify, and where.
+_ITEM_SOURCES_TABLE = f"""
+    CREATE TABLE item_sources (
+        item_id INTEGER NOT NULL REFERENCES items (id),
+        post_id INTEGER NOT NULL REFERENCES posts (id),
+        kind TEXT NOT NULL CHECK (kind IN ({_list_values(SourceKind)})),
+        PRIMARY KEY (item_id, post_id, kind)
+    ) STRICT, WITHOUT ROWID
+"""
+
 _SCHEMA = (
     """
     CREATE TABLE ledger_meta (
@@ -155,6 +165,7 @@ _SCHEMA = (
         CHECK (status = 'cancelled' OR (status = 'preview') = (started_at IS NULL))
     ) STRICT
     """,
+    # The URL can also be that of a profile or a list, whose followers or members were collected.
     """
     CREATE TABLE posts (
         id INTEGER PRIMARY KEY,
@@ -194,14 +205,7 @@ _SCHEMA = (
         CHECK (status <> 'in_flight' OR batch_id IS NOT NULL)
     ) STRICT
     """,
-    f"""
-    CREATE TABLE item_sources (
-        item_id INTEGER NOT NULL REFERENCES items (id),
-        post_id INTEGER NOT NULL REFERENCES posts (id),
-        kind TEXT NOT NULL CHECK (kind IN ({_list_values(SourceKind)})),
-        PRIMARY KEY (item_id, post_id, kind)
-    ) STRICT, WITHOUT ROWID
-    """,
+    _ITEM_SOURCES_TABLE,
     # Each row is one request. A resend has its own row, which names the request before it.
     # A row without an outcome was sent, or was about to be, and its result is unknown.
     # Resends can leave several of these, so only items in flight show an unsettled batch.
@@ -240,7 +244,16 @@ _SCHEMA = (
 )
 
 # The statements that bring a ledger from each older version to the next one.
-_UPGRADES = {1: (_TASKS_TABLE,)}
+_UPGRADES = {
+    1: (_TASKS_TABLE,),
+    # SQLite cannot change the list of allowed kinds in a table.
+    2: (
+        "ALTER TABLE item_sources RENAME TO old_item_sources",
+        _ITEM_SOURCES_TABLE,
+        "INSERT INTO item_sources SELECT * FROM old_item_sources",
+        "DROP TABLE old_item_sources",
+    ),
+}
 
 
 def open_ledger(path: Path, now: datetime) -> sqlite3.Connection:

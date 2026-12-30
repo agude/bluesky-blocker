@@ -17,7 +17,7 @@ any time.
 | `BLUESKY_BLOCKER_DATA_DIR` | An existing directory for the ledger | `/data` |
 | `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
-| `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block | 10,000 |
+| `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block, or that `collect` may read | 10,000 |
 | `BSKY_APP_PASSWORD` | Deprecated. The worker uses this app password while nobody has signed in | |
 
 A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
@@ -75,13 +75,25 @@ that nobody has, and, for a candidates file, the authors of the target posts. `s
 account back into a job, except your own, those that you already block, and handles that nobody
 has.
 
-`preview --include-followed` turns off the check for accounts that you follow, for that job only.
+`collect` makes the same preview from the address of a page on bsky.app:
+
+```sh
+bluesky-blocker collect https://bsky.app/profile/alice.example/post/3kabc --likers --reposters
+bluesky-blocker collect https://bsky.app/profile/alice.example --followers
+bluesky-blocker collect https://bsky.app/profile/alice.example/lists/3kabc --members
+```
+
+It stops if the page leads to more accounts than `BLUESKY_BLOCKER_MAX_JOB_SIZE`, and then saves
+nothing. Accounts that you already block count too. Bluesky leaves some accounts out, so a post can
+show a few more likes than `collect` finds.
+
+`--include-followed` turns off the check for accounts that you follow, for that job only.
 The preview names each of them. The authors of the target posts, and accounts that you follow
 later, are still left out.
 
 `start` queues nothing if the job would now block another number of accounts than `--expect`
-says. `preview`, `start`, `resume`, and `revert` first list all of your follows and blocks,
-which takes minutes for tens of thousands of them.
+says. `preview`, `collect`, `start`, `resume`, and `revert` first list all of your follows and
+blocks, which takes minutes for tens of thousands of them.
 
 ### Undo a job
 
@@ -129,6 +141,7 @@ with `items`, because another program can also give several blocks one time.
 | `sign-out` | End the sign-in, and delete it |
 | `preview FILE` | Save a candidates file as a job, and show what it would block. `-` is standard input |
 | `preview --dids FILE` | The same for a plain list of DIDs or handles |
+| `collect URL` | The same for the `--likers` and `--reposters` of a post, the `--followers` of a profile, or the `--members` of a list |
 | `items JOB [--excluded REASON]` | List the accounts of a job |
 | `select JOB ACCOUNT`, `deselect JOB ACCOUNT` | Change a preview |
 | `start JOB --expect N` | Queue a preview of a block job or of a revert |
@@ -174,7 +187,9 @@ Decide by the `name`, because the wording of the message can change:
 | `unexpected_count` | The job would now change `actual_count` accounts. Nothing was queued |
 | `job_too_large` | The job is above `maximum_count`. Nothing was queued |
 | `rebuild_refused`, `job_refused` | The job cannot be rebuilt or used this way |
-| `invalid_input`, `file_unavailable` | The list is not valid, or cannot be read |
+| `invalid_input`, `file_unavailable` | The list or the URL is not valid, or the file cannot be read |
+| `page_not_found` | Bluesky does not show this post, profile, or list |
+| `no_accounts`, `too_many_accounts` | The page leads to nobody, or to more than `maximum_count` accounts |
 | `invalid_settings`, `wrong_ledger` | A setting is wrong, or the ledger is not for this account or version |
 | `unknown_handle` | A handle has no usable account |
 | `not_signed_in` | The ledger has no account yet, or there is no sign-in to end |
@@ -187,9 +202,9 @@ Decide by the `name`, because the wording of the message can change:
 
 If the exit status is 2, standard output is empty.
 
-`preview`, `start`, `resume`, and `revert` read all of your follows and blocks. A caller that
-cannot wait for that, such as a web server, adds `--background`. The command then returns at once,
-and the worker does the work:
+`preview`, `collect`, `start`, `resume`, and `revert` read all of your follows and blocks. A caller
+that cannot wait for that, such as a web server, adds `--background`. The command then returns at
+once, and the worker does the work:
 
 ```sh
 bluesky-blocker preview --dids accounts.txt --background --json   # Prints the task_id.

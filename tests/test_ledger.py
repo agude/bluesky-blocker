@@ -20,7 +20,7 @@ from bluesky_blocker.ledger import (
     transaction,
 )
 
-VERSION_1_SCHEMA = Path(__file__).parent / "fixtures" / "ledger-v1.sql"
+FIXTURES = Path(__file__).parent / "fixtures"
 NOW = datetime(2026, 1, 2, 3, 4, 5, 678_901, tzinfo=UTC)
 SENT_AT = to_microseconds(NOW)
 
@@ -64,6 +64,7 @@ DELETE_ROW = {
     "status": "pending",
 }
 SOURCE_ROW = {"item_id": ALICE_ITEM, "post_id": POST, "kind": "reply"}
+TASK_ROW = {"operation": "preview", "arguments": "{}", "status": "pending", "created_at": 1}
 UNRESOLVED_ROW = CREATE_ROW | {
     "subject_did": None,
     "handle": "gone.example",
@@ -125,7 +126,7 @@ def test_ledger_refuses_different_account_did(path: Path) -> None:
 @pytest.mark.parametrize(
     ("statement", "version"),
     [
-        pytest.param("PRAGMA user_version = 3", 3, id="newer-ledger"),
+        pytest.param("PRAGMA user_version = 4", 4, id="newer-ledger"),
         pytest.param("CREATE TABLE notes (text)", 0, id="another-program's-database"),
     ],
 )
@@ -146,13 +147,17 @@ def read_schema(connection: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
-def test_ledger_of_version_1_is_upgraded_and_keeps_its_rows(
-    path: Path, filled_ledger: sqlite3.Connection, tmp_path: Path
+@pytest.mark.parametrize("version", [1, 2])
+def test_older_ledger_is_upgraded_and_keeps_its_rows(
+    path: Path, filled_ledger: sqlite3.Connection, tmp_path: Path, version: int
 ) -> None:
-    tables = ("ledger_meta", "jobs", "posts", "batches", "items", "item_sources")
+    tables = ["ledger_meta", "jobs", "posts", "batches", "items", "item_sources"]
+    if version >= 2:
+        add_row(filled_ledger, "tasks", TASK_ROW)
+        tables.append("tasks")
     old_path = tmp_path / "old.db"
     with closing(sqlite3.connect(old_path)) as connection:
-        connection.executescript(VERSION_1_SCHEMA.read_text(encoding="utf-8"))
+        connection.executescript((FIXTURES / f"ledger-v{version}.sql").read_text(encoding="utf-8"))
         connection.execute("ATTACH ? AS filled", (str(path),))
         for table in tables:
             connection.execute(f"INSERT INTO {table} SELECT * FROM filled.{table}")
@@ -419,6 +424,8 @@ def test_impossible_row_is_refused(
         pytest.param("items", DELETE_ROW | {"status": "applied"}, id="record-already-absent"),
         pytest.param("items", DELETE_ROW | {"status": "skipped"}, id="delete-no-longer-needed"),
         pytest.param("item_sources", SOURCE_ROW | {"kind": "quote"}, id="second-kind-of-source"),
+        pytest.param("item_sources", SOURCE_ROW | {"kind": "follower"}, id="follower"),
+        pytest.param("item_sources", SOURCE_ROW | {"kind": "member"}, id="member"),
         pytest.param("batches", BATCH_ROW | {"resend_of": BATCH}, id="resend-of-an-unknown-result"),
         pytest.param(
             "batches", BATCH_ROW | {"outcome": "rejected", "error": "Invalid"}, id="rejected-batch"

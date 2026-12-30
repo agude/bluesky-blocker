@@ -6,7 +6,7 @@ A program decides by the name. The message is for people, and its wording can ch
 import sqlite3
 
 from bluesky_blocker.candidates import CandidatesError
-from bluesky_blocker.collection import PageNotFoundError, TooManyAccountsError
+from bluesky_blocker.collection import NoAccountsError, PageNotFoundError, TooManyAccountsError
 from bluesky_blocker.config import SettingsError
 from bluesky_blocker.identity import IdentityError
 from bluesky_blocker.jobs import (
@@ -43,6 +43,7 @@ _NAMES: tuple[tuple[type[Exception], str], ...] = (
     (CandidatesError, "invalid_input"),
     (UnicodeDecodeError, "invalid_input"),
     (PageNotFoundError, "page_not_found"),
+    (NoAccountsError, "no_accounts"),
     (TooManyAccountsError, "too_many_accounts"),
     (SettingsError, "invalid_settings"),
     (LedgerError, "wrong_ledger"),

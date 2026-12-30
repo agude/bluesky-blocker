@@ -3,13 +3,14 @@
 import json
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from fake_app_view import LIKES
 from fake_clock import FakeClock
 from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
 
@@ -19,6 +20,7 @@ from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, Settin
 from bluesky_blocker.jobs import AccountLists, JobStateError, cancel_job, start_job
 from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger
 from bluesky_blocker.operations import (
+    CollectRequest,
     PreviewRequest,
     Request,
     ResumeRequest,
@@ -37,6 +39,8 @@ CAROL = "did:plc:carol"
 CANDIDATES_FILE = Path(__file__).parent / "fixtures" / "candidates-v1.json"
 LIST = "com.atproto.repo.listRecords"
 WRITE = "com.atproto.repo.applyWrites"
+POST_URL = "https://bsky.app/profile/did:plc:author/post/3aaaaaaaaaaaa"
+POST_URI = "at://did:plc:author/app.bsky.feed.post/3aaaaaaaaaaaa"
 UNAVAILABLE = httpx.Response(503)
 NO_LISTS = AccountLists(followed_dids=frozenset(), block_records={})
 
@@ -379,16 +383,181 @@ def test_steady_tasks_do_not_stop_the_jobs(
     assert tasks_left > 40
 
 
+def test_likers_and_reposters_of_a_post_become_a_preview(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", BOB: "bob.example"}
+    bluesky.app_view.reposters[POST_URI] = {ALICE: "alice.example", CAROL: "handle.invalid"}
+    bluesky.follow(BOB)
+    request = CollectRequest(url=f"{POST_URL}?ref_src=embed", likers=True, reposters=True)
+    task_id = add_task(ledger, request, NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    result = read_result(ledger, task_id)
+    assert (result["status"], result["accounts_to_block"]) == ("preview", 2)
+    assert result["excluded"]["following"] == 1
+    description = f"likers and reposters of {POST_URL}"
+    assert ledger.execute("SELECT rule FROM jobs").fetchall() == [(description,)]
+    assert ledger.execute("SELECT url, reason FROM posts").fetchall() == [(POST_URL, description)]
+    sources = ledger.execute(
+        """
+        SELECT subject_did, handle, kind FROM items JOIN item_sources ON item_id = items.id
+        ORDER BY subject_did, kind
+        """
+    ).fetchall()
+    assert sources == [
+        (ALICE, "alice.example", "like"),
+        (ALICE, "alice.example", "repost"),
+        (BOB, "bob.example", "like"),
+        (CAROL, None, "repost"),
+    ]
+    assert bluesky.blocks == {}
+
+
+@pytest.mark.parametrize(
+    ("url", "uri", "option", "kind"),
+    [
+        ("https://bsky.app/profile/did:plc:author", "did:plc:author", "followers", "follower"),
+        (
+            "https://bsky.app/profile/did:plc:author/lists/3b",
+            "at://did:plc:author/app.bsky.graph.list/3b",
+            "members",
+            "member",
+        ),
+    ],
+)
+def test_followers_or_members_become_a_preview(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    url: str,
+    uri: str,
+    option: str,
+    kind: str,
+) -> None:
+    getattr(bluesky.app_view, option)[uri] = {ALICE: "alice.example"}
+    bluesky.follow(ALICE)
+    request = CollectRequest(url=url, include_followed=True, **{option: True})
+    task_id = add_task(ledger, request, NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    assert read_result(ledger, task_id)["accounts_to_block"] == 1
+    assert ledger.execute("SELECT kind FROM item_sources").fetchall() == [(kind,)]
+
+
+def test_collection_that_fails_has_a_named_error_and_leaves_no_job(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    people = {ALICE: "alice.example", BOB: "bob.example"}
+    bluesky.app_view.likers[POST_URI] = people
+    gone_url = POST_URL.replace("3a", "3z")
+    requests: list[Request] = [
+        CollectRequest(url=gone_url, likers=True),
+        CollectRequest(url=POST_URL, likers=True),
+        CollectRequest(url=POST_URL, reposters=True),
+        preview(CAROL),
+    ]
+    task_ids = [add_task(ledger, request, NOW) for request in requests]
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE, maximum_job_size=1)
+
+    errors = [read_error_name(ledger, task_id) for task_id in task_ids[:3]]
+    assert errors == ["page_not_found", "too_many_accounts", "no_accounts"]
+    assert read_result(ledger, task_ids[3])["job_id"] == 1
+
+
+@pytest.mark.parametrize("is_killed", [False, True])
+def test_worker_that_ends_while_it_collects_does_the_whole_task_again(
+    tmp_path: Path,
+    ledger: sqlite3.Connection,
+    bluesky: FakeBluesky,
+    clock: ActingClock,
+    is_killed: bool,
+) -> None:
+    people = {f"did:web:account-{n}.example": f"account-{n}.example" for n in range(250)}
+    bluesky.app_view.likers[POST_URI] = people
+    task_id = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
+
+    def end_worker(method: str) -> None:
+        # The post itself is the first request, and the second part of its likers the third.
+        if len(bluesky.app_view.requests) == 3:
+            if is_killed:
+                raise Killed
+            worker.request_stop()
+
+    bluesky.app_view.before_request = end_worker
+    settings = Settings(
+        app_password=bluesky.app_password,
+        hourly_cap=DEFAULT_HOURLY_CAP,
+        daily_cap=DEFAULT_DAILY_CAP,
+        data_directory=tmp_path,
+    )
+    worker = Worker(settings, bluesky.make_client(), clock)
+    with pytest.raises(Killed) if is_killed else nullcontext():
+        worker.run()
+    assert len(bluesky.app_view.requests) == 3
+    assert read_task(ledger, task_id).status == "pending"
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+    run_worker(tmp_path, bluesky, clock, until=clock.time + MINUTE)
+
+    assert read_result(ledger, task_id)["accounts_to_block"] == 250
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+
+
+def test_jobs_go_on_between_collections(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    bluesky.app_view.likers[POST_URI] = {BOB: "bob.example"}
+    add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    collect = CollectRequest(url=POST_URL, likers=True)
+    task_ids = [add_task(ledger, collect, clock.time) for _ in range(5)]
+    collections_before_write: list[int] = []
+
+    def count_collections(request: ReceivedRequest) -> None:
+        if request.method == WRITE:
+            methods = [method for method, _ in bluesky.app_view.requests]
+            collections_before_write.append(methods.count(LIKES))
+
+    bluesky.before_request = count_collections
+
+    run_worker(tmp_path, bluesky, clock, until=clock.time + 5 * MINUTE)
+
+    assert collections_before_write == [1]
+    assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [2, 3, 4, 5, 6]
+
+
+def test_outage_while_collecting_fails_only_its_task(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.answers.extend([UNAVAILABLE] * 5)
+    collect_id = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
+    preview_id = add_task(ledger, preview(BOB), NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + HOUR)
+
+    assert read_error_name(ledger, collect_id) == "bluesky_unavailable"
+    assert read_result(ledger, preview_id)["accounts_to_block"] == 1
+
+
 @pytest.mark.parametrize(
     ("request_to_refuse", "error_type"),
     [
         (PreviewRequest(text="{}"), CandidatesError),
         (preview("not an account"), CandidatesError),
+        (CollectRequest(url="https://example.com/", likers=True), CandidatesError),
+        (CollectRequest(url=POST_URL), CandidatesError),
+        (CollectRequest(url=POST_URL, likers=True, members=True), CandidatesError),
         (StartRequest(job_id=1, expected_count=1), JobStateError),
         (ResumeRequest(job_id=1), JobStateError),
         (RevertRequest(job_id=1), JobStateError),
     ],
-    ids=["file", "list", "start", "resume", "revert"],
+    ids=["file", "list", "url", "no-kind", "wrong-kind", "start", "resume", "revert"],
 )
 def test_request_that_would_fail_anyway_is_not_added(
     ledger: sqlite3.Connection, request_to_refuse: Request, error_type: type[Exception]

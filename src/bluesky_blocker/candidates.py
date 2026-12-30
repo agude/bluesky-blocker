@@ -26,17 +26,23 @@ class CandidatesError(ValueError):
 
 
 class SourceKind(StrEnum):
-    """What an account did to qualify."""
+    """What an account did to qualify. The values are stored in the ledger."""
 
     REPLY = "reply"
     QUOTE = "quote"
     REPOST = "repost"
     LIKE = "like"
+    # Only a page of bsky.app leads to these, and not a candidates file.
+    FOLLOWER = "follower"
+    MEMBER = "member"
+
+
+_FILE_KINDS = (SourceKind.REPLY, SourceKind.QUOTE, SourceKind.REPOST, SourceKind.LIKE)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Post:
-    """A post that matches the rule."""
+    """A post that matches the rule, or a profile or a list whose accounts were collected."""
 
     url: str
     reason: str
@@ -47,7 +53,8 @@ class Source:
     """One reason to block an account.
 
     For a reply or quote, the post is the account's own. For a like or repost, it is the
-    post that the account liked or reposted.
+    post that the account liked or reposted. For a follower or member, it is the profile or
+    the list.
     """
 
     kind: SourceKind
@@ -65,7 +72,7 @@ class Account:
 
 @dataclass(frozen=True, kw_only=True)
 class Candidates:
-    """The contents of a candidates file.
+    """The contents of a candidates file, or the accounts that a page leads to.
 
     Each account and each post appears once, and every source names one of the posts.
     """
@@ -220,8 +227,8 @@ def _parse_sources(sources: _Node, post_urls: set[str]) -> tuple[Source, ...]:
 
 def _parse_source(source: _Node, post_urls: set[str]) -> Source:
     kind = source.get_member("kind")
-    if kind.read_text() not in set(SourceKind):
-        raise kind.make_error(f"{kind.value!r} is not one of {', '.join(SourceKind)}")
+    if kind.read_text() not in _FILE_KINDS:
+        raise kind.make_error(f"{kind.value!r} is not one of {', '.join(_FILE_KINDS)}")
     post = source.get_member("post")
     if post.read_text() not in post_urls:
         raise post.make_error(f"{post.value} is not in posts")

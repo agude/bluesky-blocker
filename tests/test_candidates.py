@@ -131,6 +131,7 @@ def test_source_with_unlisted_post_is_rejected() -> None:
         pytest.param(["accounts", 2, "sources"], [], id="no-sources"),
         pytest.param(["accounts", 2, "sources"], None, id="sources-not-a-list"),
         pytest.param(["accounts", 2, "sources", 0, "kind"], "follow", id="unknown-kind"),
+        pytest.param(["accounts", 2, "sources", 0, "kind"], "member", id="kind-of-a-page"),
         pytest.param(["accounts", 2, "sources", 0, "kind"], ["like"], id="kind-not-text"),
         pytest.param(["accounts", 2], "did:plc:carol", id="account-not-an-object"),
         pytest.param(

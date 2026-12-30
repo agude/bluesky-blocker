@@ -5,10 +5,13 @@ This module makes no writes to Bluesky. The worker has its own sign-in and its o
 
 import sqlite3
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from datetime import datetime
 
 from bluesky_blocker.account_lists import reconcile_ledger
+from bluesky_blocker.candidates import SourceKind
 from bluesky_blocker.clock import Clock
+from bluesky_blocker.collection import CollectedPage, Page, collect_accounts
 from bluesky_blocker.identity import find_pds, resolve_handle
 from bluesky_blocker.ledger import read_owner
 from bluesky_blocker.oauth import NotSignedInError
@@ -22,7 +25,7 @@ from bluesky_blocker.repository import (
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.xrpc import RateLimitedError, XrpcClient, XrpcError
 
-# Progress is shown each time the count passes another multiple of this many records.
+# Progress is shown each time the count passes another multiple of this number.
 _PROGRESS_INTERVAL = 1_000
 
 
@@ -40,11 +43,24 @@ class AccountAccess:
         self._client = client
         self._clock = clock
         self._show = show
-        self._listed_count = 0
+        self._last_count = 0
 
     def find_did(self, handle: str) -> str | None:
         """Return the DID of a handle, or None if nobody has the handle."""
         return retry_read(lambda: resolve_handle(self._client, handle), self._wait_to_retry)
+
+    def collect(
+        self, page: Page, kinds: AbstractSet[SourceKind], maximum_count: int
+    ) -> CollectedPage:
+        """Read the accounts that a page leads to, with the errors of `collect_accounts`."""
+        return collect_accounts(
+            self._client,
+            page,
+            kinds,
+            maximum_count=maximum_count,
+            wait_to_retry=self._wait_to_retry,
+            on_read=self._show_accounts,
+        )
 
     def list_current(self) -> CurrentLists:
         """List the follows and blocks of the ledger's account, and mark the blocks that are gone.
@@ -54,7 +70,7 @@ class AccountAccess:
         """
         repository, began_at = self._find_repository()
         lists = reconcile_ledger(
-            self._connection, repository, self._wait_to_retry, self._show_progress
+            self._connection, repository, self._wait_to_retry, self._show_records
         )
         return CurrentLists(lists=lists, began_at=began_at)
 
@@ -64,7 +80,7 @@ class AccountAccess:
         Unlike `list_current`, this changes no job, so it works when the ledger has lost its jobs.
         """
         repository, _began_at = self._find_repository()
-        return repository.list_records(BLOCK_COLLECTION, self._wait_to_retry, self._show_progress)
+        return repository.list_records(BLOCK_COLLECTION, self._wait_to_retry, self._show_records)
 
     def _find_repository(self) -> tuple[Repository, datetime]:
         """Return the repository of the ledger's account, and the time before its first request."""
@@ -87,9 +103,15 @@ class AccountAccess:
         self._show(f"{error}. Trying again in {delay.total_seconds():.0f} seconds")
         self._clock.sleep(delay.total_seconds())
 
-    def _show_progress(self, count: int) -> None:
-        # The count starts again for the blocks. A page can be short, so a count can skip the
+    def _show_records(self, count: int) -> None:
+        self._show_progress(f"Listed {count:,} records", count)
+
+    def _show_accounts(self, count: int) -> None:
+        self._show_progress(f"Collected {count:,} accounts", count)
+
+    def _show_progress(self, message: str, count: int) -> None:
+        # The count starts again for each list. A page can be short, so a count can skip the
         # multiple itself.
-        if count // _PROGRESS_INTERVAL > self._listed_count // _PROGRESS_INTERVAL:
-            self._show(f"Listed {count:,} records")
-        self._listed_count = count
+        if count // _PROGRESS_INTERVAL > self._last_count // _PROGRESS_INTERVAL:
+            self._show(message)
+        self._last_count = count

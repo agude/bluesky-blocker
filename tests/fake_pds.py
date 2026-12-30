@@ -16,6 +16,7 @@ from enum import Enum, auto
 from typing import Any
 
 import httpx
+from fake_app_view import FakeAppView
 from fake_clock import FakeClock
 
 from bluesky_blocker.tid import next_record_key
@@ -36,6 +37,7 @@ _REFRESH_TOKEN_LIFETIME = timedelta(days=90)
 _SIGN_INS_PER_FIVE_MINUTES = 30
 _SIGN_INS_PER_DAY = 300
 
+_APP_VIEW_PREFIX = "https://public.api.bsky.app/xrpc/app.bsky."
 _HANDLE_RESOLVER = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle"
 
 # Any DID method is valid here, because the server accepts more than the service does.
@@ -411,6 +413,8 @@ class FakeBluesky(FakePds):
         self.handle_did: str | None = self.did
         # Other handles, each mapped to its DID, or to None if nobody has the handle.
         self.other_handles: dict[str, str | None] = {}
+        # The posts, profiles, and lists that anybody can read.
+        self.app_view = FakeAppView()
         self.lookup_times: list[datetime] = []
         # The answers to the next lookups, in place of the right ones.
         self.lookup_answers: deque[httpx.Response] = deque()
@@ -419,6 +423,8 @@ class FakeBluesky(FakePds):
         address = str(request.url)
         if address.startswith(self.origin):
             return super()._handle(request)
+        if address.startswith(_APP_VIEW_PREFIX):
+            return self.app_view.handle(request)
         self.lookup_times.append(self._clock.now())
         handle_prefix = f"{_HANDLE_RESOLVER}?handle="
         if address == f"https://plc.directory/{self.did}":

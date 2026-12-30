@@ -20,6 +20,7 @@ import os
 import signal
 import sqlite3
 from collections.abc import Callable, Iterator
+from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -37,15 +38,21 @@ from bluesky_blocker.batches import (
     build_next_batch,
     complete_finished_job,
 )
-from bluesky_blocker.candidates import CandidatesError
+from bluesky_blocker.candidates import CandidatesError, SourceKind
 from bluesky_blocker.clock import Clock, SystemClock, from_microseconds, to_microseconds
+from bluesky_blocker.collection import (
+    CollectedPage,
+    CollectionError,
+    Page,
+    collect_accounts,
+)
 from bluesky_blocker.config import Settings
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handle
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import SignInError
-from bluesky_blocker.operations import CurrentLists, resolve_accounts
+from bluesky_blocker.operations import CollectRequest, CurrentLists, resolve_accounts
 from bluesky_blocker.repository import MAXIMUM_PAGE_FAILURES, Record, Repository
 from bluesky_blocker.retry import choose_retry_delay
 from bluesky_blocker.session import Session, WrongAccountError
@@ -431,15 +438,22 @@ class _JobLoop:
     # Tasks
 
     def _carry_out_tasks(self) -> None:
-        """Read the account once, and then carry out every task that was waiting before.
+        """Read the account once, and then carry out the tasks that were waiting before.
 
-        The tasks still wait after a listing that failed.
+        Collecting can take minutes, so the tasks from the second collection on wait for the
+        next round, and a batch can go first. All tasks still wait after a listing that failed.
         """
         ready_tasks = []
+        has_collected = False
         for task in read_pending_tasks(self.connection):
+            if isinstance(task.request, CollectRequest):
+                if has_collected:
+                    break
+                has_collected = True
             try:
-                ready_tasks.append((task, resolve_accounts(task.request, self._find_did)))
-            except (CandidatesError, IdentityError, XrpcError) as error:
+                accounts = resolve_accounts(task.request, self._find_did, self._collect)
+                ready_tasks.append((task, accounts))
+            except (CandidatesError, CollectionError, IdentityError, XrpcError) as error:
                 name = fail_task(self.connection, task.task_id, error, self.clock.now())
                 _LOGGER.info("Task %d: failed (%s)", task.task_id, name)
         if not ready_tasks:
@@ -475,6 +489,17 @@ class _JobLoop:
                 if failure_count == MAXIMUM_PAGE_FAILURES:
                     raise
                 self.waits.wait_to_retry(error, failure_count)
+
+    def _collect(self, page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
+        """Read the accounts that a page leads to. If the worker has to stop, the task waits."""
+        return collect_accounts(
+            self.client,
+            page,
+            kinds,
+            maximum_count=self.maximum_job_size,
+            wait_to_retry=self.waits.wait_to_retry,
+            on_read=lambda _: self.lifecycle.check_in(),
+        )
 
     # Listings
 

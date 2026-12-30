@@ -53,6 +53,8 @@ LIST_RECORDS = "com.atproto.repo.listRecords"
 APPLY_WRITES = "com.atproto.repo.applyWrites"
 SESSION_METHODS = "com.atproto.server."
 APP_PASSWORD = "synthetic-app-password"
+POST_URL = "https://bsky.app/profile/did:plc:author/post/3aaaaaaaaaaaa"
+POST_URI = "at://did:plc:author/app.bsky.feed.post/3aaaaaaaaaaaa"
 ALICE = "did:plc:alice"
 BOB = "did:plc:bob"
 CAROL = "did:plc:carol"
@@ -959,6 +961,73 @@ def test_a_program_can_block_and_revert_without_reading_prose(
     assert bluesky.blocks == {}
 
 
+def test_collected_accounts_become_a_job_that_blocks_them(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    bluesky.app_view.reposters[POST_URI] = {BOB: "bob.example", CAROL: "carol.example"}
+    bluesky.follow(CAROL)
+
+    assert _command(tmp_path, bluesky, clock, "collect", POST_URL, "--likers", "--reposters") == 0
+
+    output = capsys.readouterr().out
+    assert output.startswith("Job 1 would block 2 accounts.\n\nLeft out:\n  following: 1\n")
+    assert output.endswith("bluesky-blocker start 1 --expect 2\n")
+    assert _command(tmp_path, bluesky, clock, "start", "1", "--expect", "2") == 0
+    _run_worker(tmp_path, bluesky, clock)
+    assert sorted(bluesky.blocks.values()) == [ALICE, BOB]
+
+
+def test_collect_can_include_followed_accounts(
+    tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    bluesky.follow(ALICE)
+
+    options = ["--likers", "--include-followed"]
+    result = _json_command(tmp_path, bluesky, clock, capsys, "collect", POST_URL, *options)
+
+    assert result["accounts_to_block"] == 1
+
+
+@pytest.mark.parametrize(
+    ("arguments", "name"),
+    [
+        ([POST_URL], "invalid_input"),
+        ([POST_URL, "--followers"], "invalid_input"),
+        (["https://example.com/", "--likers"], "invalid_input"),
+        ([f"{POST_URL}b", "--likers"], "page_not_found"),
+        ([POST_URL, "--reposters"], "no_accounts"),
+        ([POST_URL, "--likers"], "too_many_accounts"),
+    ],
+)
+def test_collect_that_is_refused_has_a_named_error_and_saves_nothing(
+    tmp_path: Path,
+    bluesky: FakeBluesky,
+    clock: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    name: str,
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", BOB: "bob.example"}
+
+    document = _json_command(
+        tmp_path,
+        bluesky,
+        clock,
+        capsys,
+        "collect",
+        *arguments,
+        exit_status=1,
+        settings={"BLUESKY_BLOCKER_MAX_JOB_SIZE": "1"},
+    )
+
+    assert document["error"]["name"] == name
+    # It fails before the minutes that it takes to read the account.
+    assert bluesky.requests == []
+    assert _json_command(tmp_path, bluesky, clock, capsys, "status")["jobs"] == []
+
+
 def test_json_status_has_the_worker_and_the_jobs(
     tmp_path: Path, bluesky: FakeBluesky, clock: FakeClock, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1005,7 +1074,7 @@ def test_json_rebuild_lists_and_returns_lost_blocks(
     assert rebuilt == {"job_id": 1, "block_count": 2, "is_new": True}
 
 
-@pytest.mark.parametrize("command", ["preview", "start", "resume", "revert"])
+@pytest.mark.parametrize("command", ["preview", "collect", "start", "resume", "revert"])
 def test_background_command_sends_nothing_and_names_its_task(
     tmp_path: Path,
     bluesky: FakeBluesky,
@@ -1020,10 +1089,12 @@ def test_background_command_sends_nothing_and_names_its_task(
     assert _command(tmp_path, bluesky, clock, "cancel", "3") == 0
     arguments = {
         "preview": ["--dids", str(tmp_path / "accounts.txt")],
+        "collect": [POST_URL, "--likers"],
         "start": ["2", "--expect", "1"],
         "resume": ["3"],
         "revert": ["1"],
     }[command]
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
     request_count = len(bluesky.requests)
 
     task = _json_command(tmp_path, bluesky, clock, capsys, command, *arguments, "--background")
@@ -1031,13 +1102,14 @@ def test_background_command_sends_nothing_and_names_its_task(
     assert _command(tmp_path, bluesky, clock, "task", "1") == 0
     assert capsys.readouterr().out == f"Task 1 ({command}): waits for the worker\n"
     assert len(bluesky.requests) == request_count
+    assert bluesky.app_view.requests == []
 
     _run_worker(tmp_path, bluesky, clock)
     finished = _json_command(tmp_path, bluesky, clock, capsys, "task", "1")
     assert finished["status"] == "done"
     assert (
         finished["result"]["job_id"]
-        == {"preview": 4, "start": 2, "resume": 3, "revert": 4}[command]
+        == {"preview": 4, "collect": 4, "start": 2, "resume": 3, "revert": 4}[command]
     )
     assert finished["error"] is None
     assert _command(tmp_path, bluesky, clock, "task", "1") == 0

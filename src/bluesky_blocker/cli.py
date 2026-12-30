@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from bluesky_blocker import __version__
@@ -51,6 +52,7 @@ from bluesky_blocker.ledger import (
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import PendingSignIn, SignInError, WrongAddressError, read_code
 from bluesky_blocker.operations import (
+    CollectRequest,
     Outcome,
     PreviewRequest,
     QueuedJob,
@@ -80,7 +82,14 @@ from bluesky_blocker.xrpc import XrpcClient
 # These commands run until they are stopped, or answer only with their exit status.
 _COMMANDS_WITHOUT_JSON = frozenset({"worker", "healthcheck"})
 # These commands read all follows and blocks of the account, which takes minutes.
-_BACKGROUND_COMMANDS = ("preview", "start", "resume", "revert")
+_BACKGROUND_COMMANDS = ("preview", "collect", "start", "resume", "revert")
+
+_COLLECTED_ACCOUNTS = {
+    "likers": "a post",
+    "reposters": "a post",
+    "followers": "a profile",
+    "members": "a list",
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sign_in_command(commands)
     _add_sign_out_command(commands)
     _add_preview_command(commands)
+    _add_collect_command(commands)
     _add_items_command(commands)
     _add_status_command(commands)
     _add_choice_command(commands, "select", Choice.SELECTED)
@@ -294,11 +304,7 @@ def _add_preview_command(commands: "argparse._SubParsersAction[argparse.Argument
     preview.add_argument(
         "--dids", action="store_true", help="read a plain list with one DID or handle per line"
     )
-    preview.add_argument(
-        "--include-followed",
-        action="store_true",
-        help="also block the accounts that you follow, which are left out otherwise",
-    )
+    _add_include_followed_option(preview)
     preview.add_argument(
         "file", metavar="FILE", help="a candidates file, or a list with --dids; - is stdin"
     )
@@ -314,6 +320,37 @@ def _run_preview(arguments: argparse.Namespace, session: _Session) -> int:
     return _run_operation(arguments, session, request)
 
 
+def _add_collect_command(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    collect = commands.add_parser(
+        "collect", help="save a job for the accounts of a post, a profile, or a list"
+    )
+    collect.add_argument("url", metavar="URL", help="the address of the page on bsky.app")
+    for name, page in _COLLECTED_ACCOUNTS.items():
+        collect.add_argument(f"--{name}", action="store_true", help=f"the {name} of {page}")
+    _add_include_followed_option(collect)
+    collect.set_defaults(handle_command=_run_collect)
+
+
+def _run_collect(arguments: argparse.Namespace, session: _Session) -> int:
+    request = CollectRequest(
+        url=arguments.url,
+        likers=arguments.likers,
+        reposters=arguments.reposters,
+        followers=arguments.followers,
+        members=arguments.members,
+        include_followed=arguments.include_followed,
+    )
+    return _run_operation(arguments, session, request)
+
+
+def _add_include_followed_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--include-followed",
+        action="store_true",
+        help="also block the accounts that you follow, which are left out otherwise",
+    )
+
+
 def _run_operation(arguments: argparse.Namespace, session: _Session, request: Request) -> int:
     """Read the account and do what the request asks for, or leave both to the worker."""
     if arguments.background:
@@ -327,7 +364,11 @@ def _run_operation(arguments: argparse.Namespace, session: _Session, request: Re
         return 0
     check_request(session.connection, request)
     access = _account_access(session)
-    accounts = resolve_accounts(request, access.find_did)
+    accounts = resolve_accounts(
+        request,
+        access.find_did,
+        partial(access.collect, maximum_count=session.settings.maximum_job_size),
+    )
     current = access.list_current()
     outcome = carry_out(
         session.connection,

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
-from bluesky_blocker.candidates import CandidatesError, normalize_account
+from bluesky_blocker.candidates import CandidatesError, SourceKind, normalize_account
 from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.identity import resolve_handle
 from bluesky_blocker.repository import retry_read
@@ -36,15 +36,6 @@ _NOT_FOUND_MESSAGES = ("Actor not found", "List not found")
 _Profile = tuple[str, str | None]
 
 
-class Relation(StrEnum):
-    """What connects an account to the page."""
-
-    LIKE = "like"
-    REPOST = "repost"
-    FOLLOWER = "follower"
-    MEMBER = "member"
-
-
 class PageType(StrEnum):
     """The pages that lead to accounts."""
 
@@ -53,11 +44,19 @@ class PageType(StrEnum):
     LIST = "list"
 
 
-class PageNotFoundError(Exception):
+class CollectionError(Exception):
+    """The accounts of a page cannot be used. Another try would end in the same way."""
+
+
+class PageNotFoundError(CollectionError):
     """The post, profile, or list does not exist, or Bluesky does not show it any more."""
 
 
-class TooManyAccountsError(Exception):
+class NoAccountsError(CollectionError):
+    """The page leads to nobody."""
+
+
+class TooManyAccountsError(CollectionError):
     """The page leads to more accounts than allowed."""
 
     def __init__(self, maximum_count: int) -> None:
@@ -95,7 +94,7 @@ class CollectedAccount:
 
     did: str
     handle: str | None
-    relations: frozenset[Relation]
+    kinds: frozenset[SourceKind]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,9 +110,11 @@ class CollectedPage:
 
 @dataclass(frozen=True, kw_only=True)
 class _Reader:
-    """How to read the accounts with one relation to a page."""
+    """How to read the accounts that one kind of source connects to a page."""
 
     page_type: PageType
+    # What people call these accounts.
+    name: str
     method: str
     # The parameter that names the page, and the member of the response with the entries.
     parameter: str
@@ -122,30 +123,34 @@ class _Reader:
     profile: str | None
 
 
-_READERS: Mapping[Relation, _Reader] = {
-    Relation.LIKE: _Reader(
+_READERS: Mapping[SourceKind, _Reader] = {
+    SourceKind.LIKE: _Reader(
         page_type=PageType.POST,
+        name="likers",
         method="app.bsky.feed.getLikes",
         parameter="uri",
         entries="likes",
         profile="actor",
     ),
-    Relation.REPOST: _Reader(
+    SourceKind.REPOST: _Reader(
         page_type=PageType.POST,
+        name="reposters",
         method="app.bsky.feed.getRepostedBy",
         parameter="uri",
         entries="repostedBy",
         profile=None,
     ),
-    Relation.FOLLOWER: _Reader(
+    SourceKind.FOLLOWER: _Reader(
         page_type=PageType.PROFILE,
+        name="followers",
         method="app.bsky.graph.getFollowers",
         parameter="actor",
         entries="followers",
         profile=None,
     ),
-    Relation.MEMBER: _Reader(
+    SourceKind.MEMBER: _Reader(
         page_type=PageType.LIST,
+        name="members",
         method="app.bsky.graph.getList",
         parameter="list",
         entries="items",
@@ -169,42 +174,49 @@ def parse_page_url(text: str) -> Page:
     return Page(type=page_type[match["type"]], account=account, key=match["key"])
 
 
-def check_relations(page: Page, relations: Collection[Relation]) -> None:
-    """Raise CandidatesError if there is no relation, or one that this type of page lacks."""
-    possible = [name for name, reader in _READERS.items() if reader.page_type == page.type]
-    if not relations or not set(relations) <= set(possible):
-        raise CandidatesError(f"choose from these for a {page.type}: {', '.join(possible)}")
+def check_kinds(page: Page, kinds: Collection[SourceKind]) -> None:
+    """Raise CandidatesError if there is no kind, or one that this type of page does not have."""
+    readers = {kind: reader for kind, reader in _READERS.items() if reader.page_type == page.type}
+    if not kinds or not set(kinds) <= readers.keys():
+        names = " or ".join(reader.name for reader in readers.values())
+        raise CandidatesError(f"a {page.type} needs a choice of its {names}, and of nothing else")
+
+
+def describe_accounts(page: Page, kinds: Collection[SourceKind]) -> str:
+    """Say which accounts a collection has, such as `likers and reposters of` a URL."""
+    names = " and ".join(reader.name for kind, reader in _READERS.items() if kind in kinds)
+    return f"{names} of {page.url}"
 
 
 def collect_accounts(
     client: XrpcClient,
     page: Page,
-    relations: Collection[Relation],
+    kinds: Collection[SourceKind],
     *,
     maximum_count: int,
     wait_to_retry: Callable[[XrpcError, int], None],
     on_read: Callable[[int], None] | None = None,
 ) -> CollectedPage:
-    """Read every account that has one of the relations to a page.
+    """Read every account that one of these kinds of source connects to a page.
 
     `wait_to_retry` works as in `Repository.list_records`, for each request. After each part of
     a list, `on_read` receives the number of accounts so far. It can raise to end the
     collection.
 
-    Raises CandidatesError if the relations do not fit the page, PageNotFoundError if there is
+    Raises CandidatesError if the kinds do not fit the page, PageNotFoundError if there is
     no such page, and TooManyAccountsError as soon as there are more than `maximum_count`
     accounts. Raises XrpcError or IdentityError if Bluesky keeps failing.
     """
-    check_relations(page, relations)
+    check_kinds(page, kinds)
     page = _find_page(client, page, wait_to_retry)
     handles: dict[str, str | None] = {}
-    found_relations: dict[str, set[Relation]] = {}
-    # In the order of the enumeration, so that the order of the result does not vary.
-    for relation in (relation for relation in Relation if relation in relations):
-        for part in _read_parts(client, page, _READERS[relation], wait_to_retry):
+    found_kinds: dict[str, set[SourceKind]] = {}
+    # In a fixed order, so that the order of the result does not depend on the caller.
+    for kind in (kind for kind in _READERS if kind in kinds):
+        for part in _read_parts(client, page, _READERS[kind], wait_to_retry):
             for did, handle in part:
                 handles[did] = handle
-                found_relations.setdefault(did, set()).add(relation)
+                found_kinds.setdefault(did, set()).add(kind)
             if len(handles) > maximum_count:
                 raise TooManyAccountsError(maximum_count)
             if on_read is not None:
@@ -212,7 +224,7 @@ def collect_accounts(
     return CollectedPage(
         page=page,
         accounts=tuple(
-            CollectedAccount(did=did, handle=handle, relations=frozenset(found_relations[did]))
+            CollectedAccount(did=did, handle=handle, kinds=frozenset(found_kinds[did]))
             for did, handle in handles.items()
         ),
     )
@@ -251,7 +263,7 @@ def _read_parts(
     reader: _Reader,
     wait_to_retry: Callable[[XrpcError, int], None],
 ) -> Iterator[list[_Profile]]:
-    """Read the accounts with one relation to a page, in parts of at most 100.
+    """Read one kind of account of a page, in parts of at most 100.
 
     Bluesky leaves out hidden accounts, so a part that is short or empty is not the last one.
     An account can be in two parts, because the list can change between them.

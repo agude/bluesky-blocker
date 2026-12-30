@@ -1,4 +1,6 @@
-"""The operations that need the account's current follows and blocks: preview, start, resume, revert.
+"""The operations that need the account's current follows and blocks.
+
+They are preview, collect, start, resume, and revert.
 
 Reading the account takes minutes, so a command and the worker can each do it. Both use this
 module, so that a request has the same result either way.
@@ -8,11 +10,29 @@ then read the account and call `carry_out`.
 """
 
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 
-from bluesky_blocker.candidates import CandidatesError, parse_account_list, parse_candidates
+from bluesky_blocker.candidates import (
+    Account,
+    Candidates,
+    CandidatesError,
+    Post,
+    Source,
+    SourceKind,
+    parse_account_list,
+    parse_candidates,
+)
+from bluesky_blocker.collection import (
+    CollectedPage,
+    NoAccountsError,
+    Page,
+    check_kinds,
+    describe_accounts,
+    parse_page_url,
+)
 from bluesky_blocker.jobs import (
     AccountLists,
     JobSummary,
@@ -71,7 +91,30 @@ class RevertRequest:
     include_overlapping: bool = False
 
 
-Request = PreviewRequest | StartRequest | ResumeRequest | RevertRequest
+@dataclass(frozen=True, kw_only=True)
+class CollectRequest:
+    """Save the accounts that a page of bsky.app leads to as a preview."""
+
+    url: str
+    likers: bool = False
+    reposters: bool = False
+    followers: bool = False
+    members: bool = False
+    include_followed: bool = False
+
+    @property
+    def kinds(self) -> frozenset[SourceKind]:
+        """The kinds of account that were asked for."""
+        choices = {
+            SourceKind.LIKE: self.likers,
+            SourceKind.REPOST: self.reposters,
+            SourceKind.FOLLOWER: self.followers,
+            SourceKind.MEMBER: self.members,
+        }
+        return frozenset(kind for kind, is_chosen in choices.items() if is_chosen)
+
+
+Request = PreviewRequest | CollectRequest | StartRequest | ResumeRequest | RevertRequest
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,6 +124,9 @@ class QueuedJob:
     job_id: int
     action: JobAction
 
+
+# The accounts of a new preview. Only a candidates file and a page have sources for them.
+NewAccounts = Candidates | tuple[NamedAccount, ...]
 
 Outcome = JobSummary | RevertSummary | QueuedJob
 
@@ -97,6 +143,8 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
             parse_account_list(request.text)
         case PreviewRequest():
             parse_candidates(request.text)
+        case CollectRequest():
+            check_kinds(parse_page_url(request.url), request.kinds)
         case StartRequest():
             require_status(connection, request.job_id, JobStatus.PREVIEW)
         case ResumeRequest():
@@ -113,20 +161,37 @@ def check_request(connection: sqlite3.Connection, request: Request) -> None:
 
 
 def resolve_accounts(
-    request: Request, find_did: Callable[[str], str | None]
-) -> tuple[NamedAccount, ...]:
-    """Resolve the entries of a plain list to DIDs, in the order of the list.
+    request: Request,
+    find_did: Callable[[str], str | None],
+    collect: Callable[[Page, AbstractSet[SourceKind]], CollectedPage],
+) -> NewAccounts:
+    """Return the accounts of a new preview, or nothing for any other request.
 
-    Any other request has no entries. An entry with a colon is a DID. Any other entry is a
-    handle, and `find_did` returns None if nobody has it.
+    `find_did` returns the DID of a handle, or None if nobody has it. `collect` reads the
+    accounts of a page. Neither is called for a candidates file.
 
-    Raises CandidatesError if two entries are the same account.
+    Raises CandidatesError if two entries of a plain list are the same account, and
+    NoAccountsError if a page leads to nobody.
     """
-    if not isinstance(request, PreviewRequest) or not request.is_plain_list:
-        return ()
+    match request:
+        case PreviewRequest(is_plain_list=True):
+            return _resolve_entries(parse_account_list(request.text), find_did)
+        case PreviewRequest():
+            return parse_candidates(request.text)
+        case CollectRequest():
+            collected = collect(parse_page_url(request.url), request.kinds)
+            return _make_candidates(collected, request.kinds)
+        case _:
+            return ()
+
+
+def _resolve_entries(
+    entries: Iterable[str], find_did: Callable[[str], str | None]
+) -> tuple[NamedAccount, ...]:
+    """Find the DIDs of a plain list, in its order. An entry with a colon is a DID already."""
     accounts: list[NamedAccount] = []
     entry_by_did: dict[str, str] = {}
-    for entry in parse_account_list(request.text):
+    for entry in entries:
         if ":" in entry:
             account = NamedAccount(did=entry)
         else:
@@ -139,13 +204,34 @@ def resolve_accounts(
     return tuple(accounts)
 
 
+def _make_candidates(collected: CollectedPage, kinds: AbstractSet[SourceKind]) -> Candidates:
+    """Give each collected account the page as its source."""
+    description = describe_accounts(collected.page, kinds)
+    if not collected.accounts:
+        raise NoAccountsError(f"there are no {description}")
+    url = collected.page.url
+    return Candidates(
+        rule=description,
+        target_author_dids=frozenset(),
+        posts=(Post(url=url, reason=description),),
+        accounts=tuple(
+            Account(
+                did=account.did,
+                handle=account.handle,
+                sources=tuple(Source(kind=kind, post_url=url) for kind in sorted(account.kinds)),
+            )
+            for account in collected.accounts
+        ),
+    )
+
+
 def carry_out(
     connection: sqlite3.Connection,
     request: Request,
     current: CurrentLists,
     now: datetime,
     *,
-    accounts: Sequence[NamedAccount],
+    accounts: NewAccounts,
     maximum_job_size: int,
 ) -> Outcome:
     """Do what a request asks for. `accounts` is the result of `resolve_accounts`.
@@ -153,18 +239,14 @@ def carry_out(
     Raises CandidatesError or JobError, and then queues nothing.
     """
     match request:
-        case PreviewRequest(is_plain_list=True):
+        case PreviewRequest() | CollectRequest():
+            include_followed = request.include_followed
+            if isinstance(accounts, Candidates):
+                return preview_candidates(
+                    connection, accounts, current.lists, now, include_followed=include_followed
+                )
             return preview_accounts(
-                connection, accounts, current.lists, now, include_followed=request.include_followed
-            )
-        case PreviewRequest():
-            candidates = parse_candidates(request.text)
-            return preview_candidates(
-                connection,
-                candidates,
-                current.lists,
-                now,
-                include_followed=request.include_followed,
+                connection, accounts, current.lists, now, include_followed=include_followed
             )
         case StartRequest():
             return _start(connection, request, current, now, maximum_job_size)
