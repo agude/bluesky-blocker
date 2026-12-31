@@ -285,6 +285,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |
 | `POST /api/jobs/JOB/resume` | `resume JOB`, as a task | |
 | `POST /api/jobs/JOB/revert` | `revert JOB`, as a task | `post_url`, `include_overlapping` |
+| `POST /api/jobs/JOB/rerun` | None. Collects the same page as a single-page `collect` job into a new preview, as a task | |
 | `POST /api/connections`, `GET /api/connections/CONNECTION` | None. The first asks the worker for a `link`, where the owner of the account gives it the right to block | |
 | `GET /health` | None. It needs no token, and says only that the service answers | |
 
@@ -305,7 +306,9 @@ its name and picture, and lets you leave some out. Nobody is blocked until you c
 worker does all of the work, so you can close the page at any time and go on in another browser.
 
 The page "Jobs" has every job, also those of commands and bots. From there, you can stop a job, let it
-go on, or undo it. An undo first shows how many accounts it would unblock, and waits until you confirm.
+go on, undo it, or rerun a collected page as a new preview that keeps your manual exclusions and
+leaves out accounts you already block or follow. An undo first shows how many accounts it would
+unblock, and waits until you confirm.
 
 Names, pictures, and descriptions come straight from Bluesky's public API to the browser. The website
 does not store them.

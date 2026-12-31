@@ -19,13 +19,21 @@ from fake_pds import FakeBluesky, FakePds, Fault, ReceivedRequest
 from bluesky_blocker import worker as worker_module
 from bluesky_blocker.candidates import CandidatesError
 from bluesky_blocker.config import DEFAULT_DAILY_CAP, DEFAULT_HOURLY_CAP, Settings
+from bluesky_blocker.exclusions import Choice
 from bluesky_blocker.job_posts import list_job_posts
-from bluesky_blocker.jobs import AccountLists, JobStateError, cancel_job, start_job
+from bluesky_blocker.jobs import (
+    AccountLists,
+    JobStateError,
+    cancel_job,
+    set_choices,
+    start_job,
+)
 from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger, transaction
 from bluesky_blocker.operations import (
     CollectRequest,
     PreviewRequest,
     Request,
+    RerunRequest,
     ResumeRequest,
     RevertRequest,
     StartRequest,
@@ -892,3 +900,71 @@ def test_task_does_not_wait_for_many_posts(
     assert finished_at is not None
     assert finished_at - asked_at < timedelta(seconds=2)
     assert [post.content.text for post in list_job_posts(ledger, 1)] == ["Hello"]
+
+
+def test_rerun_creates_new_preview_excluding_existing_blocks(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    first_task = add_task(ledger, CollectRequest(url=POST_URL, likers=True, reposters=True), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    first_job_id = read_result(ledger, first_task)["job_id"]
+    add_task(ledger, StartRequest(job_id=first_job_id, expected_count=1), NOW + MINUTE)
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+    assert set(bluesky.blocks.values()) == {ALICE}
+
+    # A week later: a new liker and a first reposter appear on the same post.
+    bluesky.app_view.likers[POST_URI][BOB] = "bob.example"
+    bluesky.app_view.reposters[POST_URI] = {CAROL: "carol.example"}
+    rerun_task = add_task(ledger, RerunRequest(job_id=first_job_id), NOW + 2 * MINUTE)
+    run_worker(tmp_path, bluesky, clock, until=NOW + 3 * MINUTE)
+
+    result = read_result(ledger, rerun_task)
+    assert result["job_id"] != first_job_id
+    assert result["status"] == "preview"
+    assert result["accounts_to_block"] == 2
+    assert result["excluded"]["already_blocked"] == 1
+    assert set(bluesky.blocks.values()) == {ALICE}
+
+
+def test_rerun_keeps_deselections_and_does_not_carry_include_followed(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", BOB: "bob.example"}
+    bluesky.follow(BOB)
+    first_task = add_task(
+        ledger,
+        CollectRequest(url=POST_URL, likers=True, include_followed=True),
+        NOW,
+    )
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    first_job_id = read_result(ledger, first_task)["job_id"]
+    set_choices(ledger, first_job_id, {ALICE}, Choice.DESELECTED)
+
+    rerun_task = add_task(ledger, RerunRequest(job_id=first_job_id), NOW + MINUTE)
+    with pytest.raises(JobStateError, match="already has a rerun waiting"):
+        add_task(ledger, RerunRequest(job_id=first_job_id), NOW + MINUTE)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+
+    result = read_result(ledger, rerun_task)
+    assert result["accounts_to_block"] == 0
+    assert result["excluded"]["deselected"] == 1
+    assert result["excluded"]["following"] == 1
+
+
+def test_rerun_fails_cleanly_when_sources_disappear_before_running(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    first_task = add_task(ledger, CollectRequest(url=POST_URL, likers=True), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    first_job_id = read_result(ledger, first_task)["job_id"]
+    rerun_task = add_task(ledger, RerunRequest(job_id=first_job_id), NOW + MINUTE)
+    with transaction(ledger):
+        ledger.execute("DELETE FROM item_sources")
+        ledger.execute("DELETE FROM posts")
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
+
+    assert read_error_name(ledger, rerun_task) == "job_refused"

@@ -14,7 +14,7 @@ from bluesky_blocker.clock import from_microseconds
 from bluesky_blocker.config import Settings
 from bluesky_blocker.exclusions import Exclusion
 from bluesky_blocker.health import describe_silence
-from bluesky_blocker.jobs import TIE_KIND, UnknownJobError
+from bluesky_blocker.jobs import TIE_KIND, UnknownJobError, find_rerunnable_job_ids
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, read_snapshot
 from bluesky_blocker.limits import Caps, SentBatch, choose_batch_size, find_next_send_time
 from bluesky_blocker.oauth import SignIn
@@ -52,6 +52,8 @@ class JobReport:
     followed_pending_count: int
     # The accounts that the user may know.
     tie_counts: Mapping[ItemStatus, int]
+    # Whether this job has posts or pages that can be collected again into a new preview.
+    can_rerun: bool
     error: str | None
     created_at: datetime
     started_at: datetime | None
@@ -123,6 +125,7 @@ def read_report(
         counts, followed_counts = _read_item_counts(connection, job_ids)
         excluded = _read_exclusion_counts(connection, job_ids)
         tie_counts = _read_tie_counts(connection, job_ids)
+        rerunnable_job_ids = find_rerunnable_job_ids(connection)
         ties_are_complete = are_ties_complete(connection)
         # With min(), SQLite takes the other columns from the row that has the minimum.
         posts = {
@@ -174,6 +177,7 @@ def read_report(
             followed_count=sum(followed_counts[job_id].values()),
             followed_pending_count=followed_counts[job_id][ItemStatus.PENDING],
             tie_counts=tie_counts[job_id],
+            can_rerun=job_id in rerunnable_job_ids,
             error=error,
             created_at=from_microseconds(created_at),
             started_at=_optional_time(started_at),

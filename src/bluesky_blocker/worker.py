@@ -54,7 +54,7 @@ from bluesky_blocker.did import DID_PATTERN
 from bluesky_blocker.health import HEARTBEAT_FILE
 from bluesky_blocker.identity import IdentityError, find_pds, resolve_handles
 from bluesky_blocker.job_posts import read_missing_posts
-from bluesky_blocker.jobs import AccountLists
+from bluesky_blocker.jobs import AccountLists, JobError
 from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import SignInError
@@ -62,6 +62,7 @@ from bluesky_blocker.operations import (
     CollectRequest,
     CurrentLists,
     NewAccounts,
+    RerunRequest,
     find_accounts_to_check,
     only_saves_preview,
     resolve_accounts,
@@ -572,16 +573,19 @@ class _JobLoop:
         ready_tasks = []
         has_collected = False
         for task in read_pending_tasks(self.connection):
-            if isinstance(task.request, CollectRequest):
+            if isinstance(task.request, (CollectRequest, RerunRequest)):
                 if has_collected:
                     break
                 has_collected = True
             try:
                 accounts = resolve_accounts(
-                    task.request, self._find_dids, partial(self._collect, task.task_id)
+                    task.request,
+                    self._find_dids,
+                    partial(self._collect, task.task_id),
+                    connection=self.connection,
                 )
                 ready_tasks.append((task, accounts))
-            except (CandidatesError, CollectionError, IdentityError, XrpcError) as error:
+            except (CandidatesError, CollectionError, IdentityError, JobError, XrpcError) as error:
                 name = fail_task(self.connection, task.task_id, error, self.clock.now())
                 _LOGGER.info("Task %d: failed (%s)", task.task_id, name)
         if not ready_tasks:

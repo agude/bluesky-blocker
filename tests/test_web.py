@@ -300,7 +300,13 @@ def test_documents_are_those_of_the_command_line(
     assert compare("posts 1", "GET", "/api/jobs/1/posts")["posts"] == []
     (job,) = compare("status 3", "GET", "/api/jobs/3")["jobs"]
     assert (job["post_count"], job["first_post"]["author_did"]) == (1, AUTHOR)
+    assert job["can_rerun"] is True
+    assert compare("status 1", "GET", "/api/jobs/1")["jobs"][0]["can_rerun"] is False
     assert len(compare("task", "GET", "/api/tasks")["tasks"]) == 4
+    rerun_task = by_api.api.post("/api/jobs/3/rerun")
+    assert (rerun_task["operation"], rerun_task["request"]) == ("rerun", {"job_id": 3})
+    duplicate = by_api.api.send("POST", "/api/jobs/3/rerun", json={})
+    assert (duplicate.status_code, read_error_name(duplicate)) == (409, "wrong_job_state")
 
 
 def test_cancelled_job_is_resumed(api: Api, ledger: sqlite3.Connection) -> None:
@@ -355,6 +361,7 @@ def test_discarding_a_preview_does_not_stop_a_job(api: Api, ledger: sqlite3.Conn
         ("/api/jobs/1/choices", {"dids": [ALICE], "choice": []}),
         ("/api/jobs/1/revert", {"post_url": "\ud800"}),
         ("/api/jobs/1/revert", {"\ud800": True}),
+        ("/api/jobs/1/rerun", {"include_followed": True}),
         ("/api/previews", []),
         ("/api/previews", None),
     ],
@@ -417,6 +424,8 @@ def test_query_that_is_not_valid_is_refused(
         ("POST", "/api/jobs/1/choices", {"dids": [BOB], "choice": None}, 404, "unknown_account"),
         ("POST", "/api/jobs/1/resume", {}, 409, "wrong_job_state"),
         ("POST", "/api/jobs/1/revert", {}, 409, "wrong_job_state"),
+        ("POST", "/api/jobs/9/rerun", {}, 404, "unknown_job"),
+        ("POST", "/api/jobs/1/rerun", {}, 409, "job_refused"),
         (
             "POST",
             "/api/jobs/1/choices",

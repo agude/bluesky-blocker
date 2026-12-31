@@ -290,15 +290,32 @@ export function describeItem(item) {
 }
 
 /**
- * Find the newest task that is about a job. `tasks` has the newest first.
+ * Find the newest non-rerun task that is about a job. `tasks` has the newest first.
  *
  * It shows after a reload, or in another browser, that the job is about to start, or why it did
  * not. A failure is old news once the job has another state.
  */
 export function findJobTask(tasks, job) {
-  const task = tasks.find((candidate) => candidate.request?.job_id === job.job_id);
+  const task = tasks.find(
+    (candidate) =>
+      candidate.operation !== "rerun" && candidate.request?.job_id === job.job_id,
+  );
   if (task === undefined || task.status === "done") return null;
   if (task.status === "failed" && !STATES_BEFORE[task.operation]?.includes(job.status)) return null;
+  return task;
+}
+
+/**
+ * Find the newest rerun task for a job. Kept separate from `findJobTask` so a pending rerun
+ * never hides Stop, Start, Discard, or Undo, and a later Start never hides a pending rerun.
+ */
+export function findRerunTask(tasks, job) {
+  const task = tasks.find(
+    (candidate) =>
+      candidate.operation === "rerun" && candidate.request?.job_id === job.job_id,
+  );
+  if (task === undefined || task.status === "done") return null;
+  if (task.status === "failed" && !job.can_rerun) return null;
   return task;
 }
 
@@ -307,9 +324,15 @@ const STATES_BEFORE = {
   start: ["preview"],
   resume: ["cancelled", "failed"],
   revert: ["completed", "cancelled", "failed"],
+  rerun: ["preview", "queued", "running", "cancelling", "cancelled", "completed", "failed"],
 };
 
-const VERBS = { start: "start", resume: "continue", revert: "count what to undo" };
+const VERBS = {
+  start: "start",
+  resume: "continue",
+  revert: "count what to undo",
+  rerun: "run again",
+};
 
 /** Say what a task does to its job now, or why it failed. */
 export function describeJobTask(task) {
@@ -465,22 +488,24 @@ function isTargetReady(undo, jobs) {
 }
 
 /**
- * Return what a person can do with a job now: start, discard, stop, resume, or undo.
+ * Return what a person can do with a job now: start, discard, stop, resume, undo, or rerun.
  *
- * While a task for the job waits, nothing, because the task would then fail or surprise.
+ * While a start, resume, or revert task for the job waits, nothing, because the task would then
+ * fail or surprise. A pending rerun hides only "rerun" so Stop, Start, and Undo stay reachable.
  */
-export function listActions(job, jobs, task) {
+export function listActions(job, jobs, task, rerunTask = null) {
   if (task?.status === "pending") return [];
+  const rerun = job.can_rerun && rerunTask?.status !== "pending" ? ["rerun"] : [];
   if (job.status === "preview") {
     // An undo without a block to delete still matters. It leaves the blocks to the other jobs.
     const canStart =
       job.action === "block"
         ? countChanges(job) > 0
         : countChanges(job) !== null && isTargetReady(job, jobs);
-    return canStart ? ["start", "discard"] : ["discard"];
+    return canStart ? ["start", ...rerun, "discard"] : [...rerun, "discard"];
   }
-  if (job.status === "queued" || job.status === "running") return ["stop"];
-  if (job.started_at === null || job.status === "cancelling") return [];
+  if (job.status === "queued" || job.status === "running") return ["stop", ...rerun];
+  if (job.started_at === null || job.status === "cancelling") return rerun;
 
   const canChange =
     job.action === "block" ? findUndo(job, jobs) === null : isTargetReady(job, jobs);
@@ -489,6 +514,7 @@ export function listActions(job, jobs, task) {
   const itemsLeft = job.counts.pending + job.counts.failed;
   if (hasStopped && itemsLeft > 0 && canChange) actions.push("resume");
   if (job.action === "block" && job.counts.applied > 0 && canChange) actions.push("undo");
+  actions.push(...rerun);
   return actions;
 }
 

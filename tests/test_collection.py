@@ -17,6 +17,7 @@ from bluesky_blocker.collection import (
     TooManyAccountsError,
     collect_accounts,
     describe_accounts,
+    parse_description,
     parse_page_url,
 )
 from bluesky_blocker.errors import make_error_document
@@ -433,3 +434,41 @@ def test_unknown_handle_is_looked_up_once(api: FakeAppView) -> None:
     with pytest.raises(PageNotFoundError, match=r"nobody has the handle nobody\.example"):
         collect(api, "https://bsky.app/profile/nobody.example/post/3a", SourceKind.LIKE)
     assert [method for method, _ in api.requests] == [RESOLVE]
+
+
+@pytest.mark.parametrize(
+    ("url", "kinds"),
+    [
+        (POST_URL, frozenset({SourceKind.AUTHOR})),
+        (POST_URL, frozenset({SourceKind.LIKE})),
+        (POST_URL, frozenset({SourceKind.REPOST})),
+        (POST_URL, frozenset({SourceKind.AUTHOR, SourceKind.LIKE})),
+        (POST_URL, frozenset({SourceKind.AUTHOR, SourceKind.REPOST})),
+        (POST_URL, frozenset({SourceKind.LIKE, SourceKind.REPOST})),
+        (POST_URL, frozenset({SourceKind.AUTHOR, SourceKind.LIKE, SourceKind.REPOST})),
+        (PROFILE_URL, frozenset({SourceKind.FOLLOWER})),
+        (LIST_URL, frozenset({SourceKind.MEMBER})),
+    ],
+)
+def test_parse_description_round_trips_describe_accounts(
+    url: str, kinds: frozenset[SourceKind]
+) -> None:
+    page = parse_page_url(url)
+    description = describe_accounts(page, kinds)
+
+    assert parse_description(description) == (page, kinds)
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "",
+        "my custom rule",
+        f"followers of {POST_URL}",
+        f"likers of {PROFILE_URL}",
+        f"likers of https://example.com/profile/{AUTHOR}/post/3a",
+        f"reposters and likers of {POST_URL}",
+    ],
+)
+def test_parse_description_rejects_other_text(description: str) -> None:
+    assert parse_description(description) is None

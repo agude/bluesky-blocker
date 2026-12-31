@@ -224,6 +224,7 @@ def make_app(
             add_route("POST", "/api/jobs/{job_id:int}/cancel", _cancel),
             add_route("POST", "/api/jobs/{job_id:int}/resume", _resume, task),
             add_route("POST", "/api/jobs/{job_id:int}/revert", _revert, task),
+            add_route("POST", "/api/jobs/{job_id:int}/rerun", _rerun, task),
         ],
         # Outside the routes, so that a new route cannot forget it.
         middleware=[
@@ -527,6 +528,10 @@ def _resume(call: _Call) -> Document:
 
 def _revert(call: _Call) -> Document:
     return _add_task(call, _make_request(operations.RevertRequest, call.body, **call.path))
+
+
+def _rerun(call: _Call) -> Document:
+    return _add_task(call, _make_request(operations.RerunRequest, call.body, **call.path))
 
 
 def _add_task(call: _Call, request: operations.Request) -> Document:

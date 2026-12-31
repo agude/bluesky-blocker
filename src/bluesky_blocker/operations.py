@@ -37,12 +37,15 @@ from bluesky_blocker.collection import (
 )
 from bluesky_blocker.jobs import (
     AccountLists,
+    JobStateError,
     JobSummary,
     NamedAccount,
     preview_accounts,
     preview_candidates,
     read_action,
+    read_deselected_dids,
     read_dids_to_check,
+    read_rerun_source,
     require_action,
     require_started,
     require_status,
@@ -99,6 +102,13 @@ class RevertRequest:
 
 
 @dataclass(frozen=True, kw_only=True)
+class RerunRequest:
+    """Collect the same posts or pages as an earlier block job into a new preview."""
+
+    job_id: int
+
+
+@dataclass(frozen=True, kw_only=True)
 class CollectRequest:
     """Save the accounts that a page of bsky.app leads to as a preview."""
 
@@ -123,7 +133,9 @@ class CollectRequest:
         return frozenset(kind for kind, is_chosen in choices.items() if is_chosen)
 
 
-Request = PreviewRequest | CollectRequest | StartRequest | ResumeRequest | RevertRequest
+Request = (
+    PreviewRequest | CollectRequest | StartRequest | ResumeRequest | RevertRequest | RerunRequest
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -184,17 +196,38 @@ def check_job(connection: sqlite3.Connection, request: Request) -> None:
                 JobStatus.FAILED,
             )
             require_action(connection, request.job_id, JobAction.BLOCK)
+        case RerunRequest():
+            read_rerun_source(connection, request.job_id)
+            if _has_pending_rerun(connection, request.job_id):
+                raise JobStateError(f"job {request.job_id} already has a rerun waiting")
+
+
+def _has_pending_rerun(connection: sqlite3.Connection, job_id: int) -> bool:
+    return (
+        connection.execute(
+            """
+            SELECT 1 FROM tasks
+            WHERE operation = 'rerun' AND status = 'pending'
+                AND json_extract(request, '$.job_id') = ?
+            LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        is not None
+    )
 
 
 def only_saves_preview(request: Request) -> bool:
     """Say whether a request changes no job, so that the worker need not check the active jobs."""
-    return isinstance(request, (PreviewRequest, CollectRequest, RevertRequest))
+    return isinstance(request, (PreviewRequest, CollectRequest, RerunRequest, RevertRequest))
 
 
 def resolve_accounts(
     request: Request,
     find_dids: Callable[[Sequence[str]], Mapping[str, str | None]],
     collect: Callable[[Page, AbstractSet[SourceKind]], CollectedPage],
+    *,
+    connection: sqlite3.Connection,
 ) -> NewAccounts:
     """Return the accounts of a new preview, or nothing for any other request.
 
@@ -212,6 +245,9 @@ def resolve_accounts(
         case CollectRequest():
             collected = collect(parse_page_url(request.url), request.kinds)
             return _make_candidates(collected, request.kinds)
+        case RerunRequest():
+            source = read_rerun_source(connection, request.job_id)
+            return _make_candidates(collect(source.page, source.kinds), source.kinds)
         case _:
             return ()
 
@@ -265,7 +301,7 @@ def find_accounts_to_check(
     `accounts` is the result of `resolve_accounts`. A job that does not exist has none.
     """
     match request:
-        case PreviewRequest() | CollectRequest():
+        case PreviewRequest() | CollectRequest() | RerunRequest():
             named = accounts.accounts if isinstance(accounts, Candidates) else accounts
             return {account.did for account in named if account.did is not None}
         case StartRequest() | ResumeRequest():
@@ -288,11 +324,23 @@ def carry_out(
     Raises CandidatesError or JobError, and then queues nothing.
     """
     match request:
-        case PreviewRequest() | CollectRequest():
-            include_followed = request.include_followed
+        case PreviewRequest() | CollectRequest() | RerunRequest():
+            include_followed = (
+                False if isinstance(request, RerunRequest) else request.include_followed
+            )
+            deselected_dids = (
+                read_deselected_dids(connection, request.job_id)
+                if isinstance(request, RerunRequest)
+                else frozenset()
+            )
             if isinstance(accounts, Candidates):
                 return preview_candidates(
-                    connection, accounts, current.lists, now, include_followed=include_followed
+                    connection,
+                    accounts,
+                    current.lists,
+                    now,
+                    include_followed=include_followed,
+                    deselected_dids=deselected_dids,
                 )
             return preview_accounts(
                 connection, accounts, current.lists, now, include_followed=include_followed

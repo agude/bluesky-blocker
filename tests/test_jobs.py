@@ -12,8 +12,16 @@ from typing import Any
 
 import pytest
 
-from bluesky_blocker.candidates import Candidates, parse_candidates
+from bluesky_blocker.candidates import (
+    Account,
+    Candidates,
+    Post,
+    Source,
+    SourceKind,
+    parse_candidates,
+)
 from bluesky_blocker.clock import to_microseconds
+from bluesky_blocker.collection import parse_page_url
 from bluesky_blocker.exclusions import Choice, Exclusion
 from bluesky_blocker.jobs import (
     AccountLists,
@@ -22,6 +30,7 @@ from bluesky_blocker.jobs import (
     JobStateError,
     JobTooLargeError,
     NamedAccount,
+    RerunSource,
     UnexpectedCountError,
     UnknownAccountError,
     UnknownJobError,
@@ -29,12 +38,15 @@ from bluesky_blocker.jobs import (
     cancel_job,
     classify_items,
     find_did,
+    find_rerunnable_job_ids,
     finish_cancellation,
     list_items,
     preview_accounts,
     preview_candidates,
     read_action,
+    read_deselected_dids,
     read_item_page,
+    read_rerun_source,
     resume_job,
     set_choices,
     start_job,
@@ -1002,3 +1014,93 @@ def test_revert_job_is_refused(
         command(ledger, revert_job)
 
     assert read_job(ledger, revert_job) == saved_job
+
+
+def test_read_rerun_source_recovers_zero_count_kinds_from_collect_rule(
+    ledger: sqlite3.Connection,
+) -> None:
+    post_url = f"https://bsky.app/profile/{TARGET}/post/{FIRST_KEY}"
+    candidates = Candidates(
+        rule=f"author, likers, and reposters of {post_url}",
+        target_author_dids=NOBODY,
+        posts=(Post(url=post_url, reason="collected"),),
+        accounts=(
+            Account(
+                did=ALICE,
+                handle="alice.example",
+                sources=(Source(kind=SourceKind.LIKE, post_url=post_url),),
+            ),
+        ),
+    )
+    job_id = preview_candidates(ledger, candidates, make_lists(), NOW).job_id
+
+    assert find_rerunnable_job_ids(ledger) == {job_id}
+    assert read_rerun_source(ledger, job_id) == RerunSource(
+        page=parse_page_url(post_url),
+        kinds=frozenset({SourceKind.AUTHOR, SourceKind.LIKE, SourceKind.REPOST}),
+    )
+
+
+def test_read_deselected_dids_returns_only_manual_exclusions(ledger: sqlite3.Connection) -> None:
+    job_id = preview_dids(ledger, ALICE, BOB, CAROL, lists=make_lists(followed={BOB}))
+    set_choices(ledger, job_id, {ALICE}, Choice.DESELECTED)
+    set_choices(ledger, job_id, {BOB}, Choice.SELECTED)
+
+    assert read_deselected_dids(ledger, job_id) == frozenset({ALICE})
+
+
+def test_non_rerunnable_jobs_are_refused(ledger: sqlite3.Connection) -> None:
+    plain_job = preview_dids(ledger, ALICE)
+    post_a = f"https://bsky.app/profile/{TARGET}/post/{FIRST_KEY}"
+    post_b = f"https://bsky.app/profile/{TARGET}/post/{SECOND_KEY}"
+    reply_only = Candidates(
+        rule="replies only",
+        target_author_dids=NOBODY,
+        posts=(Post(url=ALICE_POST, reason="reply"),),
+        accounts=(
+            Account(
+                did=ALICE,
+                handle="alice.example",
+                sources=(Source(kind=SourceKind.REPLY, post_url=ALICE_POST),),
+            ),
+        ),
+    )
+    multi_post = Candidates(
+        rule=f"likers of {post_a}",
+        target_author_dids=NOBODY,
+        posts=(Post(url=post_a, reason="a"), Post(url=post_b, reason="b")),
+        accounts=(
+            Account(
+                did=ALICE,
+                handle="alice.example",
+                sources=(Source(kind=SourceKind.LIKE, post_url=post_a),),
+            ),
+        ),
+    )
+    with_target = Candidates(
+        rule=f"likers of {post_a}",
+        target_author_dids=frozenset({TARGET}),
+        posts=(Post(url=post_a, reason="a"),),
+        accounts=(
+            Account(
+                did=TARGET,
+                handle="target.example",
+                sources=(Source(kind=SourceKind.LIKE, post_url=post_a),),
+            ),
+        ),
+    )
+    reply_job = preview_candidates(ledger, reply_only, make_lists(), NOW).job_id
+    multi_job = preview_candidates(ledger, multi_post, make_lists(), NOW).job_id
+    target_job = preview_candidates(ledger, with_target, make_lists(), NOW).job_id
+    start_job(ledger, plain_job, make_lists(), NOW, expected_count=1)
+    cancel_job(ledger, plain_job, NOW)
+    revert_job = preview_revert(ledger, plain_job, make_lists(), NOW, listing_began_at=NOW).job_id
+
+    assert find_rerunnable_job_ids(ledger) == set()
+    with pytest.raises(UnknownJobError, match=str(UNKNOWN_JOB)):
+        read_rerun_source(ledger, UNKNOWN_JOB)
+    for refused in (plain_job, reply_job, multi_job, target_job):
+        with pytest.raises(JobError, match="single-page collection"):
+            read_rerun_source(ledger, refused)
+    with pytest.raises(JobError, match="revert"):
+        read_rerun_source(ledger, revert_job)

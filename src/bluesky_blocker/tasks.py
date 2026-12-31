@@ -25,6 +25,7 @@ from bluesky_blocker.operations import (
     NewAccounts,
     PreviewRequest,
     Request,
+    RerunRequest,
     ResumeRequest,
     RevertRequest,
     StartRequest,
@@ -37,6 +38,7 @@ from bluesky_blocker.operations import (
 _REQUEST_TYPES: dict[str, type[Request]] = {
     "preview": PreviewRequest,
     "collect": CollectRequest,
+    "rerun": RerunRequest,
     "start": StartRequest,
     "resume": ResumeRequest,
     "revert": RevertRequest,

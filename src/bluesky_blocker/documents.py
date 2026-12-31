@@ -192,6 +192,7 @@ def _make_job(job: JobReport) -> Document:
         "followed_count": job.followed_count,
         "followed_pending_count": job.followed_pending_count,
         "tie_counts": dict(job.tie_counts),
+        "can_rerun": job.can_rerun,
         "error": job.error,
         "created_at": _format_time(job.created_at),
         "started_at": _format_time(job.started_at),

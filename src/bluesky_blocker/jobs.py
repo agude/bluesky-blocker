@@ -15,6 +15,7 @@ from enum import StrEnum
 
 from bluesky_blocker.candidates import Account, Candidates, SourceKind
 from bluesky_blocker.clock import to_microseconds
+from bluesky_blocker.collection import Page, parse_description
 from bluesky_blocker.exclusions import Choice, Exclusion, KnownAccounts, find_exclusion
 from bluesky_blocker.ledger import ItemStatus, JobAction, JobStatus, Operation, transaction
 from bluesky_blocker.saved_posts import dump_post
@@ -172,6 +173,14 @@ class JobSummary:
     tie_count: int
 
 
+@dataclass(frozen=True, kw_only=True)
+class RerunSource:
+    """The bsky.app page and kinds of account to collect again when rerunning a job."""
+
+    page: Page
+    kinds: frozenset[SourceKind]
+
+
 def preview_candidates(
     connection: sqlite3.Connection,
     candidates: Candidates,
@@ -179,11 +188,12 @@ def preview_candidates(
     now: datetime,
     *,
     include_followed: bool = False,
+    deselected_dids: AbstractSet[str] = _NOBODY,
 ) -> JobSummary:
     """Save a candidates file as a preview job, with the reasons for each account.
 
     `include_followed` selects the accounts that the user follows now, except the authors of
-    the target posts.
+    the target posts. `deselected_dids` leaves those accounts out with `choice = 'deselected'`.
     """
     with transaction(connection):
         job_id = _add_job(connection, candidates.rule, now)
@@ -191,6 +201,8 @@ def preview_candidates(
         _add_sources(connection, job_id, candidates)
         if include_followed:
             _select_followed(connection, job_id, lists.followed_dids)
+        if deselected_dids:
+            _deselect_accounts(connection, job_id, deselected_dids)
         classify_items(connection, job_id, lists)
         return summarize_job(connection, job_id)
 
@@ -666,6 +678,19 @@ def _select_followed(
     )
 
 
+def _deselect_accounts(
+    connection: sqlite3.Connection, job_id: int, deselected_dids: AbstractSet[str]
+) -> None:
+    """Carry manual exclusions from a rerun's source job into the new preview."""
+    connection.executemany(
+        """
+        UPDATE items SET choice = 'deselected'
+        WHERE job_id = ? AND subject_did = ? AND operation = 'create'
+        """,
+        ((job_id, did) for did in deselected_dids),
+    )
+
+
 def _add_sources(connection: sqlite3.Connection, job_id: int, candidates: Candidates) -> None:
     # Only these are shown with the job, so the worker has to read those that nobody has read.
     shown_urls = {
@@ -843,3 +868,89 @@ def _choose_record_created_at(connection: sqlite3.Connection, now: datetime) -> 
         if not is_used:
             return text
         moment += _MILLISECOND
+
+
+def find_rerunnable_job_ids(connection: sqlite3.Connection) -> set[int]:
+    """Return the IDs of single-page collect jobs that can be collected again."""
+    sources_by_job = _read_rerun_sources(connection, job_id=None)
+    return set(sources_by_job)
+
+
+def read_rerun_source(connection: sqlite3.Connection, job_id: int) -> RerunSource:
+    """Return the page and kinds needed to rerun a single-page collect job as a new preview.
+
+    Candidates-file jobs are refused because the ledger does not store target authors that were
+    not among the original accounts, and reply/quote URLs cannot be re-collected.
+
+    Raises UnknownJobError if there is no such job, or JobError if it is a revert or cannot be
+    rerun.
+    """
+    require_action(connection, job_id, JobAction.BLOCK)
+    source = _read_rerun_sources(connection, job_id=job_id).get(job_id)
+    if source is None:
+        raise JobError(f"job {job_id} is not a single-page collection that can be rerun")
+    return source
+
+
+def read_deselected_dids(connection: sqlite3.Connection, job_id: int) -> frozenset[str]:
+    """Return the DIDs that the user explicitly left out of a block job."""
+    return frozenset(
+        did
+        for (did,) in connection.execute(
+            """
+            SELECT subject_did FROM items
+            WHERE job_id = ? AND operation = 'create' AND choice = 'deselected'
+                AND subject_did IS NOT NULL
+            """,
+            (job_id,),
+        )
+    )
+
+
+def _read_rerun_sources(
+    connection: sqlite3.Connection, *, job_id: int | None
+) -> dict[int, RerunSource]:
+    """Read the rerun source for each single-page collect job (or for one job)."""
+    # Only jobs with a single post, no target authors, and a `collect` rule qualify.
+    posts_by_job: dict[int, list[str]] = {}
+    rule_by_job: dict[int, str | None] = {}
+    for row_job_id, rule, url in connection.execute(
+        """
+        SELECT jobs.id, jobs.rule, posts.url
+        FROM jobs JOIN posts ON posts.job_id = jobs.id
+        WHERE jobs.action = 'block' AND (:job_id IS NULL OR jobs.id = :job_id)
+            AND NOT EXISTS (
+                SELECT 1 FROM items
+                WHERE items.job_id = jobs.id AND items.is_target_author = 1
+            )
+        ORDER BY jobs.id, posts.id
+        """,
+        {"job_id": job_id},
+    ):
+        rule_by_job[row_job_id] = rule
+        posts_by_job.setdefault(row_job_id, []).append(url)
+
+    kinds_by_job: dict[int, set[SourceKind]] = {}
+    for row_job_id, kind in connection.execute(
+        """
+        SELECT DISTINCT posts.job_id, item_sources.kind
+        FROM posts JOIN item_sources ON item_sources.post_id = posts.id
+        JOIN jobs ON jobs.id = posts.job_id
+        WHERE jobs.action = 'block' AND (:job_id IS NULL OR jobs.id = :job_id)
+        """,
+        {"job_id": job_id},
+    ):
+        kinds_by_job.setdefault(row_job_id, set()).add(SourceKind(kind))
+
+    result: dict[int, RerunSource] = {}
+    for row_job_id, urls in posts_by_job.items():
+        rule = rule_by_job[row_job_id]
+        if rule is None or len(urls) != 1:
+            continue
+        parsed = parse_description(rule)
+        if parsed is None:
+            continue
+        page, kinds = parsed
+        if page.url == urls[0] and kinds_by_job.get(row_job_id, set()) <= kinds:
+            result[row_job_id] = RerunSource(page=page, kinds=kinds)
+    return result

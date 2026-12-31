@@ -87,13 +87,13 @@ def test_page_has_every_file_and_element_that_it_uses(page: str) -> None:
 
 
 def test_job_page_has_a_button_for_each_action() -> None:
-    actions = {"start", "discard", "stop", "resume", "undo"}
+    actions = {"start", "discard", "stop", "resume", "undo", "rerun"}
     logic = (
         ASSETS["logic.js"][0].decode().partition("function listActions")[2].partition("\n}\n")[0]
     )
     table = ASSETS["job.js"][0].decode().partition("const ACTIONS")[2].partition("\n};\n")[0]
 
-    assert set(re.findall(r'"(start|discard|stop|resume|undo)"', logic)) == actions
+    assert set(re.findall(r'"(start|discard|stop|resume|undo|rerun)"', logic)) == actions
     assert set(re.findall(r"^  (?:async )?(\w+)(?:\(\)|:)", table, re.M)) == actions
     assert actions <= set(re.findall(r'<button id="(\w+)"', pages.JOB_PAGE))
 

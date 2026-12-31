@@ -21,6 +21,7 @@ import {
   describeObstacle,
   describeState,
   findJobTask,
+  findRerunTask,
   findUndo,
   isActive,
   listActions,
@@ -33,7 +34,7 @@ const INCOMPLETE_TIES =
 const jobId = Number(location.pathname.split("/").at(-1));
 let job = null;
 let maximumSize = 0;
-// The count for an undo that was asked for on this page. When it ends, the page goes to the undo.
+// An undo or rerun asked for on this page. When it ends, the page goes to the new job.
 let ownTaskId = null;
 
 const ACTIONS = {
@@ -56,6 +57,10 @@ const ACTIONS = {
   resume: () => callApi(`jobs/${jobId}/resume`, {}),
   async undo() {
     const task = await callApi(`jobs/${jobId}/revert`, {});
+    ownTaskId = task.task_id;
+  },
+  async rerun() {
+    const task = await callApi(`jobs/${jobId}/rerun`, {});
     ownTaskId = task.task_id;
   },
 };
@@ -123,7 +128,7 @@ const refresh = keepFresh(async () => {
   const [report, { tasks }] = await Promise.all([callApi("status"), callApi("tasks?limit=100")]);
   const ownTask = tasks.find((task) => task.task_id === ownTaskId);
   if (ownTask?.status === "done") {
-    // Otherwise, the way back to this page would lead to the undo again.
+    // Otherwise, the way back to this page would lead to the new job again.
     ownTaskId = null;
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
@@ -135,17 +140,19 @@ const refresh = keepFresh(async () => {
   if (job === null) return null;
 
   const task = findJobTask(tasks, job);
+  const rerunTask = findRerunTask(tasks, job);
   const isOpen = job.status === "preview" || isActive(job);
   showJob(report.jobs);
   showObstacle(find("obstacle"), isOpen ? describeObstacle(report) : null);
   show(find("task"), task === null ? null : describeJobTask(task));
-  showActions(listActions(job, report.jobs, task));
+  show(find("rerun-task"), rerunTask === null ? null : describeJobTask(rerunTask));
+  showActions(listActions(job, report.jobs, task, rerunTask));
   const canChange = job.status === "preview" && task?.status !== "pending";
   accounts.update(job, { canChange, choiceNumber });
   const mustWait = job.status === "preview" && !report.are_ties_complete;
   show(find("ties"), mustWait ? INCOMPLETE_TIES : null);
   await posts.update(job);
-  if (task?.status === "pending") return 1;
+  if (task?.status === "pending" || rerunTask?.status === "pending") return 1;
   // A small job takes only a few seconds.
   return isActive(job) ? 3 : 60;
 }, find("refresh-problem"));

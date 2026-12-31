@@ -453,3 +453,44 @@ test("bulk count updates and status text handle multiple accounts and empty resu
   assert.equal(logic.describeBulkResult("deselected", 67), "Left out 67 accounts.");
   assert.equal(logic.describeBulkResult(null, 1234), "Put back 1,234 accounts.");
 });
+
+test("rerun is offered only for rerunnable jobs and stays separate from job actions", () => {
+  const actions = (job, task = null, rerunTask = null) =>
+    logic.listActions(job, [job], task, rerunTask);
+  const rerunnable = { ...DONE, can_rerun: true };
+  const running = { ...rerunnable, status: "running" };
+  const preview = { ...PREVIEW, can_rerun: true };
+  const pendingRerun = { operation: "rerun", status: "pending", request: { job_id: 1 } };
+  const newerStart = { operation: "start", status: "done", request: { job_id: 1 } };
+
+  assert.deepEqual(actions(rerunnable), ["undo", "rerun"]);
+  assert.deepEqual(actions(running), ["stop", "rerun"]);
+  assert.deepEqual(actions({ ...rerunnable, status: "cancelling" }), ["rerun"]);
+  assert.deepEqual(actions(preview), ["start", "rerun", "discard"]);
+  assert.deepEqual(actions({ ...PREVIEW, status: "cancelled", can_rerun: true }), ["rerun"]);
+  assert.deepEqual(actions({ ...DONE, counts: { ...COUNTS, reverted: 3 }, can_rerun: true }), [
+    "rerun",
+  ]);
+  assert.deepEqual(actions({ ...UNDO, can_rerun: false }), ["discard"]);
+
+  // A pending rerun hides only "rerun", so Stop/Start/Discard/Undo stay reachable.
+  assert.deepEqual(actions(running, null, pendingRerun), ["stop"]);
+  assert.deepEqual(actions(preview, null, pendingRerun), ["start", "discard"]);
+  assert.deepEqual(actions(rerunnable, null, pendingRerun), ["undo"]);
+  assert.deepEqual(actions(rerunnable, { status: "pending" }, null), []);
+
+  // A newer non-rerun task must not hide a pending rerun or pollute findJobTask.
+  assert.equal(logic.findJobTask([newerStart, pendingRerun], preview), null);
+  assert.equal(logic.findRerunTask([newerStart, pendingRerun], preview), pendingRerun);
+
+  const failed = {
+    operation: "rerun",
+    status: "failed",
+    request: { job_id: 1 },
+    error: { name: "page_not_found", message: "Bluesky does not show the post" },
+  };
+  assert.equal(logic.findJobTask([failed], rerunnable), null);
+  assert.equal(logic.findRerunTask([failed], rerunnable), failed);
+  assert.equal(logic.findRerunTask([failed], { ...rerunnable, can_rerun: false }), null);
+  assert.match(logic.describeJobTask(failed), /did not run again: Bluesky does not show/);
+});

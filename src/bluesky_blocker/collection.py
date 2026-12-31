@@ -10,6 +10,7 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import combinations
 from typing import Any
 
 from bluesky_blocker.candidates import CandidatesError, SourceKind, normalize_account
@@ -207,6 +208,27 @@ def _join(names: Iterable[str], word: str) -> str:
     if len(first_names) < 2:
         return f" {word} ".join([*first_names, last_name])
     return f"{', '.join(first_names)}, {word} {last_name}"
+
+
+_KINDS_BY_DESCRIPTION: Mapping[tuple[PageType, str], frozenset[SourceKind]] = {
+    (page_type, _join([names[kind] for kind in chosen], "and")): frozenset(chosen)
+    for page_type, names in _NAMES.items()
+    for size in range(1, len(names) + 1)
+    for chosen in combinations(names, size)
+}
+
+
+def parse_description(description: str) -> tuple[Page, frozenset[SourceKind]] | None:
+    """Parse a description made by `describe_accounts`, or return None if it has another form."""
+    prefix, separator, url = description.partition(" of ")
+    if not separator:
+        return None
+    try:
+        page = parse_page_url(url)
+    except CandidatesError:
+        return None
+    kinds = _KINDS_BY_DESCRIPTION.get((page.type, prefix))
+    return None if kinds is None else (page, kinds)
 
 
 def collect_accounts(
