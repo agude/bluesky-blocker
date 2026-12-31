@@ -221,6 +221,67 @@ export function findChange(item) {
   return null;
 }
 
+/**
+ * Return the bulk choices available for the current filter of a preview, or an empty list.
+ *
+ * "Put all back" clears deselections with null rather than "selected", so accounts are not
+ * forced into the block if the user follows them before the job starts.
+ */
+export function listBulkChoices(job, filterQuery, canChange) {
+  if (!canChange || job === null || job.status !== "preview") return [];
+  if (filterQuery === "excluded=deselected") {
+    const deselected = job.excluded.deselected ?? 0;
+    if (deselected === 0) return [];
+    return [
+      {
+        key: "put-all-back",
+        label: `Put all ${formatCount(deselected)} back`,
+        query: "excluded=deselected",
+        choice: null,
+        reloadAfter: true,
+      },
+    ];
+  }
+  if (filterQuery !== "status=pending&tie=any") return [];
+  const actions = [];
+  if (job.tie_counts.pending > 0) {
+    actions.push({
+      key: "leave-all-out",
+      label: `Leave out all ${formatCount(job.tie_counts.pending)}`,
+      query: "status=pending&tie=any",
+      choice: "deselected",
+      reloadAfter: false,
+    });
+  }
+  if (job.tie_counts.skipped > 0 && (job.excluded.deselected ?? 0) > 0) {
+    actions.push({
+      key: "put-all-back",
+      label: "Put all back",
+      query: "excluded=deselected&tie=any",
+      choice: null,
+      reloadAfter: true,
+    });
+  }
+  return actions;
+}
+
+/** Return the counts after a bulk change of several accounts. */
+export function countBulkChanges(counts, beforeByDid, updatedItems) {
+  let next = counts;
+  for (const updated of updatedItems) {
+    const before = beforeByDid.get(updated.did);
+    if (before !== undefined) next = countChange(next, before, updated);
+  }
+  return next;
+}
+
+/** Describe the outcome of a bulk choice for screen readers and status text. */
+export function describeBulkResult(choice, count) {
+  if (count === 0) return "No accounts changed.";
+  const accounts = `${formatCount(count)} ${count === 1 ? "account" : "accounts"}`;
+  return choice === "deselected" ? `Left out ${accounts}.` : `Put back ${accounts}.`;
+}
+
 /** Say what is special about an account in a job, or return an empty text. */
 export function describeItem(item) {
   if (item.status === "pending" && item.is_followed) return "You follow this account";

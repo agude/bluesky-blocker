@@ -336,3 +336,120 @@ test("the filter in use stays when it becomes empty", () => {
   assert.deepEqual(labels("excluded=deselected"), ["To block", "You left out"]);
   assert.deepEqual(labels(null), ["To block"]);
 });
+
+test("bulk choices appear on You may know and You left out of an editable preview", () => {
+  const pendingTies = { ...PREVIEW, tie_counts: { ...COUNTS, pending: 1234 } };
+  assert.deepEqual(logic.listBulkChoices(pendingTies, "status=pending&tie=any", true), [
+    {
+      key: "leave-all-out",
+      label: "Leave out all 1,234",
+      query: "status=pending&tie=any",
+      choice: "deselected",
+      reloadAfter: false,
+    },
+  ]);
+  assert.deepEqual(logic.listBulkChoices(null, "status=pending&tie=any", true), []);
+  assert.deepEqual(logic.listBulkChoices(pendingTies, "status=pending", true), []);
+  assert.deepEqual(logic.listBulkChoices(pendingTies, "status=pending&tie=any", false), []);
+  assert.deepEqual(
+    logic.listBulkChoices({ ...DONE, tie_counts: { ...COUNTS, pending: 4 } }, "status=pending&tie=any", true),
+    [],
+  );
+  // A discarded preview has started_at === null, but status === "cancelled".
+  assert.deepEqual(
+    logic.listBulkChoices(
+      { ...PREVIEW, status: "cancelled", tie_counts: { ...COUNTS, pending: 4 } },
+      "status=pending&tie=any",
+      true,
+    ),
+    [],
+  );
+
+  // "Put all back" clears deselections with null (not "selected") once ties have been left out.
+  const someLeftOut = {
+    ...PREVIEW,
+    tie_counts: { ...COUNTS, pending: 2, skipped: 2 },
+    excluded: { deselected: 2 },
+  };
+  assert.deepEqual(logic.listBulkChoices(someLeftOut, "status=pending&tie=any", true), [
+    {
+      key: "leave-all-out",
+      label: "Leave out all 2",
+      query: "status=pending&tie=any",
+      choice: "deselected",
+      reloadAfter: false,
+    },
+    {
+      key: "put-all-back",
+      label: "Put all back",
+      query: "excluded=deselected&tie=any",
+      choice: null,
+      reloadAfter: true,
+    },
+  ]);
+
+  // When all ties are left out, only "Put all back" remains on You may know.
+  const allLeftOut = {
+    ...PREVIEW,
+    tie_counts: { ...COUNTS, pending: 0, skipped: 4 },
+    excluded: { deselected: 4 },
+  };
+  assert.deepEqual(logic.listBulkChoices(allLeftOut, "status=pending&tie=any", true), [
+    {
+      key: "put-all-back",
+      label: "Put all back",
+      query: "excluded=deselected&tie=any",
+      choice: null,
+      reloadAfter: true,
+    },
+  ]);
+
+  // "You left out" also offers "Put all back" so accounts remain recoverable after switching tabs.
+  assert.deepEqual(logic.listBulkChoices(allLeftOut, "excluded=deselected", true), [
+    {
+      key: "put-all-back",
+      label: "Put all 4 back",
+      query: "excluded=deselected",
+      choice: null,
+      reloadAfter: true,
+    },
+  ]);
+  assert.deepEqual(logic.listBulkChoices(PREVIEW, "excluded=deselected", true), []);
+
+  // Skipped ties that were not deselected (e.g. already blocked) do not enable "Put all back".
+  const onlyAlreadyBlocked = {
+    ...PREVIEW,
+    tie_counts: { ...COUNTS, pending: 0, skipped: 3 },
+    excluded: { already_blocked: 3 },
+  };
+  assert.deepEqual(logic.listBulkChoices(onlyAlreadyBlocked, "status=pending&tie=any", true), []);
+});
+
+test("bulk count updates and status text handle multiple accounts and empty results", () => {
+  const job = {
+    ...PREVIEW,
+    counts: { ...COUNTS, pending: 5, skipped: 1 },
+    excluded: { deselected: 1 },
+  };
+  const alice = { ...ITEM, did: "did:plc:alice" };
+  const bob = { ...ITEM, did: "did:plc:bob" };
+  const leftOut = (it) => ({ ...it, status: "skipped", exclusion: "deselected", choice: "deselected" });
+  const before = new Map([
+    [alice.did, alice],
+    [bob.did, bob],
+  ]);
+  const updated = logic.countBulkChanges(logic.countAccounts(job), before, [
+    leftOut(alice),
+    leftOut(bob),
+  ]);
+  const expected = logic.countAccounts({
+    ...job,
+    counts: { ...COUNTS, pending: 3, skipped: 3 },
+    excluded: { deselected: 3 },
+  });
+  assert.ok(logic.haveSameCounts(updated, expected));
+  assert.equal(logic.describeBulkResult("deselected", 0), "No accounts changed.");
+  assert.equal(logic.describeBulkResult("deselected", 1), "Left out 1 account.");
+  assert.equal(logic.describeBulkResult("deselected", 67), "Left out 67 accounts.");
+  assert.equal(logic.describeBulkResult(null, 1234), "Put back 1,234 accounts.");
+});

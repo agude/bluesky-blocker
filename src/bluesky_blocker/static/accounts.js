@@ -9,19 +9,23 @@ import {
 } from "./common.js";
 import {
   countAccounts,
+  countBulkChanges,
   countChange,
   countTies,
+  describeBulkResult,
   describeItem,
   describeTie,
   findChange,
   formatCount,
   haveSameCounts,
+  listBulkChoices,
   listFilters,
   TIE_KINDS,
 } from "./logic.js";
 import { findPicture, readProfiles } from "./profiles.js";
 
 const PAGE_SIZE = 50;
+const BULK_PAGE_SIZE = 1000;
 
 /**
  * Show the accounts of a job in parts, and let a person change a preview.
@@ -31,6 +35,8 @@ const PAGE_SIZE = 50;
  */
 export function showAccounts(jobId, onChange) {
   const list = find("items");
+  const bulkActions = find("bulk-actions");
+  const bulkStatus = find("bulk-status");
   const moreButton = find("more");
   const problem = find("item-problem");
   const rows = new Map();
@@ -47,6 +53,8 @@ export function showAccounts(jobId, onChange) {
   let listNumber = 0;
   // Grows before and after each choice of this page.
   let choiceNumber = 0;
+  let isBulkRunning = false;
+  let mustReload = false;
 
   async function readMore() {
     const number = listNumber;
@@ -83,7 +91,7 @@ export function showAccounts(jobId, onChange) {
     find("empty").hidden = list.children.length > 0;
   }
 
-  async function startList(query) {
+  async function startList(query, { keepStatus = false } = {}) {
     filterQuery = query;
     shownCounts = countAccounts(job);
     shownTieCount = countTies(job);
@@ -95,7 +103,9 @@ export function showAccounts(jobId, onChange) {
     find("empty").hidden = true;
     // The next part has no place before the first one is there.
     moreButton.hidden = true;
+    if (!keepStatus) show(bulkStatus, null);
     showFilters();
+    showBulkActions();
     const number = listNumber;
     try {
       show(problem, null);
@@ -121,24 +131,91 @@ export function showAccounts(jobId, onChange) {
   function addRow(firstItem) {
     // If the worker learns something between two parts, an account can be in both.
     if (rows.has(firstItem.did)) return;
-    let item = firstItem;
-    const row = makeRow(item, problem, async (did, choice) => {
+    const row = makeRow(firstItem, problem, async (did, choice) => {
       choiceNumber += 1;
       try {
         const { items } = await callApi(`jobs/${jobId}/choices`, { dids: [did], choice });
-        shownCounts = countChange(shownCounts, item, items[0]);
-        [item] = items;
+        shownCounts = countChange(shownCounts, row.item, items[0]);
         // The account stays where it is, so that a wrong tap is easy to undo.
-        row.showItem(item, canChange);
+        row.showItem(items[0], canChange);
       } finally {
         choiceNumber += 1;
         // After a failure too, because another browser can have started the job.
         onChange();
       }
     });
-    row.showItem(item, canChange);
-    if (item.did !== null) rows.set(item.did, row);
+    row.showItem(firstItem, canChange);
+    if (firstItem.did !== null) rows.set(firstItem.did, row);
     list.append(row.element);
+  }
+
+  /** Collect every account that matches `query`, across all pages. */
+  async function readAllMatchingItems(query) {
+    const all = [];
+    let cursor = null;
+    do {
+      const parts = [query, `limit=${BULK_PAGE_SIZE}`];
+      if (cursor !== null) parts.push(`after=${cursor}`);
+      const page = await callApi(`jobs/${jobId}/items?${parts.join("&")}`);
+      all.push(...page.items);
+      cursor = page.next_cursor;
+    } while (cursor !== null);
+    return all;
+  }
+
+  async function applyBulkChoice(action) {
+    choiceNumber += 1;
+    isBulkRunning = true;
+    show(bulkStatus, null);
+    try {
+      const matched = await readAllMatchingItems(action.query);
+      const beforeByDid = new Map();
+      for (const item of matched) {
+        if (item.did !== null) beforeByDid.set(item.did, rows.get(item.did)?.item ?? item);
+      }
+      const dids = [...beforeByDid.keys()];
+      if (dids.length === 0) {
+        show(bulkStatus, describeBulkResult(action.choice, 0));
+        return;
+      }
+      const { items } = await callApi(`jobs/${jobId}/choices`, { dids, choice: action.choice });
+      shownCounts = countBulkChanges(shownCounts, beforeByDid, items);
+      for (const updated of items) rows.get(updated.did)?.showItem(updated, canChange);
+      if (action.reloadAfter) mustReload = true;
+      show(bulkStatus, describeBulkResult(action.choice, items.length));
+    } finally {
+      isBulkRunning = false;
+      choiceNumber += 1;
+      onChange();
+    }
+  }
+
+  function showBulkActions() {
+    const actions = listBulkChoices(job, filterQuery, canChange);
+    const hadFocus = bulkActions.contains(document.activeElement);
+    bulkActions.hidden = actions.length === 0;
+    const buttons = actions.map((action) => {
+      const button = make(
+        "button",
+        { type: "button", key: action.key, disabled: isBulkRunning },
+        action.label,
+      );
+      button.addEventListener("click", () => {
+        const controls = [
+          ...bulkActions.querySelectorAll("button"),
+          ...find("filters").querySelectorAll("button"),
+          ...list.querySelectorAll("button"),
+          moreButton,
+        ];
+        runAction(controls, problem, () => applyBulkChoice(action));
+      });
+      return button;
+    });
+    replaceContent(bulkActions, ...buttons);
+    // When the clicked bulk button disappears, keep keyboard focus on the remaining one.
+    if (hadFocus && !bulkActions.contains(document.activeElement)) {
+      bulkActions.querySelector("button")?.focus();
+    }
   }
 
   function showFilters() {
@@ -172,18 +249,26 @@ export function showAccounts(jobId, onChange) {
     update(newJob, options) {
       find("accounts").hidden = newJob.action !== "block";
       if (newJob.action !== "block") return;
-      // If a choice was made while the job was read, nobody knows whether it is in the numbers.
-      // The job is read again after the choice.
-      if (options.choiceNumber !== choiceNumber) return;
-      const mustStart = isOutdated(newJob);
+      // If a choice was made while the job was read, or a bulk action is under way, wait for
+      // the refresh that runs when it finishes.
+      if (isBulkRunning || options.choiceNumber !== choiceNumber) return;
+      const reloadFromBulk = mustReload;
+      mustReload = false;
+      const mustStart = reloadFromBulk || isOutdated(newJob);
       const hasNewStatus = job?.status !== newJob.status;
       job = newJob;
       if (canChange !== options.canChange) {
         canChange = options.canChange;
         for (const row of rows.values()) row.showItem(null, canChange);
       }
-      if (mustStart) startList(hasNewStatus ? listFilters(job)[0]?.query ?? "status=pending" : filterQuery);
-      else showFilters();
+      if (mustStart) {
+        startList(hasNewStatus ? listFilters(job)[0]?.query ?? "status=pending" : filterQuery, {
+          keepStatus: reloadFromBulk,
+        });
+      } else {
+        showFilters();
+        showBulkActions();
+      }
     },
   };
 }
@@ -211,6 +296,9 @@ function makeRow(firstItem, problem, change) {
 
   return {
     element,
+    get item() {
+      return item;
+    },
     /** Show a new state of the account, or the same one if it is null. */
     showItem(newItem, canChange) {
       item = newItem ?? item;
