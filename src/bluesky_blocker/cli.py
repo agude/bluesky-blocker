@@ -438,6 +438,7 @@ def _run_operation(arguments: argparse.Namespace, session: _Session, request: Re
         access.find_dids,
         partial(access.collect, maximum_count=session.settings.maximum_search_size),
         connection=session.connection,
+        maximum_search_size=session.settings.maximum_search_size,
     )
     current = access.read_current(find_accounts_to_check(session.connection, request, accounts))
     outcome = carry_out(

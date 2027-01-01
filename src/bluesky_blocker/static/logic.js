@@ -1,15 +1,130 @@
 // What the pages decide from the documents of the API. Nothing here touches the page or the
 // network, so that the tests can run it without a browser.
 
+// Matches MAXIMUM_COLLECTION_POSTS in operations.py.
+export const MAXIMUM_COLLECTION_POSTS = 25;
+
 // The same pages as `parse_page_url` in collection.py, which has the last word.
 const PAGE_PATTERN =
-  /^https:\/\/bsky\.app\/profile\/[^/?#\s]+(?:\/(post|lists)\/[A-Za-z0-9._:~-]{1,512})?\/?(?:[?#]\S*)?$/;
+  /^https:\/\/bsky\.app\/profile\/([^/?#\s]+)(?:\/(post|lists)\/([A-Za-z0-9._:~-]{1,512}))?\/?(?:[?#]\S*)?$/;
 
 /** Return "post", "list", or "profile" for the address of a page on bsky.app, or null. */
 export function findPageType(text) {
   const match = PAGE_PATTERN.exec(text.trim());
   if (match === null) return null;
-  return { post: "post", lists: "list" }[match[1]] ?? "profile";
+  return { post: "post", lists: "list" }[match[2]] ?? "profile";
+}
+
+/** Strip query, fragment, and trailing slash, and lowercase a handle, matching parse_page_url. */
+export function canonicalizePageUrl(text) {
+  const trimmed = text.trim();
+  const match = PAGE_PATTERN.exec(trimmed);
+  if (match === null) return trimmed;
+  const [, rawAccount, type, key] = match;
+  const account = rawAccount.includes(":") ? rawAccount : rawAccount.toLowerCase();
+  const profileUrl = `https://bsky.app/profile/${account}`;
+  if (type === undefined) return profileUrl;
+  return `${profileUrl}/${type}/${key}`;
+}
+
+/** Split pasted text into unique non-empty addresses, preserving order. */
+export function parseCollectionUrls(text) {
+  const seen = new Set();
+  const urls = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const canonical = canonicalizePageUrl(trimmed);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    urls.push(canonical);
+  }
+  return urls;
+}
+
+/**
+ * Classify the addresses entered on the block page.
+ *
+ * One address may be a post, a profile, or a list. Multiple addresses must all be posts.
+ */
+export function classifyCollectionInput(text) {
+  const urls = parseCollectionUrls(text);
+  const hasPost = urls.some((url) => findPageType(url) === "post");
+  if (urls.length === 0) return { urls, pageType: null, hasPost, problem: null };
+  if (urls.length === 1) {
+    const pageType = findPageType(urls[0]);
+    const problem =
+      pageType === null
+        ? "That is not the address of a post, a profile, or a list on bsky.app"
+        : null;
+    return { urls, pageType, hasPost, problem };
+  }
+  for (const url of urls) {
+    const pageType = findPageType(url);
+    if (pageType === null) {
+      return {
+        urls,
+        pageType: null,
+        hasPost,
+        problem: `${url} is not the address of a post on bsky.app`,
+      };
+    }
+    if (pageType !== "post") {
+      return {
+        urls,
+        pageType: null,
+        hasPost,
+        problem: "To combine multiple addresses into one job, use only posts",
+      };
+    }
+  }
+  if (urls.length > MAXIMUM_COLLECTION_POSTS) {
+    return {
+      urls,
+      pageType: "post",
+      hasPost,
+      problem: `Combine at most ${formatCount(MAXIMUM_COLLECTION_POSTS)} posts in one job`,
+    };
+  }
+  return { urls, pageType: "post", hasPost, problem: null };
+}
+
+/** Build the API path and body for starting a single-page or multi-post collection. */
+export function buildCollectionRequest(text, { author, likers, reposters, includeFollowed }) {
+  const { urls, pageType, problem } = classifyCollectionInput(text);
+  if (urls.length === 0) {
+    throw new Error("Enter the address of a post, a profile, or a list on bsky.app");
+  }
+  if (problem !== null) throw new Error(problem);
+  if (pageType === "post") {
+    if (!author && !likers && !reposters) {
+      throw new Error(
+        urls.length === 1
+          ? "Choose the author, the people who liked it, or the people who reposted it"
+          : "Choose the authors, the people who liked them, or the people who reposted them",
+      );
+    }
+    if (urls.length === 1) {
+      return {
+        path: "collections",
+        body: { url: urls[0], include_followed: includeFollowed, author, likers, reposters },
+      };
+    }
+    return {
+      path: "collections/posts",
+      body: { urls, include_followed: includeFollowed, author, likers, reposters },
+    };
+  }
+  if (pageType === "profile") {
+    return {
+      path: "collections",
+      body: { url: urls[0], include_followed: includeFollowed, followers: true },
+    };
+  }
+  return {
+    path: "collections",
+    body: { url: urls[0], include_followed: includeFollowed, members: true },
+  };
 }
 
 export function formatCount(count) {
@@ -78,6 +193,12 @@ export function describeTask(task) {
     case "collect":
       if (request.url === undefined) return "a page on bsky.app";
       return `${joinWords(KINDS.filter((kind) => request[kind]))} of ${request.url}`;
+    case "collect_posts":
+      if (!Array.isArray(request.urls) || request.urls.length === 0) return "posts on bsky.app";
+      if (request.urls.length === 1) {
+        return `${joinWords(KINDS.filter((kind) => request[kind]))} of ${request.urls[0]}`;
+      }
+      return `${joinWords(KINDS.filter((kind) => request[kind]))} of ${countWords(request.urls.length, "post")}`;
     case "preview":
       return "a list of accounts";
     default:

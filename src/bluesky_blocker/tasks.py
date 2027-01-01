@@ -20,6 +20,7 @@ from bluesky_blocker.errors import make_error_document
 from bluesky_blocker.jobs import JobError
 from bluesky_blocker.ledger import TaskStatus, UnknownTaskError, transaction
 from bluesky_blocker.operations import (
+    CollectPostsRequest,
     CollectRequest,
     CurrentLists,
     NewAccounts,
@@ -38,6 +39,7 @@ from bluesky_blocker.operations import (
 _REQUEST_TYPES: dict[str, type[Request]] = {
     "preview": PreviewRequest,
     "collect": CollectRequest,
+    "collect_posts": CollectPostsRequest,
     "rerun": RerunRequest,
     "start": StartRequest,
     "resume": ResumeRequest,
@@ -205,9 +207,16 @@ def read_pending_tasks(connection: sqlite3.Connection) -> list[PendingTask]:
         "SELECT id, operation, arguments FROM tasks WHERE status = 'pending' ORDER BY id"
     ).fetchall()
     return [
-        PendingTask(task_id=task_id, request=_REQUEST_TYPES[operation](**json.loads(arguments)))
+        PendingTask(task_id=task_id, request=_load_request(operation, arguments))
         for task_id, operation, arguments in rows
     ]
+
+
+def _load_request(operation: str, arguments_text: str) -> Request:
+    arguments = json.loads(arguments_text)
+    if operation == "collect_posts" and "urls" in arguments:
+        arguments["urls"] = tuple(arguments["urls"])
+    return _REQUEST_TYPES[operation](**arguments)
 
 
 def carry_out_task(

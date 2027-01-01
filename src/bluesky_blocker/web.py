@@ -219,6 +219,7 @@ def make_app(
             add_route("POST", "/api/connections", _connect, task),
             add_route("POST", "/api/previews", _preview, task),
             add_route("POST", "/api/collections", _collect, task),
+            add_route("POST", "/api/collections/posts", _collect_posts, task),
             add_route("POST", "/api/jobs/{job_id:int}/choices", _choose),
             add_route("POST", "/api/jobs/{job_id:int}/start", _start, task),
             add_route("POST", "/api/jobs/{job_id:int}/cancel", _cancel),
@@ -516,6 +517,14 @@ def _preview(call: _Call) -> Document:
 
 def _collect(call: _Call) -> Document:
     return _add_task(call, _make_request(operations.CollectRequest, call.body))
+
+
+def _collect_posts(call: _Call) -> Document:
+    urls = call.body.get("urls")
+    if not isinstance(urls, list) or not urls or not all(isinstance(url, str) for url in urls):
+        raise CandidatesError("urls must be a list with at least one post address")
+    rest = {name: value for name, value in call.body.items() if name != "urls"}
+    return _add_task(call, _make_request(operations.CollectPostsRequest, rest, urls=tuple(urls)))
 
 
 def _start(call: _Call) -> Document:

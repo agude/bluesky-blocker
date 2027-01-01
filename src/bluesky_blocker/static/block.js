@@ -10,54 +10,66 @@ import {
   showObstacle,
 } from "./common.js";
 import {
+  buildCollectionRequest,
+  classifyCollectionInput,
+  countWords,
   describeJob,
   describeObstacle,
   describeTask,
   describeTaskState,
-  findPageType,
   summarizePosts,
 } from "./logic.js";
 
 const form = find("collect");
 const urlInput = find("url");
+const urlCount = find("url-count");
+const likersLabel = find("likers-label");
+const repostersLabel = find("reposters-label");
+const authorLabel = find("author-label");
 // The search that was started on this page. When it ends, the page goes to its accounts.
 let ownTaskId = null;
 
-function showChoices() {
-  const pageType = findPageType(urlInput.value);
+function showChoices(showProblem = false) {
+  const { urls, pageType, hasPost, problem } = classifyCollectionInput(urlInput.value);
+  const showPost = pageType === "post" || (urls.length > 1 && hasPost);
+  const isMultiple = urls.length > 1 && hasPost;
   for (const element of form.querySelectorAll("[data-page]")) {
-    element.hidden = element.dataset.page !== pageType;
+    element.hidden =
+      element.dataset.page === "post" ? !showPost : element.dataset.page !== pageType;
+  }
+  likersLabel.textContent = isMultiple ? "People who liked them" : "People who liked it";
+  repostersLabel.textContent = isMultiple ? "People who reposted them" : "People who reposted it";
+  authorLabel.textContent = isMultiple ? "The authors" : "The author";
+  if (urls.length > 1 && problem !== null && showProblem) {
+    show(urlCount, `${problem}.`);
+  } else if (urls.length > 1 && pageType === "post") {
+    show(urlCount, `${countWords(urls.length, "post")} will be combined into one job.`);
+  } else {
+    show(urlCount, null);
   }
 }
 
-/** Return the kinds of account to look for. A profile and a list have only one. */
-function readKinds(pageType) {
-  switch (pageType) {
-    case "post":
-      return {
-        author: form.elements.author.checked,
-        likers: form.elements.likers.checked,
-        reposters: form.elements.reposters.checked,
-      };
-    case "profile":
-      return { followers: true };
-    case "list":
-      return { members: true };
-    default:
-      throw new Error("That is not the address of a post, a profile, or a list on bsky.app");
+function restoreFailedUrls(task) {
+  if (urlInput.value.trim() !== "") return;
+  const request = task.request ?? {};
+  if (Array.isArray(request.urls) && request.urls.length > 0) {
+    urlInput.value = request.urls.join("\n");
+  } else if (typeof request.url === "string") {
+    urlInput.value = request.url;
+  } else {
+    return;
   }
+  showChoices();
 }
 
 async function startSearch() {
-  const kinds = readKinds(findPageType(urlInput.value));
-  if (!Object.values(kinds).includes(true)) {
-    throw new Error("Choose the author, the people who liked it, or the people who reposted it");
-  }
-  const task = await callApi("collections", {
-    url: urlInput.value.trim(),
-    include_followed: form.elements.include_followed.checked,
-    ...kinds,
+  const { path, body } = buildCollectionRequest(urlInput.value, {
+    author: form.elements.author.checked,
+    likers: form.elements.likers.checked,
+    reposters: form.elements.reposters.checked,
+    includeFollowed: form.elements.include_followed.checked,
   });
+  const task = await callApi(path, body);
   ownTaskId = task.task_id;
   // So that a second tap does not start the same search again.
   urlInput.value = "";
@@ -95,13 +107,19 @@ function makeSearch(task, jobs) {
 const refresh = keepFresh(async () => {
   const [report, { tasks }] = await Promise.all([callApi("status"), callApi("tasks?limit=50")]);
   showObstacle(find("obstacle"), describeObstacle(report));
-  const searches = tasks.filter((task) => ["collect", "preview"].includes(task.operation));
+  const searches = tasks.filter((task) =>
+    ["collect", "collect_posts", "preview"].includes(task.operation),
+  );
   const ownTask = searches.find((task) => task.task_id === ownTaskId);
   if (ownTask?.status === "done") {
     // Otherwise, the way back to this page would lead to the accounts again.
     ownTaskId = null;
     location.assign(`/jobs/${ownTask.result.job_id}`);
     return null;
+  }
+  if (ownTask?.status === "failed") {
+    ownTaskId = null;
+    restoreFailedUrls(ownTask);
   }
   replaceContent(
     find("searches"),
@@ -111,9 +129,17 @@ const refresh = keepFresh(async () => {
   return searches.some((task) => task.status === "pending") ? 1 : 30;
 }, find("refresh-problem"));
 
-urlInput.addEventListener("input", showChoices);
+urlInput.addEventListener("input", () => showChoices(false));
+urlInput.addEventListener("change", () => showChoices(true));
+urlInput.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    form.requestSubmit();
+  }
+});
 form.addEventListener("submit", (event) => {
   event.preventDefault();
+  showChoices(true);
   runAction([find("find")], find("collect-problem"), startSearch);
 });
 // After a reload, a browser can fill in the last address.

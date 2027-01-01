@@ -1,13 +1,15 @@
 <h1>Block accounts</h1>
 <p id="obstacle" class="card notice" hidden></p>
 <form id="collect" class="card">
-  <label for="url">The address of a post, a profile, or a list on bsky.app</label>
-  <input id="url" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false"
-         placeholder="https://bsky.app/profile/...">
+  <label for="url">Post addresses (one per line), or a profile or list on bsky.app</label>
+  <textarea id="url" rows="4" required autocomplete="off" autocapitalize="off" spellcheck="false"
+            aria-describedby="url-count"
+            placeholder="https://bsky.app/profile/..."></textarea>
+  <p id="url-count" class="quiet small" role="status" hidden></p>
   <div data-page="post" hidden>
-    <label class="choice"><input type="checkbox" name="likers" checked> People who liked it</label>
-    <label class="choice"><input type="checkbox" name="reposters" checked> People who reposted it</label>
-    <label class="choice"><input type="checkbox" name="author"> The author</label>
+    <label class="choice"><input type="checkbox" name="likers" checked> <span id="likers-label">People who liked it</span></label>
+    <label class="choice"><input type="checkbox" name="reposters" checked> <span id="reposters-label">People who reposted it</span></label>
+    <label class="choice"><input type="checkbox" name="author"> <span id="author-label">The author</span></label>
   </div>
   <p data-page="profile" hidden>Finds the followers of this profile, and not the profile itself.</p>
   <p data-page="list" hidden>Finds the members of this list.</p>

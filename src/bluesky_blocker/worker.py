@@ -24,7 +24,6 @@ from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import TypeVar
 
@@ -59,6 +58,7 @@ from bluesky_blocker.ledger import BatchOutcome, open_ledger, read_owner
 from bluesky_blocker.limits import Caps
 from bluesky_blocker.oauth import SignInError
 from bluesky_blocker.operations import (
+    CollectPostsRequest,
     CollectRequest,
     CurrentLists,
     NewAccounts,
@@ -573,7 +573,7 @@ class _JobLoop:
         ready_tasks = []
         has_collected = False
         for task in read_pending_tasks(self.connection):
-            if isinstance(task.request, (CollectRequest, RerunRequest)):
+            if isinstance(task.request, (CollectRequest, CollectPostsRequest, RerunRequest)):
                 if has_collected:
                     break
                 has_collected = True
@@ -581,8 +581,9 @@ class _JobLoop:
                 accounts = resolve_accounts(
                     task.request,
                     self._find_dids,
-                    partial(self._collect, task.task_id),
+                    self._make_collector(task.task_id),
                     connection=self.connection,
+                    maximum_search_size=self.maximum_search_size,
                 )
                 ready_tasks.append((task, accounts))
             except (CandidatesError, CollectionError, IdentityError, JobError, XrpcError) as error:
@@ -642,22 +643,34 @@ class _JobLoop:
             self.client, handles, self.waits.wait_to_retry, self.lifecycle.check_in
         )
 
-    def _collect(self, task_id: int, page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
-        """Read the accounts that a page leads to. If the worker has to stop, the task waits."""
+    def _make_collector(
+        self, task_id: int
+    ) -> Callable[[Page, AbstractSet[SourceKind]], CollectedPage]:
+        """Return a collector for one task that checks in and counts unique DIDs across pages."""
         show_count = self._make_progress([task_id], TaskStep.COLLECTING)
+        seen_dids: set[str] = set()
 
-        def count_accounts(count: int) -> None:
-            show_count(count)
+        def collect_one(page: Page, kinds: AbstractSet[SourceKind]) -> CollectedPage:
+            # Author-only posts never invoke `on_read`, so check in and report progress here too.
             self.lifecycle.check_in()
+            show_count(len(seen_dids))
 
-        return collect_accounts(
-            self.client,
-            page,
-            kinds,
-            maximum_count=self.maximum_search_size,
-            wait_to_retry=self.waits.wait_to_retry,
-            on_read=count_accounts,
-        )
+            def count_accounts(count: int) -> None:
+                show_count(len(seen_dids) + count)
+                self.lifecycle.check_in()
+
+            collected = collect_accounts(
+                self.client,
+                page,
+                kinds,
+                maximum_count=self.maximum_search_size,
+                wait_to_retry=self.waits.wait_to_retry,
+                on_read=count_accounts,
+            )
+            seen_dids.update(account.did for account in collected.accounts)
+            return collected
+
+        return collect_one
 
     def _make_progress(self, task_ids: Sequence[int], step: TaskStep) -> Callable[[int], None]:
         """Return a function that shows a count for tasks, but not each one, to spare the disk."""

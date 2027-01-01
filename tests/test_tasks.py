@@ -30,6 +30,8 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import UnknownTaskError, bind_owner, open_ledger, transaction
 from bluesky_blocker.operations import (
+    MAXIMUM_COLLECTION_POSTS,
+    CollectPostsRequest,
     CollectRequest,
     PreviewRequest,
     Request,
@@ -755,6 +757,15 @@ def test_outage_while_collecting_fails_only_its_task(
         (CollectRequest(url="https://example.com/", likers=True), CandidatesError),
         (CollectRequest(url=POST_URL), CandidatesError),
         (CollectRequest(url=POST_URL, likers=True, members=True), CandidatesError),
+        (CollectPostsRequest(urls=(), likers=True), CandidatesError),
+        (CollectPostsRequest(urls=(POST_URL,)), CandidatesError),
+        (
+            CollectPostsRequest(
+                urls=(POST_URL, "https://bsky.app/profile/alice.example"), likers=True
+            ),
+            CandidatesError,
+        ),
+        (CollectPostsRequest(urls=(f"{POST_URL}\ud800",), likers=True), CandidatesError),
         (StartRequest(job_id=1, expected_count=1), JobStateError),
         (ResumeRequest(job_id=1), JobStateError),
         (RevertRequest(job_id=1), JobStateError),
@@ -768,6 +779,10 @@ def test_outage_while_collecting_fails_only_its_task(
         "url",
         "no-kind",
         "wrong-kind",
+        "posts-empty",
+        "posts-no-kind",
+        "posts-non-post",
+        "posts-surrogate",
         "start",
         "resume",
         "revert",
@@ -968,3 +983,260 @@ def test_rerun_fails_cleanly_when_sources_disappear_before_running(
     run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE)
 
     assert read_error_name(ledger, rerun_task) == "job_refused"
+
+
+def test_collect_posts_combines_multiple_posts_into_one_job(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    bluesky.other_handles["author.example"] = "did:plc:author"
+    bluesky.follow(CAROL)
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First post")
+    bluesky.app_view.posts[second_uri] = make_post("did:plc:author", "author.example", "Second")
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example", CAROL: "carol.example"}
+    bluesky.app_view.reposters[POST_URI] = {BOB: "bob.example"}
+    bluesky.app_view.likers[second_uri] = {BOB: "bob.example"}
+    handle_url = "https://bsky.app/profile/author.example/post/3aaaaaaaaaaaa?ref=1"
+
+    task_id = add_task(
+        ledger,
+        CollectPostsRequest(
+            urls=(POST_URL, handle_url, f"{POST_URL}?ref=2", second_url),
+            likers=True,
+            reposters=True,
+            include_followed=True,
+        ),
+        NOW,
+    )
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    result = read_result(ledger, task_id)
+    assert result["status"] == "preview"
+    assert result["accounts_to_block"] == 3
+    assert [item["did"] for item in result["followed"]] == [CAROL]
+    posts = list_job_posts(ledger, result["job_id"])
+    assert [post.url for post in posts] == [POST_URL, second_url]
+    assert [post.content.text for post in posts] == ["First post", "Second"]
+    (rule,) = ledger.execute("SELECT rule FROM jobs WHERE id = ?", (result["job_id"],)).fetchone()
+    assert rule == "likers and reposters of 2 posts"
+    sources = ledger.execute(
+        """
+        SELECT items.subject_did, posts.url, item_sources.kind
+        FROM item_sources
+        JOIN items ON items.id = item_sources.item_id
+        JOIN posts ON posts.id = item_sources.post_id
+        ORDER BY items.subject_did, posts.url, item_sources.kind
+        """
+    ).fetchall()
+    assert sources == [
+        (ALICE, POST_URL, "like"),
+        (BOB, POST_URL, "repost"),
+        (BOB, second_url, "like"),
+        (CAROL, POST_URL, "like"),
+    ]
+    task = read_task(ledger, task_id)
+    assert task.request is not None
+    assert task.request["urls"] == [POST_URL, handle_url, f"{POST_URL}?ref=2", second_url]
+
+
+def test_collect_posts_single_post_uses_single_post_rule(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "Only one")
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    task_id = add_task(ledger, CollectPostsRequest(urls=(POST_URL,), likers=True), NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    result = read_result(ledger, task_id)
+    assert result["accounts_to_block"] == 1
+    (rule,) = ledger.execute("SELECT rule FROM jobs WHERE id = ?", (result["job_id"],)).fetchone()
+    assert rule == f"likers of {POST_URL}"
+
+
+def test_collect_posts_enforces_account_limit_and_fails_atomically(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    missing_url = "https://bsky.app/profile/did:plc:author/post/3cccccccccccc"
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First")
+    bluesky.app_view.posts[second_uri] = make_post("did:plc:author", "author.example", "Second")
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    bluesky.app_view.likers[second_uri] = {BOB: "bob.example"}
+
+    over_limit = add_task(
+        ledger, CollectPostsRequest(urls=(POST_URL, second_url), likers=True), NOW
+    )
+    missing_task = add_task(
+        ledger, CollectPostsRequest(urls=(POST_URL, missing_url), likers=True), NOW
+    )
+    run_worker(tmp_path, bluesky, clock, until=NOW + 2 * MINUTE, maximum_search_size=1)
+
+    assert read_error_name(ledger, over_limit) == "too_many_accounts"
+    assert read_error_name(ledger, missing_task) == "page_not_found"
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+
+def test_collect_posts_with_no_accounts_saves_nothing(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First")
+    bluesky.app_view.posts[second_uri] = make_post("did:plc:author", "author.example", "Second")
+    task_id = add_task(ledger, CollectPostsRequest(urls=(POST_URL, second_url), likers=True), NOW)
+
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    assert read_error_name(ledger, task_id) == "no_accounts"
+    assert ledger.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+
+def test_collect_posts_deduplicates_before_fetching_and_upgrades_handle(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First")
+    bluesky.app_view.posts[second_uri] = make_post("did:plc:author", "author.example", "Second")
+    bluesky.app_view.likers[POST_URI] = {ALICE: "handle.invalid"}
+    bluesky.app_view.likers[second_uri] = {ALICE: "alice.example"}
+
+    task_id = add_task(
+        ledger,
+        CollectPostsRequest(urls=(POST_URL, f"{POST_URL}?ref=2", second_url), likers=True),
+        NOW,
+    )
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+
+    result = read_result(ledger, task_id)
+    assert result["accounts_to_block"] == 1
+    assert [method for method, _ in bluesky.app_view.requests].count(POSTS) == 2
+    assert [method for method, _ in bluesky.app_view.requests].count(LIKES) == 2
+    (handle,) = ledger.execute(
+        "SELECT handle FROM items WHERE job_id = ? AND subject_did = ?",
+        (result["job_id"], ALICE),
+    ).fetchone()
+    assert handle == "alice.example"
+
+
+def test_collect_posts_limit_counts_unique_accounts_and_progress_deduplicates(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    urls = []
+    for index in range(3):
+        key = f"3aaaaaaaaaa{index:02d}"
+        uri = f"at://did:plc:author/app.bsky.feed.post/{key}"
+        bluesky.app_view.posts[uri] = make_post("did:plc:author", "author.example", f"Post {index}")
+        bluesky.app_view.likers[uri] = {ALICE: "alice.example"}
+        urls.append(f"https://bsky.app/profile/did:plc:author/post/{key}")
+
+    task_id = add_task(ledger, CollectPostsRequest(urls=tuple(urls), likers=True), NOW)
+    seen_counts: list[int] = []
+
+    def record_progress(_: object) -> None:
+        progress = read_task(ledger, task_id).progress
+        if progress is not None and progress.step == "collecting":
+            seen_counts.append(progress.count)
+
+    bluesky.app_view.before_request = record_progress
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE, maximum_search_size=1)
+
+    assert read_result(ledger, task_id)["accounts_to_block"] == 1
+    assert seen_counts
+    assert max(seen_counts) <= 2
+
+
+def test_collect_posts_reports_plural_error_when_exceeding_limit(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First")
+    bluesky.app_view.posts[second_uri] = make_post("did:plc:author", "author.example", "Second")
+    bluesky.app_view.likers[POST_URI] = {ALICE: "alice.example"}
+    bluesky.app_view.likers[second_uri] = {BOB: "bob.example"}
+
+    task_id = add_task(ledger, CollectPostsRequest(urls=(POST_URL, second_url), likers=True), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE, maximum_search_size=1)
+
+    task = read_task(ledger, task_id)
+    assert task.status == "failed"
+    assert task.error is not None
+    assert task.error["message"] == "the posts lead to more than 1 accounts"
+
+
+def test_collect_posts_enforces_maximum_post_count_boundary(
+    ledger: sqlite3.Connection,
+) -> None:
+    urls = tuple(
+        f"https://bsky.app/profile/did:plc:author/post/3post{index:04d}"
+        for index in range(MAXIMUM_COLLECTION_POSTS + 1)
+    )
+    at_limit = CollectPostsRequest(urls=urls[:MAXIMUM_COLLECTION_POSTS], likers=True)
+    over_limit = CollectPostsRequest(urls=urls, likers=True)
+
+    task_id = add_task(ledger, at_limit, NOW)
+    assert read_task(ledger, task_id).status == "pending"
+    with pytest.raises(CandidatesError, match=f"at most {MAXIMUM_COLLECTION_POSTS} posts"):
+        add_task(ledger, over_limit, NOW)
+
+
+def test_author_only_collect_posts_checks_in_and_stops(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    urls = []
+    for index in range(10):
+        key = f"3author{index:04d}"
+        uri = f"at://did:plc:author/app.bsky.feed.post/{key}"
+        bluesky.app_view.posts[uri] = make_post("did:plc:author", "author.example", f"Post {index}")
+        urls.append(f"https://bsky.app/profile/did:plc:author/post/{key}")
+
+    task_id = add_task(ledger, CollectPostsRequest(urls=tuple(urls), author=True), NOW)
+    progress_seen: list[int] = []
+
+    def stop_early(_: str) -> None:
+        progress = read_task(ledger, task_id).progress
+        if progress is not None and progress.step == "collecting":
+            progress_seen.append(progress.count)
+        if len(bluesky.app_view.requests) == 3:
+            worker.request_stop()
+
+    bluesky.app_view.before_request = stop_early
+    settings = Settings(
+        hourly_cap=DEFAULT_HOURLY_CAP,
+        daily_cap=DEFAULT_DAILY_CAP,
+        data_directory=tmp_path,
+    )
+    worker = Worker(settings, bluesky.make_client(), clock)
+    worker.run()
+
+    assert len(bluesky.app_view.requests) == 3
+    assert progress_seen
+    assert read_task(ledger, task_id).status == "pending"
+
+
+def test_jobs_go_on_between_multi_post_collections(
+    tmp_path: Path, ledger: sqlite3.Connection, bluesky: FakeBluesky, clock: ActingClock
+) -> None:
+    add_task(ledger, preview(ALICE), NOW)
+    run_worker(tmp_path, bluesky, clock, until=NOW + MINUTE)
+    bluesky.app_view.posts[POST_URI] = make_post("did:plc:author", "author.example", "First")
+    bluesky.app_view.likers[POST_URI] = {BOB: "bob.example"}
+    add_task(ledger, StartRequest(job_id=1, expected_count=1), clock.time)
+    collect = CollectPostsRequest(urls=(POST_URL,), likers=True)
+    task_ids = [add_task(ledger, collect, clock.time) for _ in range(3)]
+    collections_before_write: list[int] = []
+
+    def count_collections(request: ReceivedRequest) -> None:
+        if request.method == WRITE:
+            methods = [method for method, _ in bluesky.app_view.requests]
+            collections_before_write.append(methods.count(LIKES))
+
+    bluesky.before_request = count_collections
+    run_worker(tmp_path, bluesky, clock, until=clock.time + 5 * MINUTE)
+
+    assert collections_before_write == [1]
+    assert [read_result(ledger, task_id)["job_id"] for task_id in task_ids] == [2, 3, 4]

@@ -31,8 +31,11 @@ from bluesky_blocker.collection import (
     CollectedPage,
     NoAccountsError,
     Page,
+    PageType,
+    TooManyAccountsError,
     check_kinds,
     describe_accounts,
+    describe_post_collection,
     parse_page_url,
 )
 from bluesky_blocker.jobs import (
@@ -54,6 +57,9 @@ from bluesky_blocker.jobs import (
 )
 from bluesky_blocker.ledger import JobAction, JobStatus
 from bluesky_blocker.reverts import RevertSummary, preview_revert, resume_revert, start_revert
+
+# Keeps one multi-post collection task from stalling active jobs or bloating task polling.
+MAXIMUM_COLLECTION_POSTS = 25
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -133,8 +139,35 @@ class CollectRequest:
         return frozenset(kind for kind, is_chosen in choices.items() if is_chosen)
 
 
+@dataclass(frozen=True, kw_only=True)
+class CollectPostsRequest:
+    """Save the accounts that several posts on bsky.app lead to as a single preview."""
+
+    urls: tuple[str, ...]
+    author: bool = False
+    likers: bool = False
+    reposters: bool = False
+    include_followed: bool = False
+
+    @property
+    def kinds(self) -> frozenset[SourceKind]:
+        """The kinds of account that were asked for."""
+        choices = {
+            SourceKind.AUTHOR: self.author,
+            SourceKind.LIKE: self.likers,
+            SourceKind.REPOST: self.reposters,
+        }
+        return frozenset(kind for kind, is_chosen in choices.items() if is_chosen)
+
+
 Request = (
-    PreviewRequest | CollectRequest | StartRequest | ResumeRequest | RevertRequest | RerunRequest
+    PreviewRequest
+    | CollectRequest
+    | CollectPostsRequest
+    | StartRequest
+    | ResumeRequest
+    | RevertRequest
+    | RerunRequest
 )
 
 
@@ -178,6 +211,8 @@ def check_input(request: Request) -> None:
             parse_candidates(request.text)
         case CollectRequest():
             check_kinds(parse_page_url(request.url), request.kinds)
+        case CollectPostsRequest():
+            _check_post_urls(request)
 
 
 def check_job(connection: sqlite3.Connection, request: Request) -> None:
@@ -219,7 +254,9 @@ def _has_pending_rerun(connection: sqlite3.Connection, job_id: int) -> bool:
 
 def only_saves_preview(request: Request) -> bool:
     """Say whether a request changes no job, so that the worker need not check the active jobs."""
-    return isinstance(request, (PreviewRequest, CollectRequest, RerunRequest, RevertRequest))
+    return isinstance(
+        request, (PreviewRequest, CollectRequest, CollectPostsRequest, RerunRequest, RevertRequest)
+    )
 
 
 def resolve_accounts(
@@ -228,14 +265,16 @@ def resolve_accounts(
     collect: Callable[[Page, AbstractSet[SourceKind]], CollectedPage],
     *,
     connection: sqlite3.Connection,
+    maximum_search_size: int,
 ) -> NewAccounts:
     """Return the accounts of a new preview, or nothing for any other request.
 
     `find_dids` returns the DID of each handle, or None if nobody has it. `collect` reads the
     accounts of a page. Neither is called for a candidates file.
 
-    Raises CandidatesError if two entries of a plain list are the same account, and
-    NoAccountsError if a page leads to nobody.
+    Raises CandidatesError if two entries of a plain list are the same account,
+    NoAccountsError if a page leads to nobody, and TooManyAccountsError if several posts
+    together exceed `maximum_search_size`.
     """
     match request:
         case PreviewRequest(is_plain_list=True):
@@ -244,12 +283,108 @@ def resolve_accounts(
             return parse_candidates(request.text)
         case CollectRequest():
             collected = collect(parse_page_url(request.url), request.kinds)
-            return _make_candidates(collected, request.kinds)
+            return _combine_collected_posts([collected], request.kinds)
+        case CollectPostsRequest():
+            return _collect_posts(request, collect, maximum_search_size)
         case RerunRequest():
             source = read_rerun_source(connection, request.job_id)
-            return _make_candidates(collect(source.page, source.kinds), source.kinds)
+            return _combine_collected_posts([collect(source.page, source.kinds)], source.kinds)
         case _:
             return ()
+
+
+def _check_post_urls(request: CollectPostsRequest) -> tuple[Page, ...]:
+    if not request.urls:
+        raise CandidatesError("give at least one post address")
+    if not all(map(is_storable, request.urls)):
+        raise CandidatesError("the text is not valid Unicode")
+    pages: list[Page] = []
+    seen_urls: set[str] = set()
+    for url in request.urls:
+        page = parse_page_url(url)
+        if page.type != PageType.POST:
+            raise CandidatesError(f"{url.strip()!r} is not the address of a post on bsky.app")
+        check_kinds(page, request.kinds)
+        if page.url not in seen_urls:
+            seen_urls.add(page.url)
+            pages.append(page)
+    if len(pages) > MAXIMUM_COLLECTION_POSTS:
+        raise CandidatesError(f"combine at most {MAXIMUM_COLLECTION_POSTS} posts in one job")
+    return tuple(pages)
+
+
+def _collect_posts(
+    request: CollectPostsRequest,
+    collect: Callable[[Page, AbstractSet[SourceKind]], CollectedPage],
+    maximum_search_size: int,
+) -> Candidates:
+    pages = _check_post_urls(request)
+    collected_pages: list[CollectedPage] = []
+    seen_dids: set[str] = set()
+    for page in pages:
+        collected = collect(page, request.kinds)
+        seen_dids.update(account.did for account in collected.accounts)
+        if len(seen_dids) > maximum_search_size:
+            message = (
+                None
+                if len(pages) == 1
+                else f"the posts lead to more than {maximum_search_size:,} accounts"
+            )
+            raise TooManyAccountsError(maximum_search_size, message)
+        collected_pages.append(collected)
+    return _combine_collected_posts(collected_pages, request.kinds)
+
+
+def _combine_collected_posts(
+    collected_pages: Sequence[CollectedPage], kinds: AbstractSet[SourceKind]
+) -> Candidates:
+    """Merge accounts and posts across collected pages, deduplicating by canonical URL."""
+    posts_by_url: dict[str, Post] = {}
+    first_page: Page | None = None
+    handles_by_did: dict[str, str | None] = {}
+    sources_by_did: dict[str, set[Source]] = {}
+    for collected in collected_pages:
+        url = collected.page.url
+        if first_page is None:
+            first_page = collected.page
+        posts_by_url.setdefault(
+            url,
+            Post(
+                url=url,
+                reason=describe_accounts(collected.page, kinds),
+                content=collected.post,
+            ),
+        )
+        for account in collected.accounts:
+            existing_handle = handles_by_did.get(account.did)
+            if existing_handle is None:
+                handles_by_did[account.did] = account.handle
+            sources = sources_by_did.setdefault(account.did, set())
+            for kind in account.kinds:
+                sources.add(Source(kind=kind, post_url=url))
+
+    assert first_page is not None
+    if len(posts_by_url) == 1:
+        rule = describe_accounts(first_page, kinds)
+    else:
+        rule = describe_post_collection(len(posts_by_url), kinds)
+    if not handles_by_did:
+        raise NoAccountsError(f"there are no {rule}")
+    return Candidates(
+        rule=rule,
+        target_author_dids=frozenset(),
+        posts=tuple(posts_by_url.values()),
+        accounts=tuple(
+            Account(
+                did=did,
+                handle=handle,
+                sources=tuple(
+                    sorted(sources_by_did[did], key=lambda source: (source.post_url, source.kind))
+                ),
+            )
+            for did, handle in handles_by_did.items()
+        ),
+    )
 
 
 def _resolve_entries(
@@ -272,27 +407,6 @@ def _resolve_entries(
     return tuple(accounts)
 
 
-def _make_candidates(collected: CollectedPage, kinds: AbstractSet[SourceKind]) -> Candidates:
-    """Give each collected account the page as its source."""
-    description = describe_accounts(collected.page, kinds)
-    if not collected.accounts:
-        raise NoAccountsError(f"there are no {description}")
-    url = collected.page.url
-    return Candidates(
-        rule=description,
-        target_author_dids=frozenset(),
-        posts=(Post(url=url, reason=description, content=collected.post),),
-        accounts=tuple(
-            Account(
-                did=account.did,
-                handle=account.handle,
-                sources=tuple(Source(kind=kind, post_url=url) for kind in sorted(account.kinds)),
-            )
-            for account in collected.accounts
-        ),
-    )
-
-
 def find_accounts_to_check(
     connection: sqlite3.Connection, request: Request, accounts: NewAccounts
 ) -> AbstractSet[str]:
@@ -301,7 +415,7 @@ def find_accounts_to_check(
     `accounts` is the result of `resolve_accounts`. A job that does not exist has none.
     """
     match request:
-        case PreviewRequest() | CollectRequest() | RerunRequest():
+        case PreviewRequest() | CollectRequest() | CollectPostsRequest() | RerunRequest():
             named = accounts.accounts if isinstance(accounts, Candidates) else accounts
             return {account.did for account in named if account.did is not None}
         case StartRequest() | ResumeRequest():
@@ -324,7 +438,7 @@ def carry_out(
     Raises CandidatesError or JobError, and then queues nothing.
     """
     match request:
-        case PreviewRequest() | CollectRequest() | RerunRequest():
+        case PreviewRequest() | CollectRequest() | CollectPostsRequest() | RerunRequest():
             include_followed = (
                 False if isinstance(request, RerunRequest) else request.include_followed
             )

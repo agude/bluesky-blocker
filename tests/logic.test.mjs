@@ -494,3 +494,110 @@ test("rerun is offered only for rerunnable jobs and stays separate from job acti
   assert.equal(logic.findRerunTask([failed], { ...rerunnable, can_rerun: false }), null);
   assert.match(logic.describeJobTask(failed), /did not run again: Bluesky does not show/);
 });
+
+test("multi-post input parsing, classification, and request building", () => {
+  const secondPost = "https://bsky.app/profile/did:plc:other/post/3kdef";
+  const profile = "https://bsky.app/profile/alice.example";
+  const list = "https://bsky.app/profile/alice.example/lists/3kghi";
+
+  assert.deepEqual(
+    logic.parseCollectionUrls(`\n  ${POST}/?ref_src=embed \r\n\n${POST}#top\n${secondPost}  \n`),
+    [POST, secondPost],
+  );
+  assert.equal(
+    logic.canonicalizePageUrl("https://bsky.app/profile/Alice.Example/post/3kabc/?a=1#b"),
+    "https://bsky.app/profile/alice.example/post/3kabc",
+  );
+  assert.deepEqual(logic.classifyCollectionInput("  \n "), {
+    urls: [],
+    pageType: null,
+    hasPost: false,
+    problem: null,
+  });
+  assert.deepEqual(logic.classifyCollectionInput(`${POST}\n${secondPost}`), {
+    urls: [POST, secondPost],
+    pageType: "post",
+    hasPost: true,
+    problem: null,
+  });
+  assert.equal(logic.classifyCollectionInput(`${POST}\n${profile}`).hasPost, true);
+  assert.match(logic.classifyCollectionInput(`${POST}\n${profile}`).problem, /use only posts/);
+  assert.match(logic.classifyCollectionInput(`${POST}\n${list}`).problem, /use only posts/);
+  assert.match(
+    logic.classifyCollectionInput(`${POST}\nhttps://example.com`).problem,
+    /not the address of a post/,
+  );
+
+  const tooMany = Array.from(
+    { length: logic.MAXIMUM_COLLECTION_POSTS + 1 },
+    (_, i) => `https://bsky.app/profile/did:plc:author/post/3p${i}`,
+  ).join("\n");
+  assert.match(
+    logic.classifyCollectionInput(tooMany).problem,
+    new RegExp(`at most ${logic.MAXIMUM_COLLECTION_POSTS} posts`),
+  );
+  const atLimit = Array.from(
+    { length: logic.MAXIMUM_COLLECTION_POSTS },
+    (_, i) => `https://bsky.app/profile/did:plc:author/post/3p${i}`,
+  ).join("\n");
+  assert.equal(logic.classifyCollectionInput(atLimit).problem, null);
+
+  const choices = { author: false, likers: true, reposters: true, includeFollowed: false };
+  assert.deepEqual(logic.buildCollectionRequest(POST, choices), {
+    path: "collections",
+    body: { url: POST, include_followed: false, author: false, likers: true, reposters: true },
+  });
+  assert.deepEqual(logic.buildCollectionRequest(`${POST}\n${POST}?ref=1`, choices), {
+    path: "collections",
+    body: { url: POST, include_followed: false, author: false, likers: true, reposters: true },
+  });
+  assert.deepEqual(logic.buildCollectionRequest(profile, choices), {
+    path: "collections",
+    body: { url: profile, include_followed: false, followers: true },
+  });
+  assert.deepEqual(logic.buildCollectionRequest(list, choices), {
+    path: "collections",
+    body: { url: list, include_followed: false, members: true },
+  });
+  assert.deepEqual(
+    logic.buildCollectionRequest(`${POST}\n${secondPost}`, { ...choices, includeFollowed: true }),
+    {
+      path: "collections/posts",
+      body: {
+        urls: [POST, secondPost],
+        include_followed: true,
+        author: false,
+        likers: true,
+        reposters: true,
+      },
+    },
+  );
+  assert.throws(
+    () =>
+      logic.buildCollectionRequest(`${POST}\n${secondPost}`, {
+        ...choices,
+        likers: false,
+        reposters: false,
+      }),
+    /authors, the people who liked them/,
+  );
+  assert.throws(() => logic.buildCollectionRequest("", choices), /Enter the address/);
+  assert.throws(() => logic.buildCollectionRequest(`${POST}\n${profile}`, choices), /only posts/);
+});
+
+test("describeTask and describeJob format multi-post collections", () => {
+  const task = {
+    operation: "collect_posts",
+    request: { urls: [POST, "https://bsky.app/profile/did:plc:other/post/3kdef"], likers: true, reposters: true },
+  };
+  assert.equal(logic.describeTask(task), "likers and reposters of 2 posts");
+  assert.deepEqual(logic.describeJob({ action: "block", description: logic.describeTask(task) }, []), {
+    title: "Likers and reposters of 2 posts",
+    url: null,
+  });
+  assert.equal(
+    logic.describeTask({ operation: "collect_posts", request: { urls: [POST], likers: true } }),
+    `likers of ${POST}`,
+  );
+  assert.equal(logic.describeTask({ operation: "collect_posts", request: {} }), "posts on bsky.app");
+});

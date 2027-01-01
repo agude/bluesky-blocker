@@ -83,7 +83,7 @@ dialog::backdrop { background: rgb(0 0 0 / 0.45); }
 label { display: block; }
 label.choice { display: flex; align-items: center; gap: 0.6rem; min-height: 2.75rem; }
 input[type="checkbox"] { width: 1.25rem; height: 1.25rem; }
-input[type="url"] {
+input[type="url"], textarea {
   width: 100%;
   min-height: 2.75rem;
   margin-top: 0.35rem;
@@ -95,6 +95,7 @@ input[type="url"] {
   /* A smaller text makes a phone zoom in. */
   font: inherit;
 }
+textarea { resize: vertical; }
 
 ul.list { margin: 0; padding: 0; list-style: none; }
 ul.list > li { border-bottom: 1px solid var(--line); padding: 0.75rem 0; overflow-wrap: anywhere; }

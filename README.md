@@ -18,7 +18,7 @@ any time.
 | `BLUESKY_BLOCKER_HOURLY_CAP` | The most points to use in any hour | 4,500 of Bluesky's 5,000 |
 | `BLUESKY_BLOCKER_DAILY_CAP` | The most points to use in any 24 hours | 30,000 of Bluesky's 35,000 |
 | `BLUESKY_BLOCKER_MAX_JOB_SIZE` | The most accounts that one job may block without `--allow-large` | 10,000 |
-| `BLUESKY_BLOCKER_MAX_SEARCH_SIZE` | The most accounts that one page may lead `collect` to | 100,000 |
+| `BLUESKY_BLOCKER_MAX_SEARCH_SIZE` | The most unique accounts that one page or multi-post search may lead to | 100,000 |
 
 A block costs 3 points, and removing one costs 1. Write the numbers without commas. `start`
 refuses a block job above the maximum size, but a revert can have any size.
@@ -280,6 +280,7 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 | `GET /api/tasks`, `GET /api/tasks/TASK` | `task`, `task TASK` | |
 | `POST /api/previews` | `preview`, as a task | `text`, `is_plain_list`, `include_followed` |
 | `POST /api/collections` | `collect`, as a task | `url`, `author`, `likers`, `reposters`, `followers`, `members`, `include_followed` |
+| `POST /api/collections/posts` | None. Collects up to 25 posts into one preview, as a task | `urls`, `author`, `likers`, `reposters`, `include_followed` |
 | `POST /api/jobs/JOB/choices` | `select`, `deselect`, `clear-choice` | `dids`, and `choice`: `selected`, `deselected`, or null |
 | `POST /api/jobs/JOB/start` | `start JOB`, as a task | `expected_count`, `allow_large` |
 | `POST /api/jobs/JOB/cancel` | `cancel JOB` | `only_preview`: refuse a job that has started |
@@ -301,7 +302,8 @@ do so at once, with the status 202. Read the task until its `status` is `done` o
 
 ### Website
 
-Paste the address of a post, a profile, or a list. The website finds the accounts, shows each one with
+Paste one or more post addresses (one per line) to combine them into one job, or the address of a
+profile or a list. The website finds the accounts, shows each one with
 its name and picture, and lets you leave some out. Nobody is blocked until you confirm the number. The
 worker does all of the work, so you can close the page at any time and go on in another browser.
 

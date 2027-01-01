@@ -309,6 +309,31 @@ def test_documents_are_those_of_the_command_line(
     assert (duplicate.status_code, read_error_name(duplicate)) == (409, "wrong_job_state")
 
 
+def test_collect_posts_endpoint_combines_posts_into_one_job(tmp_path: Path) -> None:
+    side = Side(tmp_path / "data")
+    second_url = "https://bsky.app/profile/did:plc:author/post/3bbbbbbbbbbbb"
+    second_uri = "at://did:plc:author/app.bsky.feed.post/3bbbbbbbbbbbb"
+    side.server.bluesky.app_view.posts[second_uri] = make_post(AUTHOR, "author.example", "Second")
+    side.server.bluesky.app_view.likers[second_uri] = {BOB: "bob.example"}
+
+    task = side.api.post(
+        "/api/collections/posts",
+        {"urls": [POST_URL, second_url], "likers": True},
+    )
+    assert task["operation"] == "collect_posts"
+    side.work()
+
+    finished = side.api.get(f"/api/tasks/{task['task_id']}")
+    assert finished["status"] == "done"
+    job_id = finished["result"]["job_id"]
+    assert finished["result"]["accounts_to_block"] == 2
+    job = side.api.get(f"/api/jobs/{job_id}")["jobs"][0]
+    assert (job["post_count"], job["can_rerun"]) == (2, False)
+    assert job["description"] == "likers of 2 posts"
+    posts = side.api.get(f"/api/jobs/{job_id}/posts")["posts"]
+    assert [post["url"] for post in posts] == [POST_URL, second_url]
+
+
 def test_cancelled_job_is_resumed(api: Api, ledger: sqlite3.Connection) -> None:
     preview_accounts(ledger, [NamedAccount(did=ALICE)], NO_LISTS, NOW)
     ledger.execute("UPDATE jobs SET status = 'cancelled', started_at = 1, finished_at = 1")
@@ -346,6 +371,17 @@ def test_discarding_a_preview_does_not_stop_a_job(api: Api, ledger: sqlite3.Conn
         ("/api/previews", {"text": ALICE, "is_plain_list": True, "include_folowed": False}),
         ("/api/collections", {"url": "https://example.com/", "likers": True}),
         ("/api/collections", {"url": POST_URL}),
+        ("/api/collections/posts", {}),
+        ("/api/collections/posts", {"urls": [], "likers": True}),
+        ("/api/collections/posts", {"urls": POST_URL, "likers": True}),
+        ("/api/collections/posts", {"urls": [1], "likers": True}),
+        ("/api/collections/posts", {"urls": [POST_URL], "likers": 1}),
+        ("/api/collections/posts", {"urls": [POST_URL], "followers": True}),
+        ("/api/collections/posts", {"urls": [POST_URL]}),
+        (
+            "/api/collections/posts",
+            {"urls": [POST_URL, "https://bsky.app/profile/a.example"], "likers": True},
+        ),
         ("/api/jobs/1/start", {}),
         ("/api/jobs/1/start", {"expected_count": "1"}),
         ("/api/jobs/1/start", {"expected_count": True}),

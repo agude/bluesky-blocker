@@ -58,10 +58,10 @@ class NoAccountsError(CollectionError):
 
 
 class TooManyAccountsError(CollectionError):
-    """The page leads to more accounts than allowed."""
+    """The page or posts lead to more accounts than allowed."""
 
-    def __init__(self, maximum_count: int) -> None:
-        super().__init__(f"the page leads to more than {maximum_count:,} accounts")
+    def __init__(self, maximum_count: int, message: str | None = None) -> None:
+        super().__init__(message or f"the page leads to more than {maximum_count:,} accounts")
         self.maximum_count = maximum_count
 
 
@@ -200,6 +200,12 @@ def describe_accounts(page: Page, kinds: Collection[SourceKind]) -> str:
     """Say which accounts a collection has, such as `likers and reposters of` a URL."""
     names = [name for kind, name in _NAMES[page.type].items() if kind in kinds]
     return f"{_join(names, 'and')} of {page.url}"
+
+
+def describe_post_collection(post_count: int, kinds: Collection[SourceKind]) -> str:
+    """Say which accounts a collection of several posts has, such as `likers of 3 posts`."""
+    names = [name for kind, name in _NAMES[PageType.POST].items() if kind in kinds]
+    return f"{_join(names, 'and')} of {post_count:,} posts"
 
 
 def _join(names: Iterable[str], word: str) -> str:

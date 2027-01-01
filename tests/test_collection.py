@@ -17,6 +17,7 @@ from bluesky_blocker.collection import (
     TooManyAccountsError,
     collect_accounts,
     describe_accounts,
+    describe_post_collection,
     parse_description,
     parse_page_url,
 )
@@ -472,3 +473,11 @@ def test_parse_description_round_trips_describe_accounts(
 )
 def test_parse_description_rejects_other_text(description: str) -> None:
     assert parse_description(description) is None
+
+
+def test_describe_post_collection_formats_counts_and_is_not_rerunnable() -> None:
+    assert (
+        describe_post_collection(1234, {SourceKind.AUTHOR, SourceKind.LIKE, SourceKind.REPOST})
+        == "author, likers, and reposters of 1,234 posts"
+    )
+    assert parse_description(describe_post_collection(2, {SourceKind.LIKE})) is None
